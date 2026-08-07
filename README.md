@@ -1,0 +1,847 @@
+# CloudDeck
+
+CloudDeck is a durable pull queue that runs as one Cloudflare Worker
+deployment. It serves ExecDeck work protocol v1, so a worker written against
+ExecDeck talks to CloudDeck without change.
+
+Each queue lives in its own SQLite-backed Durable Object. The object owns every
+durable decision for that queue: authentication, unit state, leases, mutation
+replay, the event audit, and lease expiry.
+
+## Architecture
+
+```
+                    ┌──────────────────────────────────────┐
+                    │  Worker gateway (stateless)          │
+  HTTP request ────▶│  routes, 2 MiB body limit,           │
+                    │  admin + operator secret checks      │
+                    └──────────────┬───────────────────────┘
+                                   │ forwards the exact request bytes
+                                   │ QUEUES.get_by_name(queue_id)
+                    ┌──────────────▼───────────────────────┐
+                    │  QueueDurableObject (one per queue)  │
+                    │  SQLite storage:                     │
+                    │    queue, units, leases,             │
+                    │    mutations, workers, unit events   │
+                    │  worker credential verifier          │
+                    │  one alarm for the next deadline     │
+                    └──────────────────────────────────────┘
+```
+
+The gateway holds transport concerns only. It checks the two deployment secrets,
+picks the Durable Object named by the queue id, and forwards the request body
+byte for byte. Byte-exact forwarding matters because a completion's retained
+result is identified by the SHA-256 of its exact JSON bytes, including
+whitespace and key order.
+
+The Durable Object runs one request at a time. Every transition performs its
+reads and writes in one uninterrupted synchronous run, so Cloudflare commits the
+whole transition as one atomic storage transaction.
+
+**Alarm-driven lease expiry.** Each object keeps a single alarm set to the
+earlier of the queue deadline and the earliest active lease expiry. When it
+fires, the object ends every due lease, applies retry and deadline policy,
+prunes old replay records, and reschedules itself. Reaping is driven by durable
+conditions rather than by the alarm, so a repeated alarm delivery changes
+nothing. A mutation arms the alarm before it commits rather than after, so it
+can be scheduled earlier than that target for a while; the handler reconciles
+the exact target when it runs. The claim path reaps as well, so an expired lease
+is recovered even if an alarm is late. If an alarm handler fails, it schedules a
+retry 30 seconds later.
+
+**Mutation replay.** Every mutating action carries a caller-supplied UUIDv7
+`mutation_id`. For `renew`, `complete`, `fail`, `cancel`, and `requeue` the
+object stores the operation, a digest of the exact request content, and the
+outcome, so a repeated delivery returns the stored outcome instead of applying
+the change twice. The same id with different content is rejected with
+`mutation_conflict`. `claim` replays through its issued lease instead of a
+stored record.
+
+## Deployment
+
+### Prerequisites
+
+- Rust stable with the `wasm32-unknown-unknown` target:
+  `rustup target add wasm32-unknown-unknown`
+- `worker-build` 0.8.5: `cargo install worker-build --version 0.8.5 --locked`
+- Node.js, for `npx wrangler`
+- A Cloudflare account that can create Durable Objects
+
+### Secrets
+
+The deployment needs two secrets. Each must be 32 to 256 visible ASCII bytes,
+and the two values must differ.
+
+```sh
+openssl rand -hex 32                       # generate a value for each
+npx wrangler secret put CLOUDECK_ADMIN_TOKEN
+npx wrangler secret put CLOUDECK_OPERATOR_TOKEN
+```
+
+If either secret is missing, malformed, or equal to the other, the deployment
+answers `GET /v1/ready` with 503 and rejects every other route. The reason goes
+to the Worker log only; the response body never says which secret is wrong.
+
+### Deploy
+
+```sh
+just deploy      # npx wrangler deploy
+```
+
+Wrangler runs the build command from `wrangler.toml`
+(`worker-build crates/cloudeck-worker --release --out-dir ../../build`) before
+uploading.
+
+### First deploy and the migration entry
+
+`wrangler.toml` declares the Durable Object class and its migration:
+
+```toml
+[durable_objects]
+bindings = [
+  { name = "QUEUES", class_name = "QueueDurableObject" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueDurableObject"]
+```
+
+The `v1` migration creates `QueueDurableObject` as a SQLite-backed class on the
+first deploy. Keep the entry in place for every later deploy and do not change
+its tag or move the class name to `new_classes`; the storage backend of an
+existing class cannot be changed. Add a new `[[migrations]]` entry with a new
+tag only when a future change needs one.
+
+## Local development
+
+```sh
+just check       # fmt, clippy, tests, and the WASM build
+just fmt         # cargo fmt --all -- --check
+just clippy      # cargo clippy --workspace --all-targets --all-features -- -D warnings
+just test        # cargo test --workspace --all-targets --all-features
+just wasm        # worker-build only
+just dev         # npx wrangler dev
+```
+
+`wrangler dev` reads secrets from `.dev.vars` in the repository root. The file
+is git-ignored. Create it with two lines:
+
+```
+CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
+CLOUDECK_OPERATOR_TOKEN=<a different value>
+```
+
+The queue transitions are plain synchronous functions over a storage trait, so
+`just test` exercises them on the host without the Workers runtime.
+
+## Routes and authority
+
+| Route | Authority | Purpose |
+| --- | --- | --- |
+| `GET /v1/ready` | none | deployment configuration check |
+| `POST /v1/queues` | admin | create one queue |
+| `GET /v1/status?queue_id=…` | operator or worker | queue status |
+| `POST /v1/work` | worker or operator, per action | protocol v1 actions |
+
+Credentials travel in the `Authorization` header as `Bearer <token>`.
+
+There are three separate authorities.
+
+**Admin** (`CLOUDECK_ADMIN_TOKEN`) creates queues, and nothing else. It cannot
+read status and cannot run any work action.
+
+**Operator** (`CLOUDECK_OPERATOR_TOKEN`) reads full status for any queue in the
+deployment and runs the four intervention and deep-inspection actions:
+`worker_summaries`, `unit_inspection`, `cancel`, and `requeue`. It cannot claim,
+renew, complete, or fail work.
+
+**Worker token** is scoped to one queue and is chosen by the admin when the
+queue is created. Only its SHA-256 verifier is stored, inside that queue's
+Durable Object; the plaintext value never reaches durable state or a log. The
+gateway cannot recognize it, so it forwards the credential to the object, which
+verifies it against the stored hash in constant time. A worker token runs
+`register`, `claim`, `renew`, `complete`, `fail`, `heartbeat`, and
+`queue_summary`, and reads the reduced form of `GET /v1/status`.
+
+An operator cannot call `queue_summary` over `/v1/work`; the operator view of
+the same data is `GET /v1/status`.
+
+## Operator guide
+
+### Readiness
+
+```sh
+curl -s https://cloudeck.example.workers.dev/v1/ready
+```
+
+```json
+{"ready": true}
+```
+
+200 means both deployment secrets are present, well formed, and distinct. 503
+with `{"ready": false}` means they are not, and every authenticated route will
+fail until they are fixed.
+
+### Creating a queue
+
+`POST /v1/queues` needs the admin token. The body has three fields: the
+immutable queue policy, the complete ordered unit manifest, and the plaintext
+worker token for this queue.
+
+Creation is idempotent by content. Sending the identical body again returns
+`created: false`. Sending a different queue policy or a different worker token
+for a queue id that already exists returns 409 `mutation_conflict`. The manifest
+is covered by the policy through `manifest_digest`, and a manifest that does not
+match its declared digest is rejected with 400 `invalid_request`.
+
+#### Computing the digests
+
+Three digests appear in the request, and two of them are checked against the
+data you send.
+
+`payload_digest` for each unit is the SHA-256 of the unit payload as canonical
+compact JSON: no whitespace, object keys in lexicographic order. The service
+recomputes it from the parsed payload, so the formatting of the payload inside
+your request body does not matter, only its content.
+
+```sh
+echo '{"range":[0,10]}' | jq -cS . | tr -d '\n' | shasum -a 256
+# 1b1552f1c992ebc8787db19bc5ee934a6cee41b6138f860b6d0cfd81f121c27c
+```
+
+`manifest_digest` is the SHA-256 of a compact JSON array with one entry per
+unit, in manifest order. Each entry holds exactly `unit_id`, `ordinal`,
+`payload_digest`, and `progress_total`, in that order, and `progress_total` is
+`null` when the unit declares no total. Entry keys keep this order; do not sort
+them.
+
+```python
+import hashlib, json
+
+units = [
+    {"unit_id": "chunk-0", "ordinal": 0,
+     "payload_digest": "1b1552f1c992ebc8787db19bc5ee934a6cee41b6138f860b6d0cfd81f121c27c",
+     "progress_total": 10},
+    {"unit_id": "chunk-1", "ordinal": 1,
+     "payload_digest": "6fe63fee2736fdcf5e79981630c6386309e1519e260566bc916d40bf72bf21ac",
+     "progress_total": 10},
+]
+manifest = json.dumps(units, separators=(",", ":"))
+print(hashlib.sha256(manifest.encode()).hexdigest())
+# e5ed4eed9e59f221c01135c3defa261b61533553a765db1bb8914a3c330f6642
+```
+
+`workload_revision` identifies the exact build that runs the queue. It is opaque
+to CloudDeck, which checks only that it is 64 lowercase hexadecimal digits. Hash
+whatever bytes identify your workload revision.
+
+```sh
+printf 'example-workload@1' | shasum -a 256
+# d106c8e9bdeb0f9845166341e9f247fe3d1623fa3951c3e30ed579ff6ec6eda1
+```
+
+#### Worked example
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/queues \
+  -H "Authorization: Bearer $CLOUDECK_ADMIN_TOKEN" \
+  -H 'content-type: application/json' \
+  -d @queue.json
+```
+
+`queue.json`:
+
+```json
+{
+  "request": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "workload_revision": "d106c8e9bdeb0f9845166341e9f247fe3d1623fa3951c3e30ed579ff6ec6eda1",
+    "manifest_digest": "e5ed4eed9e59f221c01135c3defa261b61533553a765db1bb8914a3c330f6642",
+    "payload_schema": "example/range-v1",
+    "max_payload_bytes": 65536,
+    "lease_duration_seconds": 60,
+    "retry_policy": {
+      "max_attempts": 3,
+      "retry_worker_failures": true,
+      "retry_deadline_exceeded": false
+    },
+    "progress_unit": "items",
+    "result_policy": { "mode": "retain_json", "max_bytes": 65536 },
+    "deadline_unix_seconds": 2000000000,
+    "max_active_leases": 8
+  },
+  "units": [
+    {
+      "unit_id": "chunk-0",
+      "ordinal": 0,
+      "payload": { "range": [0, 10] },
+      "payload_digest": "1b1552f1c992ebc8787db19bc5ee934a6cee41b6138f860b6d0cfd81f121c27c",
+      "progress_total": 10
+    },
+    {
+      "unit_id": "chunk-1",
+      "ordinal": 1,
+      "payload": { "range": [10, 20] },
+      "payload_digest": "6fe63fee2736fdcf5e79981630c6386309e1519e260566bc916d40bf72bf21ac",
+      "progress_total": 10
+    }
+  ],
+  "worker_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Response:
+
+```json
+{
+  "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+  "created": true,
+  "state": "active"
+}
+```
+
+Field notes:
+
+- `queue_id` and every `mutation_id` are canonical lowercase UUIDv7 values. The
+  queue id also names the Durable Object.
+- `ordinal` must equal the unit's zero-based position, unit ids must be unique,
+  and the manifest must hold 1 to 1,000,000 units.
+- `progress_unit` may be omitted or `null`. A unit may declare
+  `progress_total` only when the queue declares a `progress_unit`.
+- `result_policy` is either `{"mode": "digest_only"}` or
+  `{"mode": "retain_json", "max_bytes": N}`. Under `digest_only`, a completion
+  that carries a result body is rejected with `result_rejected`.
+- `deadline_unix_seconds` is an absolute Unix time in whole seconds. It must be
+  in the future at creation time and no more than 100 years away, which catches
+  a millisecond timestamp sent where seconds were meant.
+- `retry_policy.retry_worker_failures` covers the `worker_unavailable` and
+  `handler_failed` categories. `retry_deadline_exceeded` covers
+  `deadline_exceeded`. The three invalid-work categories are never retried.
+- `worker_token` follows the same format as the deployment secrets: 32 to 256
+  visible ASCII bytes. It must differ from both deployment secrets, because a
+  worker token equal to one of them would give every worker on the queue
+  deployment-wide authority; a token that matches is rejected with
+  `invalid_request`. Give it to the workers for this queue and keep a copy;
+  CloudDeck stores only its SHA-256 verifier and cannot return it later.
+- Unknown JSON fields are rejected everywhere.
+
+### Queue status
+
+```sh
+curl -s "https://cloudeck.example.workers.dev/v1/status?queue_id=01912345-6789-7abc-8def-0123456789ab" \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN"
+```
+
+An operator receives the full view:
+
+```json
+{
+  "summary": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "state": "active",
+    "total_units": 2,
+    "pending_units": 1,
+    "leased_units": 1,
+    "completed_units": 0,
+    "failed_units": 0,
+    "cancelled_units": 0,
+    "reschedule_count": 0,
+    "attempt_count": 1,
+    "active_workers": 1,
+    "stale_workers": 0,
+    "aggregate_rate": 1.5,
+    "eta_seconds": 11
+  },
+  "workers": [
+    {
+      "worker_id": "worker-a",
+      "state": "active",
+      "last_seen_unix_seconds": 1785000000,
+      "active_unit_id": "chunk-0",
+      "active_lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981",
+      "progress": { "completed_units": 4, "total_units": 10, "rate": 1.5 }
+    }
+  ]
+}
+```
+
+The same route with a worker token returns a reduced view with no rates,
+estimates, or worker identities: `queue_id`, `state`, `total_units`,
+`pending_units`, `leased_units`, `completed_units`, `failed_units`, and
+`cancelled_units`.
+
+`aggregate_rate` sums the rates of fresh active leases, and `eta_seconds` is
+present only when the queue declares a `progress_unit`, a rate is available, and
+work remains. A worker counts as fresh while its latest observation is within
+twice the queue's lease duration.
+
+Queue states are `active`, `cancelling`, `completed`, `failed`, `cancelled`, and
+`deadline_exceeded`. Unit states are `pending`, `leased`, `completed`, `failed`,
+and `cancelled`.
+
+### Inspecting one unit
+
+`unit_inspection` returns one unit, its retained result, and a bounded ascending
+page of its events. It needs the operator token.
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "unit_inspection",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "unit_id": "chunk-0",
+      "after_event_sequence": 0,
+      "event_limit": 64
+    }
+  }'
+```
+
+```json
+{
+  "version": 1,
+  "result": "unit_inspection",
+  "payload": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "unit_id": "chunk-0",
+    "state": "completed",
+    "attempt_count": 1,
+    "result_digest": "80cfd8dcf25ffbfcfd7696107c6bded8d73e16537ae6a15f542e4846340a90dd",
+    "result": { "matched": 3 },
+    "failure_category": null,
+    "failure_reason": null,
+    "events": [
+      { "sequence": 1, "lease_id": null, "kind": "created",
+        "observed_at_unix_seconds": 1784999900, "detail": null },
+      { "sequence": 3, "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981",
+        "kind": "assigned", "observed_at_unix_seconds": 1784999940,
+        "detail": "worker=worker-a attempt=1" },
+      { "sequence": 4, "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981",
+        "kind": "completed", "observed_at_unix_seconds": 1785000000,
+        "detail": "80cfd8dcf25ffbfcfd7696107c6bded8d73e16537ae6a15f542e4846340a90dd" }
+    ],
+    "next_event_sequence": 4
+  }
+}
+```
+
+`after_event_sequence` may be omitted on the first page; it defaults to 0. For
+the next page, send back the `next_event_sequence` you received. `event_limit`
+is required and must be 1 to 256. `result` is present only when the queue
+retains bodies and the unit completed.
+
+Event kinds are `created`, `assigned`, `completed`, `failed_retryable`,
+`failed_terminal`, `cancelled`, `deadline_failed`, `lease_expired_requeued`,
+`lease_expired_terminal`, and `operator_requeued`. Sequence numbers are
+queue-wide, so one unit's events are not consecutive.
+
+### Cancelling a queue
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "cancel",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "mutation_id": "01912345-6789-7abc-8def-0123456789b2"
+    }
+  }'
+```
+
+```json
+{"version":1,"result":"cancelled","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b2"}}
+```
+
+Cancellation is immediate for pending units and draining for leased ones. Every
+pending unit becomes `cancelled` at once and the queue moves to `cancelling`. A
+worker that holds a lease learns about the cancellation from its next `renew`,
+which answers `queue_cancelled: true` and ends the lease. Once no unit is
+pending or leased, the queue becomes `cancelled`.
+
+Cancelling a queue that already reached a terminal state changes nothing and
+still returns a receipt. A completion sent after the queue leaves `active` is
+rejected with `queue_closed`.
+
+### Requeueing failed units
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "requeue",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "mutation_id": "01912345-6789-7abc-8def-0123456789b3",
+      "unit_ids": ["chunk-0", "chunk-1"]
+    }
+  }'
+```
+
+```json
+{"version":1,"result":"requeued","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b3","requeued_units":1}}
+```
+
+The selection holds 1 to 10,000 unit ids with no duplicates. Every selected unit
+must currently be `failed` or `pending`; any other state rejects the whole
+request with `unit_not_requeueable` and changes nothing. Units that are already
+pending are skipped, so `requeued_units` counts only the failures that moved
+back to pending. Requeueing into a `cancelling` or `cancelled` queue is rejected
+with `queue_closed`. If a requeue revives a queue that had reached a terminal
+state, the queue returns to `active`.
+
+A requeue `mutation_id` is bound to the exact list you sent, in the order you
+sent it. Retry a delivery with the identical list to replay it; a different list
+under the same id returns `mutation_conflict`.
+
+## Worker guide
+
+### The envelope
+
+Every action goes to `POST /v1/work` with the queue's worker token and this
+envelope:
+
+```json
+{ "version": 1, "action": "<name>", "payload": { } }
+```
+
+Responses use the matching shape:
+
+```json
+{ "version": 1, "result": "<name>", "payload": { } }
+```
+
+`version` must be 1. The gateway reads it before it decodes the rest of the
+envelope, so any other value returns `unsupported_version` even when the body
+belongs to a protocol version this deployment cannot parse. Unknown fields are
+rejected at every level.
+
+### The loop
+
+```
+register ──▶ claim ──┬─▶ no assignment ─▶ heartbeat, wait, claim again
+                     │
+                     └─▶ assignment ─▶ renew … renew ─▶ complete
+                                              │
+                                              └────────▶ fail
+```
+
+**register** announces the worker to the queue. `payload` holds `queue_id`,
+`worker_id`, and `mutation_id`. It records the worker's first contact and its
+latest observation time.
+
+**claim** asks for the next eligible unit. `payload` holds `queue_id`,
+`worker_id`, and `mutation_id`. The reply always has result `claimed`, with
+`assignment` set to an assignment or to `null`.
+
+```json
+{
+  "version": 1,
+  "result": "claimed",
+  "payload": {
+    "mutation_id": "01912345-6789-7abc-8def-0123456789ad",
+    "assignment": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "unit_id": "chunk-0",
+      "payload": { "range": [0, 10] },
+      "payload_digest": "1b1552f1c992ebc8787db19bc5ee934a6cee41b6138f860b6d0cfd81f121c27c",
+      "progress_total": 10,
+      "ordinal": 0,
+      "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981",
+      "attempt": 1,
+      "issued_at_unix_seconds": 1784999940,
+      "expires_at_unix_seconds": 1785000000
+    }
+  }
+}
+```
+
+`assignment: null` means no unit is available right now. Protocol v1 gives the
+worker no way to tell an empty queue from a finished one, so check
+`queue_summary` or `GET /v1/status` before deciding to stop.
+
+Claim selection is deterministic: among pending units, the highest prior attempt
+count first, then the lowest manifest ordinal. Work that already lost a lease is
+retried before untried work. A claim returns no assignment when the queue is not
+`active`, when the deadline has passed, when the queue is already at
+`max_active_leases`, or when no unit is pending.
+
+**renew** extends the lease and reports progress. `payload` holds `lease`,
+`mutation_id`, and an optional `progress`.
+
+```json
+{
+  "version": 1,
+  "action": "renew",
+  "payload": {
+    "lease": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "unit_id": "chunk-0",
+      "worker_id": "worker-a",
+      "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981"
+    },
+    "mutation_id": "01912345-6789-7abc-8def-0123456789ae",
+    "progress": { "completed_units": 4, "total_units": 10, "rate": 1.5 }
+  }
+}
+```
+
+```json
+{
+  "version": 1,
+  "result": "renewed",
+  "payload": {
+    "mutation_id": "01912345-6789-7abc-8def-0123456789ae",
+    "expires_at_unix_seconds": 1785000060,
+    "queue_cancelled": false
+  }
+}
+```
+
+Renew well before `expires_at_unix_seconds`. Progress must not move backwards
+and `total_units` must match the unit's declared total; either violation returns
+`progress_conflict`. Omit `progress` to extend the lease without changing the
+recorded progress. When the reply carries `queue_cancelled: true`, the lease is
+over: stop work and do not complete the unit.
+
+**complete** accepts the one final result for the unit.
+
+```json
+{
+  "version": 1,
+  "action": "complete",
+  "payload": {
+    "lease": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "unit_id": "chunk-0",
+      "worker_id": "worker-a",
+      "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981"
+    },
+    "mutation_id": "01912345-6789-7abc-8def-0123456789af",
+    "result_digest": "80cfd8dcf25ffbfcfd7696107c6bded8d73e16537ae6a15f542e4846340a90dd",
+    "result": {"matched":3}
+  }
+}
+```
+
+```json
+{
+  "version": 1,
+  "result": "completed",
+  "payload": {
+    "mutation_id": "01912345-6789-7abc-8def-0123456789af",
+    "result_digest": "80cfd8dcf25ffbfcfd7696107c6bded8d73e16537ae6a15f542e4846340a90dd",
+    "already_accepted": false
+  }
+}
+```
+
+`result_digest` is required. `result` is optional and allowed only when the
+queue policy retains bodies.
+
+The digest is over the **exact bytes of the `result` value as they appear in
+your request**, including whitespace and key order, not over a re-encoded form.
+A mismatch returns `result_rejected`. This is why the example above writes the
+result compactly: the formatting of the surrounding envelope is free, but the
+bytes of the result value itself are not. Sending `{ "matched": 3 }` with the
+digest of `{"matched":3}` is rejected.
+
+```sh
+printf '{"matched":3}' | shasum -a 256
+# 80cfd8dcf25ffbfcfd7696107c6bded8d73e16537ae6a15f542e4846340a90dd
+```
+
+Those exact bytes are what CloudDeck retains, so a worker that serializes its
+result once and hashes that same string never has to think about canonical
+forms.
+
+Completion is immutable. Repeating it returns `already_accepted: true` with the
+stored digest. Completing the same unit with a different digest returns
+`result_conflict`.
+
+**fail** reports a typed failure for an active lease.
+
+```json
+{
+  "version": 1,
+  "action": "fail",
+  "payload": {
+    "lease": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "unit_id": "chunk-0",
+      "worker_id": "worker-a",
+      "lease_id": "9f2c1d7e4b8a05633e11c2d4a6f70981"
+    },
+    "mutation_id": "01912345-6789-7abc-8def-0123456789b0",
+    "category": "handler_failed",
+    "reason": "decoder returned exit code 3"
+  }
+}
+```
+
+```json
+{
+  "version": 1,
+  "result": "failed",
+  "payload": {
+    "mutation_id": "01912345-6789-7abc-8def-0123456789b0",
+    "unit_state": "pending"
+  }
+}
+```
+
+`unit_state` tells the worker what happened to the unit: `pending` means the
+retry policy gave it another attempt, `failed` means it is terminal, and
+`cancelled` means the queue was being cancelled.
+
+Categories and their retry behavior:
+
+| Category | Retried when |
+| --- | --- |
+| `worker_unavailable` | `retry_worker_failures` is true |
+| `handler_failed` | `retry_worker_failures` is true |
+| `deadline_exceeded` | `retry_deadline_exceeded` is true |
+| `invalid_payload` | never |
+| `invalid_result` | never |
+| `application_rejected` | never |
+
+A retry also needs the queue to be `active`, the attempt number to be below
+`max_attempts`, and the queue deadline to be in the future.
+
+**heartbeat** records liveness while the worker holds no lease. `payload` holds
+`queue_id`, `worker_id`, and `mutation_id`. Send it between claims so the worker
+stays fresh in operator views.
+
+**queue_summary** returns the aggregate view for the queue. `payload` holds
+`queue_id` only.
+
+### Lease semantics
+
+A lease is fenced by its full identity: queue id, unit id, worker id, and an
+unguessable 128-bit `lease_id`. Every active-lease mutation must carry all four.
+A worker that lost its lease cannot change a unit another worker now owns; it
+receives `lease_mismatch` or `lease_expired`.
+
+A lease expires at `min(now + lease_duration_seconds, deadline_unix_seconds)`,
+recomputed on each renewal, so a lease never outlives the queue deadline.
+
+When a lease expires without an outcome, the object records
+`worker_unavailable` with the reason `lease expired` and returns the unit to
+`pending` while its attempt number is below `max_attempts`; otherwise the unit
+fails terminally. Expiry recovery does not consult `retry_worker_failures`; that
+flag governs failures a worker reports itself.
+
+When the queue deadline passes, every pending unit fails with
+`deadline_exceeded`, every active lease ends, and the queue moves to
+`deadline_exceeded`.
+
+### Idempotency rules for mutation IDs
+
+- Every mutation id is a canonical lowercase UUIDv7 and is chosen by the caller.
+- Use a **new** id for each logical mutation, and **reuse the same id** when you
+  retry a delivery you are unsure about.
+- A stored id is bound to its exact content: `renew` to the lease identity and
+  progress, `complete` to the lease identity and result digest, `fail` to the
+  lease identity, category, and reason, `cancel` to the queue, and `requeue` to
+  the ordered unit list. Reusing an id with different content, or for a
+  different operation, returns `mutation_conflict`.
+- `claim` is idempotent through its own id instead of a stored record: repeating
+  a claim returns the same lease while that lease is still active, and returns
+  `lease_expired` once it is not.
+- Replay records are kept for one hour, or for twice the queue's lease duration
+  when that is longer, and are pruned during lease reaping. The longer window
+  means a renewal stays replayable for as long as the lease it renewed can run.
+  Retry within seconds; a retry older than the window is treated as a new
+  mutation.
+- `register` and `heartbeat` only refresh the worker's latest observation, so
+  repeating them is always safe.
+
+## Limits
+
+| Bound | Value |
+| --- | --- |
+| HTTP request body | 2 MiB |
+| Work units per queue | 1 to 1,000,000 |
+| Unit payload | at most `max_payload_bytes`, which the queue sets between 1 byte and 256 KiB |
+| Retained result body | at most `result_policy.max_bytes`, which the queue sets between 1 byte and 1 MiB |
+| Failure reason | 1 to 1,024 bytes, no control characters |
+| Unit ids and worker ids | 1 to 128 bytes, no control characters |
+| Payload schema id | 1 to 128 bytes, no control characters |
+| Progress unit label | 1 to 64 bytes, no control characters |
+| Lease duration | 5 to 86,400 seconds |
+| Retry attempts | 1 to 1,000 |
+| Simultaneous active leases per queue | 1 to 100,000 |
+| Unit ids in one requeue | 1 to 10,000, no duplicates |
+| Events in one unit inspection | 1 to 256 |
+| Bearer tokens and worker credentials | 32 to 256 visible ASCII bytes |
+| Mutation replay retention | the longer of 1 hour and 2 × the queue's lease duration |
+| Worker freshness window | 2 × the queue's lease duration |
+
+Queue ids and mutation ids are canonical lowercase UUIDv7 values. Digests are 64
+lowercase hexadecimal digits; lease ids are 32.
+
+`worker_summaries` returns every registered worker in one response. Protocol v1
+has no pagination for that view, so the response grows with the number of
+workers that ever contacted the queue.
+
+## Errors
+
+Routes outside the work protocol answer with a flat error:
+
+```json
+{ "error": "unauthorized", "message": "status needs an operator or worker token" }
+```
+
+`POST /v1/work` answers inside the protocol envelope:
+
+```json
+{
+  "version": 1,
+  "result": "error",
+  "payload": { "code": "lease_expired", "message": "lease is no longer active", "retryable": false }
+}
+```
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 400 | the body does not follow the schema, or a bound was violated |
+| `unsupported_version` | 400 | `version` is not 1 |
+| `result_rejected` | 400 | the result body violates the queue policy or its digest |
+| `unauthorized` | 401 | no credential proved authority for this action |
+| `queue_not_found` | 404 | no queue exists for this id, and the caller holds an operator credential |
+| `queue_closed` | 409 | the queue no longer accepts this change |
+| `lease_mismatch` | 409 | the lease identity does not match durable state |
+| `lease_expired` | 409 | the lease ended before the mutation arrived |
+| `progress_conflict` | 409 | progress moved backwards or changed its total |
+| `mutation_conflict` | 409 | a mutation id was reused with different content |
+| `result_conflict` | 409 | the unit already accepted a different result digest |
+| `unit_not_requeueable` | 409 | a selected unit is not an eligible failure |
+| `request_too_large` | 413 | the request body exceeds 2 MiB |
+| `internal` | 500 | the service failed internally |
+| `state_unavailable` | 503 | durable storage or the deployment configuration was unavailable; safe to retry |
+
+`retryable` is true only for `state_unavailable`. Every other code describes a
+condition that the same request will hit again.
+
+A worker credential is verified against the queue's own stored verifier, so a
+queue that does not exist and a credential that does not match are the same
+answer: `unauthorized`. Only an operator credential distinguishes them and gets
+`queue_not_found`. Without that rule an unauthenticated caller could learn which
+queue ids exist by watching for 404 instead of 401.
+
+Protocol v1 also defines `forbidden`, `worker_not_registered`, and
+`no_work_available`. CloudDeck never returns them: authority failures answer
+`unauthorized`, any credential that verifies against the queue may work it, and
+an unavailable unit answers `claimed` with no assignment. A client should still
+accept them, along with codes a later service may add.
+
+Error messages are sanitized. Storage and internal failures reach the Worker log
+only; the caller receives the code alone.
