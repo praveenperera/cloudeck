@@ -1,0 +1,1508 @@
+//! Validated values for durable leased-work queues
+
+use std::{
+    collections::BTreeSet,
+    fmt,
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    str::FromStr,
+};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::{Uuid, Variant, Version};
+
+use crate::{
+    hex,
+    random::{self, RandomError},
+};
+
+const MAX_OPAQUE_ID_BYTES: usize = 128;
+const MAX_SCHEMA_ID_BYTES: usize = 128;
+const MAX_PROGRESS_LABEL_BYTES: usize = 64;
+const MAX_WORK_UNITS: usize = 1_000_000;
+
+/// The default maximum serialized payload size for one work unit
+pub const DEFAULT_PAYLOAD_BYTES: u32 = 64 * 1024;
+/// The hard maximum serialized payload size for one work unit
+pub const MAX_PAYLOAD_BYTES: u32 = 256 * 1024;
+/// The default maximum serialized retained result size
+pub const DEFAULT_RESULT_BYTES: u32 = 64 * 1024;
+/// The hard maximum serialized retained result size
+pub const MAX_RESULT_BYTES: u32 = 1024 * 1024;
+
+/// A lowercase hexadecimal SHA-256 request digest
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestDigest(String);
+
+impl RequestDigest {
+    /// Encodes raw SHA-256 output into its canonical wire representation
+    #[must_use]
+    pub fn from_sha256(bytes: [u8; 32]) -> Self {
+        Self(hex::encode(&bytes))
+    }
+
+    /// Returns the canonical lowercase hexadecimal representation
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(RequestDigest, |value: &str| {
+    if hex::decode::<32>(value).is_none() {
+        return Err(WorkQueueValidationError::InvalidDigest);
+    }
+    Ok(Self(value.to_owned()))
+});
+
+/// A SHA-256 identity for the exact workload revision that runs a queue
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkloadRevision([u8; 32]);
+
+impl WorkloadRevision {
+    /// Hashes canonical workload bytes into a revision
+    #[must_use]
+    pub fn digest(canonical_workload: &[u8]) -> Self {
+        Self(Sha256::digest(canonical_workload).into())
+    }
+
+    /// Returns the raw SHA-256 bytes
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorkloadRevision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        hex::write(formatter, &self.0)
+    }
+}
+
+impl FromStr for WorkloadRevision {
+    type Err = WorkQueueValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(decode_hex::<32>(value, "workload revision")?))
+    }
+}
+
+serialize_display_from_str!(WorkloadRevision);
+
+/// An RFC 9562 UUID version 7 queue identifier
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkQueueId(String);
+
+impl WorkQueueId {
+    /// Validates a UUID as a canonical RFC 9562 version 7 queue identifier
+    pub fn from_uuid(uuid: Uuid) -> Result<Self, WorkQueueValidationError> {
+        validate_uuid_v7(uuid, "queue id")?;
+        Ok(Self(uuid.to_string()))
+    }
+
+    /// Returns the canonical lowercase UUID representation
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the parsed UUID
+    #[must_use]
+    pub fn as_uuid(&self) -> Uuid {
+        Uuid::parse_str(self.as_str()).expect("validated queue UUID remains valid")
+    }
+}
+
+string_value_impls!(WorkQueueId, |value: &str| {
+    let uuid = parse_canonical_uuid(value, "queue id")?;
+    Self::from_uuid(uuid)
+});
+
+/// A stable bounded identifier for one explicit work unit
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkUnitId(String);
+
+impl WorkUnitId {
+    /// Validates an opaque work-unit identifier
+    pub fn new(value: impl Into<String>) -> Result<Self, WorkQueueValidationError> {
+        Ok(Self(validate_opaque_id("work unit id", value.into())?))
+    }
+
+    /// Returns the identifier
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(WorkUnitId, |value: &str| Self::new(value));
+
+/// A stable bounded authenticated worker identifier
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkerId(String);
+
+impl WorkerId {
+    /// Validates an opaque worker identifier
+    pub fn new(value: impl Into<String>) -> Result<Self, WorkQueueValidationError> {
+        Ok(Self(validate_opaque_id("worker id", value.into())?))
+    }
+
+    /// Returns the identifier
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(WorkerId, |value: &str| Self::new(value));
+
+/// An unguessable 128-bit active lease identifier
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LeaseId([u8; 16]);
+
+impl LeaseId {
+    /// Generates a lease identifier with 128 bits of platform randomness
+    pub fn new() -> Result<Self, RandomError> {
+        let mut bytes = [0_u8; 16];
+        random::fill(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// Constructs a lease identifier from random bytes
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the random bytes
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for LeaseId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        hex::write(formatter, &self.0)
+    }
+}
+
+impl FromStr for LeaseId {
+    type Err = WorkQueueValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(decode_hex::<16>(value, "lease id")?))
+    }
+}
+
+serialize_display_from_str!(LeaseId);
+
+/// A caller-generated UUIDv7 identity for one protocol mutation
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutationId(String);
+
+impl MutationId {
+    /// Returns the canonical lowercase UUID representation
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(MutationId, |value: &str| {
+    let uuid = parse_canonical_uuid(value, "mutation id")?;
+    validate_uuid_v7(uuid, "mutation id")?;
+    Ok(Self(value.to_owned()))
+});
+
+/// A bounded opaque identifier describing the work payload schema
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PayloadSchemaId(String);
+
+impl PayloadSchemaId {
+    /// Validates a payload schema identifier
+    pub fn new(value: impl Into<String>) -> Result<Self, WorkQueueValidationError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > MAX_SCHEMA_ID_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(WorkQueueValidationError::InvalidBoundedString {
+                field: "payload schema id",
+                maximum: MAX_SCHEMA_ID_BYTES,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the schema identifier
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(PayloadSchemaId, |value: &str| Self::new(value));
+
+/// A bounded human-readable name for one progress unit
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProgressUnitLabel(String);
+
+impl ProgressUnitLabel {
+    /// Validates a progress unit label
+    pub fn new(value: impl Into<String>) -> Result<Self, WorkQueueValidationError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > MAX_PROGRESS_LABEL_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(WorkQueueValidationError::InvalidBoundedString {
+                field: "progress unit label",
+                maximum: MAX_PROGRESS_LABEL_BYTES,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the unit label
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+string_value_impls!(ProgressUnitLabel, |value: &str| Self::new(value));
+
+/// A lowercase hexadecimal SHA-256 payload, manifest, or result identity
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkPayloadDigest(RequestDigest);
+
+impl WorkPayloadDigest {
+    /// Hashes canonical bytes into a work payload digest
+    #[must_use]
+    pub fn digest(bytes: impl AsRef<[u8]>) -> Self {
+        Self(RequestDigest::from_sha256(
+            Sha256::digest(bytes.as_ref()).into(),
+        ))
+    }
+
+    /// Returns the canonical lowercase hexadecimal representation
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Returns the shared request digest representation
+    #[must_use]
+    pub fn as_request_digest(&self) -> &RequestDigest {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorkPayloadDigest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl FromStr for WorkPayloadDigest {
+    type Err = WorkQueueValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<RequestDigest>()
+            .map(Self)
+            .map_err(|_| WorkQueueValidationError::InvalidDigest)
+    }
+}
+
+serialize_display_from_str!(WorkPayloadDigest);
+
+/// The maximum serialized JSON payload bytes accepted for one work unit
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct PayloadSizeLimit(NonZeroU32);
+
+impl PayloadSizeLimit {
+    /// Validates a payload size limit against the compiled safety ceiling
+    pub fn new(bytes: u32) -> Result<Self, WorkQueueValidationError> {
+        bounded_nonzero_u32("maximum payload bytes", bytes, MAX_PAYLOAD_BYTES).map(Self)
+    }
+
+    /// Returns the limit in serialized bytes
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl Default for PayloadSizeLimit {
+    fn default() -> Self {
+        Self(NonZeroU32::new(DEFAULT_PAYLOAD_BYTES).expect("default payload limit is nonzero"))
+    }
+}
+
+impl TryFrom<u32> for PayloadSizeLimit {
+    type Error = WorkQueueValidationError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PayloadSizeLimit> for u32 {
+    fn from(value: PayloadSizeLimit) -> Self {
+        value.get()
+    }
+}
+
+/// The maximum serialized JSON result bytes retained for one work unit
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct ResultSizeLimit(NonZeroU32);
+
+impl ResultSizeLimit {
+    /// Validates a result size limit against the compiled safety ceiling
+    pub fn new(bytes: u32) -> Result<Self, WorkQueueValidationError> {
+        bounded_nonzero_u32("maximum result bytes", bytes, MAX_RESULT_BYTES).map(Self)
+    }
+
+    /// Returns the limit in serialized bytes
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl Default for ResultSizeLimit {
+    fn default() -> Self {
+        Self(NonZeroU32::new(DEFAULT_RESULT_BYTES).expect("default result limit is nonzero"))
+    }
+}
+
+impl TryFrom<u32> for ResultSizeLimit {
+    type Error = WorkQueueValidationError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ResultSizeLimit> for u32 {
+    fn from(value: ResultSizeLimit) -> Self {
+        value.get()
+    }
+}
+
+/// Lease lifetime in whole seconds
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct LeaseDurationSeconds(NonZeroU32);
+
+impl LeaseDurationSeconds {
+    /// The shortest supported lease
+    pub const MIN: u32 = 5;
+    /// The longest supported lease
+    pub const MAX: u32 = 24 * 60 * 60;
+
+    /// Validates a lease lifetime
+    pub fn new(seconds: u32) -> Result<Self, WorkQueueValidationError> {
+        if !(Self::MIN..=Self::MAX).contains(&seconds) {
+            return Err(WorkQueueValidationError::InvalidLeaseDuration {
+                minimum: Self::MIN,
+                maximum: Self::MAX,
+                actual: seconds,
+            });
+        }
+        Ok(Self(
+            NonZeroU32::new(seconds).expect("validated lease duration is nonzero"),
+        ))
+    }
+
+    /// Returns the lifetime in whole seconds
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<u32> for LeaseDurationSeconds {
+    type Error = WorkQueueValidationError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<LeaseDurationSeconds> for u32 {
+    fn from(value: LeaseDurationSeconds) -> Self {
+        value.get()
+    }
+}
+
+/// Queue-level upper bound for simultaneous active leases
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct MaximumActiveLeases(NonZeroU32);
+
+impl MaximumActiveLeases {
+    /// The compiled active-lease safety ceiling
+    pub const MAX: u32 = 100_000;
+
+    /// Validates an active lease limit
+    pub fn new(value: u32) -> Result<Self, WorkQueueValidationError> {
+        bounded_nonzero_u32("maximum active leases", value, Self::MAX).map(Self)
+    }
+
+    /// Returns the lease count
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<u32> for MaximumActiveLeases {
+    type Error = WorkQueueValidationError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<MaximumActiveLeases> for u32 {
+    fn from(value: MaximumActiveLeases) -> Self {
+        value.get()
+    }
+}
+
+/// Exact policy for retrying a complete work unit after lease loss or failure
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RetryPolicy {
+    max_attempts: NonZeroU16,
+    retry_worker_failures: bool,
+    retry_deadline_exceeded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryPolicyWire {
+    max_attempts: u16,
+    retry_worker_failures: bool,
+    retry_deadline_exceeded: bool,
+}
+
+impl<'de> Deserialize<'de> for RetryPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = RetryPolicyWire::deserialize(deserializer)?;
+        Self::new(
+            wire.max_attempts,
+            wire.retry_worker_failures,
+            wire.retry_deadline_exceeded,
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+impl RetryPolicy {
+    /// The compiled attempt-count safety ceiling
+    pub const MAX_ATTEMPTS: u16 = 1_000;
+
+    /// Constructs a bounded retry policy
+    pub fn new(
+        max_attempts: u16,
+        retry_worker_failures: bool,
+        retry_deadline_exceeded: bool,
+    ) -> Result<Self, WorkQueueValidationError> {
+        if max_attempts == 0 || max_attempts > Self::MAX_ATTEMPTS {
+            return Err(WorkQueueValidationError::InvalidBoundedCount {
+                field: "maximum attempts",
+                maximum: u64::from(Self::MAX_ATTEMPTS),
+                actual: u64::from(max_attempts),
+            });
+        }
+        Ok(Self {
+            max_attempts: NonZeroU16::new(max_attempts)
+                .expect("validated maximum attempts is nonzero"),
+            retry_worker_failures,
+            retry_deadline_exceeded,
+        })
+    }
+
+    /// Returns the maximum number of lease attempts, including the first
+    #[must_use]
+    pub const fn max_attempts(self) -> u16 {
+        self.max_attempts.get()
+    }
+
+    /// Returns whether a category is eligible for another attempt
+    #[must_use]
+    pub const fn retries(self, category: WorkFailureCategory) -> bool {
+        match category {
+            WorkFailureCategory::WorkerUnavailable | WorkFailureCategory::HandlerFailed => {
+                self.retry_worker_failures
+            }
+            WorkFailureCategory::DeadlineExceeded => self.retry_deadline_exceeded,
+            WorkFailureCategory::InvalidPayload
+            | WorkFailureCategory::InvalidResult
+            | WorkFailureCategory::ApplicationRejected => false,
+        }
+    }
+}
+
+/// Policy for storing optional work result bodies
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResultPolicy {
+    /// Persist only the result digest
+    DigestOnly,
+    /// Persist a JSON result body up to the given serialized byte count
+    RetainJson {
+        /// Maximum serialized JSON bytes retained per unit
+        max_bytes: ResultSizeLimit,
+    },
+}
+
+/// One immutable queue creation request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRequest {
+    /// Caller-supplied canonical UUIDv7 queue identity
+    pub queue_id: WorkQueueId,
+    /// Exact workload revision that defines payload and result behavior
+    pub workload_revision: WorkloadRevision,
+    /// Digest of the ordered work-unit manifest
+    pub manifest_digest: WorkPayloadDigest,
+    /// Opaque schema identifier shared with the workload
+    pub payload_schema: PayloadSchemaId,
+    /// Maximum serialized bytes in each inline unit payload
+    pub max_payload_bytes: PayloadSizeLimit,
+    /// Active lease lifetime in whole seconds
+    pub lease_duration_seconds: LeaseDurationSeconds,
+    /// Attempt and failure retry behavior
+    pub retry_policy: RetryPolicy,
+    /// Unit used by optional per-unit progress observations
+    pub progress_unit: Option<ProgressUnitLabel>,
+    /// Result-body retention behavior
+    pub result_policy: ResultPolicy,
+    /// Absolute queue deadline as Unix time in whole seconds
+    pub deadline_unix_seconds: i64,
+    /// Authoritative queue-level active lease limit
+    pub max_active_leases: MaximumActiveLeases,
+}
+
+impl QueueRequest {
+    /// Validates queue-level invariants that do not require the work manifest
+    pub fn validate(&self) -> Result<(), WorkQueueValidationError> {
+        if self.deadline_unix_seconds <= 0 {
+            return Err(WorkQueueValidationError::InvalidDeadline);
+        }
+        Ok(())
+    }
+
+    /// Computes the canonical SHA-256 identity of this immutable request
+    pub fn request_digest(&self) -> Result<RequestDigest, serde_json::Error> {
+        Ok(RequestDigest::from_sha256(
+            Sha256::digest(serde_json::to_vec(self)?).into(),
+        ))
+    }
+
+    /// Validates the complete explicit unit manifest against this request
+    pub fn validate_units(&self, units: &[WorkUnitSpec]) -> Result<(), WorkQueueValidationError> {
+        self.validate()?;
+        if units.is_empty() || units.len() > MAX_WORK_UNITS {
+            return Err(WorkQueueValidationError::InvalidBoundedCount {
+                field: "work units",
+                maximum: MAX_WORK_UNITS as u64,
+                actual: units.len() as u64,
+            });
+        }
+
+        let mut identifiers = BTreeSet::new();
+        for (expected_ordinal, unit) in units.iter().enumerate() {
+            let expected_ordinal = expected_ordinal as u64;
+            if unit.ordinal != expected_ordinal {
+                return Err(WorkQueueValidationError::NonCanonicalOrdinal {
+                    expected: expected_ordinal,
+                    actual: unit.ordinal,
+                });
+            }
+            if !identifiers.insert(&unit.unit_id) {
+                return Err(WorkQueueValidationError::DuplicateWorkUnit(
+                    unit.unit_id.clone(),
+                ));
+            }
+            unit.validate_payload(self.max_payload_bytes)?;
+            if self.progress_unit.is_none() && unit.progress_total.is_some() {
+                return Err(WorkQueueValidationError::ProgressUnitNotDeclared);
+            }
+        }
+
+        let actual = Self::manifest_digest(units)
+            .map_err(WorkQueueValidationError::ManifestSerialization)?;
+        if actual != self.manifest_digest {
+            return Err(WorkQueueValidationError::ManifestDigestMismatch {
+                expected: self.manifest_digest.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    /// Computes the digest of the ordered manifest without embedding payload bodies
+    pub fn manifest_digest(units: &[WorkUnitSpec]) -> Result<WorkPayloadDigest, serde_json::Error> {
+        #[derive(Serialize)]
+        struct ManifestEntry<'a> {
+            unit_id: &'a WorkUnitId,
+            ordinal: u64,
+            payload_digest: &'a WorkPayloadDigest,
+            progress_total: Option<NonZeroU64>,
+        }
+
+        let entries: Vec<_> = units
+            .iter()
+            .map(|unit| ManifestEntry {
+                unit_id: &unit.unit_id,
+                ordinal: unit.ordinal,
+                payload_digest: &unit.payload_digest,
+                progress_total: unit.progress_total,
+            })
+            .collect();
+        Ok(WorkPayloadDigest::digest(serde_json::to_vec(&entries)?))
+    }
+}
+
+/// One immutable work-unit definition
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkUnitSpec {
+    /// Stable identifier unique within the queue
+    pub unit_id: WorkUnitId,
+    /// Zero-based position in the submitted manifest
+    pub ordinal: u64,
+    /// Opaque JSON interpreted only by the workload
+    pub payload: Value,
+    /// SHA-256 of the canonical compact payload JSON
+    pub payload_digest: WorkPayloadDigest,
+    /// Optional total number of declared progress units
+    pub progress_total: Option<NonZeroU64>,
+}
+
+impl WorkUnitSpec {
+    /// Constructs a unit and computes its canonical payload digest
+    pub fn new(
+        unit_id: WorkUnitId,
+        ordinal: u64,
+        payload: Value,
+        progress_total: Option<NonZeroU64>,
+    ) -> Result<Self, serde_json::Error> {
+        let payload_digest = Self::digest_payload(&payload)?;
+        Ok(Self {
+            unit_id,
+            ordinal,
+            payload,
+            payload_digest,
+            progress_total,
+        })
+    }
+
+    /// Computes the digest of canonical compact JSON payload bytes
+    pub fn digest_payload(payload: &Value) -> Result<WorkPayloadDigest, serde_json::Error> {
+        Ok(WorkPayloadDigest::digest(serde_json::to_vec(payload)?))
+    }
+
+    /// Validates payload size and identity
+    pub fn validate_payload(
+        &self,
+        limit: PayloadSizeLimit,
+    ) -> Result<(), WorkQueueValidationError> {
+        let payload = serde_json::to_vec(&self.payload)
+            .map_err(WorkQueueValidationError::PayloadSerialization)?;
+        if payload.len() > limit.get() as usize {
+            return Err(WorkQueueValidationError::PayloadTooLarge {
+                maximum: limit.get(),
+                actual: payload.len(),
+            });
+        }
+        let actual = WorkPayloadDigest::digest(payload);
+        if actual != self.payload_digest {
+            return Err(WorkQueueValidationError::PayloadDigestMismatch {
+                expected: self.payload_digest.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Aggregate durable queue lifecycle
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueState {
+    /// The queue accepts claims
+    Active,
+    /// Cancellation is durable while active leases drain
+    Cancelling,
+    /// Every unit completed successfully
+    Completed,
+    /// Every unit is terminal and at least one failed
+    Failed,
+    /// Operator cancellation made every unit terminal
+    Cancelled,
+    /// The absolute queue deadline made every unit terminal
+    DeadlineExceeded,
+}
+
+impl QueueState {
+    /// Returns whether the aggregate outcome is final
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::DeadlineExceeded
+        )
+    }
+}
+
+/// Durable lifecycle of one independently claimable work unit
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkUnitState {
+    /// Eligible for a future claim
+    Pending,
+    /// Owned by one active lease
+    Leased,
+    /// Completed with an accepted result digest
+    Completed,
+    /// Reached a terminal failure
+    Failed,
+    /// Cancelled by queue intent
+    Cancelled,
+}
+
+impl WorkUnitState {
+    /// Returns whether this unit can no longer change
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Stable worker failure category with defined retry semantics
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkFailureCategory {
+    /// The worker or provider stopped before completion
+    WorkerUnavailable,
+    /// The application handler exited unsuccessfully
+    HandlerFailed,
+    /// The application exceeded its lease-safe deadline
+    DeadlineExceeded,
+    /// The worker cannot interpret the assigned payload
+    InvalidPayload,
+    /// The worker produced a malformed result
+    InvalidResult,
+    /// The application rejected the work as permanently invalid
+    ApplicationRejected,
+}
+
+/// A finite nonnegative progress rate measured in units per second
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct WorkRate(f64);
+
+impl WorkRate {
+    /// Validates a rate in progress units per second
+    pub fn new(units_per_second: f64) -> Result<Self, WorkQueueValidationError> {
+        if !units_per_second.is_finite() || units_per_second < 0.0 {
+            return Err(WorkQueueValidationError::InvalidRate);
+        }
+        Ok(Self(units_per_second))
+    }
+
+    /// Returns progress units per second
+    #[must_use]
+    pub const fn units_per_second(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for WorkRate {
+    type Error = WorkQueueValidationError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<WorkRate> for f64 {
+    fn from(value: WorkRate) -> Self {
+        value.units_per_second()
+    }
+}
+
+/// Latest monotonic observation for one active lease
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WorkProgress {
+    completed_units: u64,
+    total_units: Option<NonZeroU64>,
+    rate: Option<WorkRate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkProgressWire {
+    completed_units: u64,
+    total_units: Option<NonZeroU64>,
+    rate: Option<WorkRate>,
+}
+
+impl<'de> Deserialize<'de> for WorkProgress {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = WorkProgressWire::deserialize(deserializer)?;
+        Self::new(wire.completed_units, wire.total_units, wire.rate).map_err(de::Error::custom)
+    }
+}
+
+impl WorkProgress {
+    /// Constructs a validated progress observation
+    pub fn new(
+        completed_units: u64,
+        total_units: Option<NonZeroU64>,
+        rate: Option<WorkRate>,
+    ) -> Result<Self, WorkQueueValidationError> {
+        if total_units.is_some_and(|total| completed_units > total.get()) {
+            return Err(WorkQueueValidationError::ProgressExceedsTotal);
+        }
+        Ok(Self {
+            completed_units,
+            total_units,
+            rate,
+        })
+    }
+
+    /// Returns completed progress units
+    #[must_use]
+    pub const fn completed_units(self) -> u64 {
+        self.completed_units
+    }
+
+    /// Returns total progress units when the unit declares a total
+    #[must_use]
+    pub const fn total_units(self) -> Option<NonZeroU64> {
+        self.total_units
+    }
+
+    /// Returns the latest observed rate
+    #[must_use]
+    pub const fn rate(self) -> Option<WorkRate> {
+        self.rate
+    }
+
+    /// Validates that this observation does not move an active lease backwards
+    pub fn validate_monotonic_after(self, previous: Self) -> Result<(), WorkQueueValidationError> {
+        if self.completed_units < previous.completed_units
+            || self.total_units != previous.total_units
+        {
+            return Err(WorkQueueValidationError::ProgressMovedBackwards);
+        }
+        Ok(())
+    }
+}
+
+/// Complete lease-bound work assignment returned to one worker
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkAssignment {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Assigned unit
+    pub unit_id: WorkUnitId,
+    /// Opaque workload payload
+    pub payload: Value,
+    /// Expected canonical payload digest
+    pub payload_digest: WorkPayloadDigest,
+    /// Optional total number of declared progress units
+    pub progress_total: Option<NonZeroU64>,
+    /// Manifest ordinal
+    pub ordinal: u64,
+    /// Unguessable authority for active-lease mutations
+    pub lease_id: LeaseId,
+    /// One-based attempt number
+    pub attempt: NonZeroU16,
+    /// Lease issue time as Unix time in whole seconds
+    pub issued_at_unix_seconds: i64,
+    /// Lease expiry time as Unix time in whole seconds
+    pub expires_at_unix_seconds: i64,
+}
+
+impl WorkAssignment {
+    /// Validates the lease window and canonical payload identity
+    pub fn validate(&self) -> Result<(), WorkQueueValidationError> {
+        if self.issued_at_unix_seconds <= 0
+            || self.expires_at_unix_seconds <= self.issued_at_unix_seconds
+        {
+            return Err(WorkQueueValidationError::InvalidLeaseWindow);
+        }
+        let payload = serde_json::to_vec(&self.payload)
+            .map_err(WorkQueueValidationError::PayloadSerialization)?;
+        if payload.len() > MAX_PAYLOAD_BYTES as usize {
+            return Err(WorkQueueValidationError::PayloadTooLarge {
+                maximum: MAX_PAYLOAD_BYTES,
+                actual: payload.len(),
+            });
+        }
+        let actual = WorkPayloadDigest::digest(payload);
+        if actual != self.payload_digest {
+            return Err(WorkQueueValidationError::PayloadDigestMismatch {
+                expected: self.payload_digest.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Aggregate count and fresh-rate queue view
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueSummary {
+    /// Queue identity
+    pub queue_id: WorkQueueId,
+    /// Current aggregate lifecycle
+    pub state: QueueState,
+    /// Total submitted units
+    pub total_units: u64,
+    /// Units eligible for claim
+    pub pending_units: u64,
+    /// Units with active leases
+    pub leased_units: u64,
+    /// Successfully completed units
+    pub completed_units: u64,
+    /// Terminally failed units
+    pub failed_units: u64,
+    /// Cancelled units
+    pub cancelled_units: u64,
+    /// Number of attempts beyond each unit's first attempt
+    pub reschedule_count: u64,
+    /// Total leases issued
+    pub attempt_count: u64,
+    /// Workers with a fresh observation
+    pub active_workers: u32,
+    /// Workers whose latest observation is stale
+    pub stale_workers: u32,
+    /// Sum of fresh worker rates
+    pub aggregate_rate: Option<WorkRate>,
+    /// Estimated remaining whole seconds when rate semantics are available
+    pub eta_seconds: Option<u64>,
+}
+
+/// Freshness state of a registered worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerState {
+    /// The latest heartbeat or lease observation is fresh
+    Active,
+    /// The latest observation exceeded the service freshness threshold
+    Stale,
+}
+
+/// Latest bounded observation for one registered worker
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSummary {
+    /// Worker identity
+    pub worker_id: WorkerId,
+    /// Observation freshness
+    pub state: WorkerState,
+    /// Latest observation time as Unix time in whole seconds
+    pub last_seen_unix_seconds: i64,
+    /// Unit held by the worker, when any
+    pub active_unit_id: Option<WorkUnitId>,
+    /// Active lease held by the worker, when any
+    pub active_lease_id: Option<LeaseId>,
+    /// Latest active-lease progress
+    pub progress: Option<WorkProgress>,
+}
+
+/// A leased-work value violates a durable domain invariant
+#[derive(Debug, Error)]
+pub enum WorkQueueValidationError {
+    /// A UUID value is not valid syntax
+    #[error("invalid {field} UUID: {source}")]
+    InvalidUuid {
+        /// Domain field being parsed
+        field: &'static str,
+        /// UUID parser failure
+        #[source]
+        source: uuid::Error,
+    },
+    /// A UUID is not in its one canonical representation
+    #[error("{field} must use the canonical lowercase UUID representation")]
+    NonCanonicalUuid {
+        /// Domain field being parsed
+        field: &'static str,
+    },
+    /// A UUID is not RFC UUID version 7
+    #[error("{field} must be an RFC 9562 UUID version 7")]
+    UuidNotVersionSeven {
+        /// Domain field being parsed
+        field: &'static str,
+    },
+    /// A UUID does not use the RFC variant
+    #[error("{field} must use the RFC 9562 UUID variant")]
+    UuidNotRfcVariant {
+        /// Domain field being parsed
+        field: &'static str,
+    },
+    /// An opaque identifier is empty, too long, or contains control characters
+    #[error("{field} must contain 1 to {maximum} bytes without control characters")]
+    InvalidBoundedString {
+        /// Invalid domain field
+        field: &'static str,
+        /// Maximum UTF-8 byte count
+        maximum: usize,
+    },
+    /// A hexadecimal identity has the wrong syntax or length
+    #[error("{field} must contain exactly {digits} lowercase hexadecimal digits")]
+    InvalidHex {
+        /// Invalid domain field
+        field: &'static str,
+        /// Required hexadecimal digit count
+        digits: usize,
+    },
+    /// A SHA-256 digest has invalid syntax
+    #[error("work payload digest must contain 64 lowercase hexadecimal digits")]
+    InvalidDigest,
+    /// A bounded nonzero count is outside its supported range
+    #[error("{field} must be between 1 and {maximum}, got {actual}")]
+    InvalidBoundedCount {
+        /// Invalid domain field
+        field: &'static str,
+        /// Compiled safety ceiling
+        maximum: u64,
+        /// Supplied value
+        actual: u64,
+    },
+    /// A lease lifetime is outside its supported range
+    #[error("lease duration must be between {minimum} and {maximum} seconds, got {actual}")]
+    InvalidLeaseDuration {
+        /// Shortest supported lease in seconds
+        minimum: u32,
+        /// Longest supported lease in seconds
+        maximum: u32,
+        /// Supplied seconds
+        actual: u32,
+    },
+    /// An assignment lease does not have a positive increasing time window
+    #[error("work assignment lease must have positive issue time before expiry time")]
+    InvalidLeaseWindow,
+    /// An absolute deadline is not a positive Unix timestamp
+    #[error("queue deadline must be a positive Unix timestamp in seconds")]
+    InvalidDeadline,
+    /// A manifest ordinal is not its canonical zero-based position
+    #[error("manifest ordinal must be {expected}, got {actual}")]
+    NonCanonicalOrdinal {
+        /// Expected zero-based ordinal
+        expected: u64,
+        /// Supplied ordinal
+        actual: u64,
+    },
+    /// A manifest repeats a work-unit identifier
+    #[error("work unit id `{0}` appears more than once")]
+    DuplicateWorkUnit(WorkUnitId),
+    /// Unit progress was supplied without queue-level unit semantics
+    #[error("work-unit progress total requires a queue progress unit")]
+    ProgressUnitNotDeclared,
+    /// A manifest digest does not match its ordered units
+    #[error("manifest digest mismatch: expected {expected}, got {actual}")]
+    ManifestDigestMismatch {
+        /// Digest declared by the queue request
+        expected: WorkPayloadDigest,
+        /// Digest computed from the manifest
+        actual: WorkPayloadDigest,
+    },
+    /// A payload cannot be serialized to canonical JSON
+    #[error("failed to serialize work manifest: {0}")]
+    ManifestSerialization(#[source] serde_json::Error),
+    /// A payload cannot be serialized to canonical JSON
+    #[error("failed to serialize work payload: {0}")]
+    PayloadSerialization(#[source] serde_json::Error),
+    /// A serialized payload exceeds its queue policy
+    #[error("work payload is {actual} bytes; maximum is {maximum} bytes")]
+    PayloadTooLarge {
+        /// Maximum serialized bytes
+        maximum: u32,
+        /// Actual serialized bytes
+        actual: usize,
+    },
+    /// A payload body does not match its declared digest
+    #[error("payload digest mismatch: expected {expected}, got {actual}")]
+    PayloadDigestMismatch {
+        /// Digest declared by the unit
+        expected: WorkPayloadDigest,
+        /// Digest computed from the payload
+        actual: WorkPayloadDigest,
+    },
+    /// A progress rate is negative, infinite, or NaN
+    #[error("work rate must be finite and nonnegative")]
+    InvalidRate,
+    /// Completed progress is greater than the declared total
+    #[error("completed progress units cannot exceed total progress units")]
+    ProgressExceedsTotal,
+    /// A new progress observation is lower or changes the total
+    #[error("progress cannot move backwards or change its declared total within one lease")]
+    ProgressMovedBackwards,
+}
+
+fn validate_opaque_id(
+    field: &'static str,
+    value: String,
+) -> Result<String, WorkQueueValidationError> {
+    if value.is_empty() || value.len() > MAX_OPAQUE_ID_BYTES || value.chars().any(char::is_control)
+    {
+        return Err(WorkQueueValidationError::InvalidBoundedString {
+            field,
+            maximum: MAX_OPAQUE_ID_BYTES,
+        });
+    }
+    Ok(value)
+}
+
+fn parse_canonical_uuid(
+    value: &str,
+    field: &'static str,
+) -> Result<Uuid, WorkQueueValidationError> {
+    let uuid = Uuid::parse_str(value)
+        .map_err(|source| WorkQueueValidationError::InvalidUuid { field, source })?;
+    if uuid.to_string() != value {
+        return Err(WorkQueueValidationError::NonCanonicalUuid { field });
+    }
+    Ok(uuid)
+}
+
+fn validate_uuid_v7(uuid: Uuid, field: &'static str) -> Result<(), WorkQueueValidationError> {
+    if uuid.get_version() != Some(Version::SortRand) {
+        return Err(WorkQueueValidationError::UuidNotVersionSeven { field });
+    }
+    if uuid.get_variant() != Variant::RFC4122 {
+        return Err(WorkQueueValidationError::UuidNotRfcVariant { field });
+    }
+    Ok(())
+}
+
+fn bounded_nonzero_u32(
+    field: &'static str,
+    value: u32,
+    maximum: u32,
+) -> Result<NonZeroU32, WorkQueueValidationError> {
+    if value == 0 || value > maximum {
+        return Err(WorkQueueValidationError::InvalidBoundedCount {
+            field,
+            maximum: u64::from(maximum),
+            actual: u64::from(value),
+        });
+    }
+    Ok(NonZeroU32::new(value).expect("validated bounded count is nonzero"))
+}
+
+fn decode_hex<const N: usize>(
+    value: &str,
+    field: &'static str,
+) -> Result<[u8; N], WorkQueueValidationError> {
+    hex::decode::<N>(value).ok_or(WorkQueueValidationError::InvalidHex {
+        field,
+        digits: N * 2,
+    })
+}
+
+macro_rules! string_value_impls {
+    ($type:ty, $parse:expr) => {
+        impl fmt::Display for $type {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $type {
+            type Err = WorkQueueValidationError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                ($parse)(value)
+            }
+        }
+
+        impl Serialize for $type {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                String::deserialize(deserializer)?
+                    .parse()
+                    .map_err(de::Error::custom)
+            }
+        }
+    };
+}
+
+macro_rules! serialize_display_from_str {
+    ($type:ty) => {
+        impl Serialize for $type {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str(&self.to_string())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                String::deserialize(deserializer)?
+                    .parse()
+                    .map_err(de::Error::custom)
+            }
+        }
+    };
+}
+
+use serialize_display_from_str;
+use string_value_impls;
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU16, NonZeroU64};
+
+    use serde_json::json;
+    use uuid::{Uuid, Variant, Version};
+
+    use super::{
+        LeaseId, MutationId, PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueRequest,
+        ResultPolicy, RetryPolicy, WorkAssignment, WorkPayloadDigest, WorkProgress, WorkQueueId,
+        WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec, WorkerId, WorkloadRevision,
+    };
+    use crate::domain::MaximumActiveLeases;
+
+    fn units() -> Vec<WorkUnitSpec> {
+        vec![
+            WorkUnitSpec::new(
+                WorkUnitId::new("first").unwrap(),
+                0,
+                json!({"range": [0, 10]}),
+                NonZeroU64::new(10),
+            )
+            .unwrap(),
+            WorkUnitSpec::new(
+                WorkUnitId::new("second").unwrap(),
+                1,
+                json!({"range": [10, 20]}),
+                NonZeroU64::new(10),
+            )
+            .unwrap(),
+        ]
+    }
+
+    fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
+        QueueRequest {
+            queue_id: "01912345-6789-7abc-8def-0123456789ab".parse().unwrap(),
+            workload_revision: WorkloadRevision::digest(b"worker"),
+            manifest_digest: QueueRequest::manifest_digest(units).unwrap(),
+            payload_schema: PayloadSchemaId::new("example/range-v1").unwrap(),
+            max_payload_bytes: PayloadSizeLimit::default(),
+            lease_duration_seconds: 60_u32.try_into().unwrap(),
+            retry_policy: RetryPolicy::new(3, true, true).unwrap(),
+            progress_unit: Some(ProgressUnitLabel::new("items").unwrap()),
+            result_policy: ResultPolicy::DigestOnly,
+            deadline_unix_seconds: 2_000_000_000,
+            max_active_leases: MaximumActiveLeases::new(8).unwrap(),
+        }
+    }
+
+    #[test]
+    fn identifiers_use_bounded_canonical_wire_values() {
+        let queue = "01912345-6789-7abc-8def-0123456789ab"
+            .parse::<WorkQueueId>()
+            .unwrap();
+        assert_eq!(queue.as_uuid().get_version(), Some(Version::SortRand));
+        assert_eq!(queue.as_uuid().get_variant(), Variant::RFC4122);
+        assert_eq!(queue.to_string().parse::<WorkQueueId>().unwrap(), queue);
+        assert!(
+            "01912345-6789-7ABC-8DEF-0123456789AB"
+                .parse::<WorkQueueId>()
+                .is_err()
+        );
+
+        let mutation = "01912345-6789-7abc-8def-0123456789ac"
+            .parse::<MutationId>()
+            .unwrap();
+        assert_eq!(
+            mutation.to_string().parse::<MutationId>().unwrap(),
+            mutation
+        );
+        assert!(WorkUnitId::new("").is_err());
+        assert!(WorkerId::new("x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn lease_ids_are_random_128_bit_canonical_hex() {
+        let first = LeaseId::new().unwrap();
+        let second = LeaseId::new().unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(first.to_string().len(), 32);
+        assert_eq!(first.to_string().parse::<LeaseId>().unwrap(), first);
+        assert!("AA".repeat(16).parse::<LeaseId>().is_err());
+    }
+
+    #[test]
+    fn queue_validation_binds_order_identity_payload_and_progress() {
+        let units = units();
+        let request = queue_request(&units);
+        assert!(request.validate_units(&units).is_ok());
+
+        let mut reordered = units.clone();
+        reordered.swap(0, 1);
+        assert!(matches!(
+            request.validate_units(&reordered),
+            Err(WorkQueueValidationError::NonCanonicalOrdinal { .. })
+        ));
+
+        let mut changed = units;
+        changed[0].payload = json!({"range": [0, 11]});
+        assert!(matches!(
+            request.validate_units(&changed),
+            Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn request_digest_is_stable_and_changes_with_policy() {
+        let units = units();
+        let mut request = queue_request(&units);
+        let original = request.request_digest().unwrap();
+        assert_eq!(original, request.request_digest().unwrap());
+
+        request.retry_policy = RetryPolicy::new(4, true, true).unwrap();
+        assert_ne!(original, request.request_digest().unwrap());
+    }
+
+    #[test]
+    fn payload_and_result_limits_enforce_compiled_ceilings() {
+        assert!(PayloadSizeLimit::new(0).is_err());
+        assert!(PayloadSizeLimit::new(super::MAX_PAYLOAD_BYTES).is_ok());
+        assert!(PayloadSizeLimit::new(super::MAX_PAYLOAD_BYTES + 1).is_err());
+        assert!(super::ResultSizeLimit::new(super::MAX_RESULT_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn progress_is_bounded_and_monotonic_within_one_lease() {
+        let total = NonZeroU64::new(100);
+        let first = WorkProgress::new(10, total, Some(WorkRate::new(2.5).unwrap())).unwrap();
+        let next = WorkProgress::new(20, total, Some(WorkRate::new(3.0).unwrap())).unwrap();
+
+        assert!(next.validate_monotonic_after(first).is_ok());
+        assert!(matches!(
+            first.validate_monotonic_after(next),
+            Err(WorkQueueValidationError::ProgressMovedBackwards)
+        ));
+        assert!(WorkProgress::new(101, total, None).is_err());
+        assert!(WorkRate::new(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn typed_values_reject_unknown_json_fields() {
+        let json = r#"{"max_attempts":3,"retry_worker_failures":true,"retry_deadline_exceeded":true,"surprise":1}"#;
+        assert!(serde_json::from_str::<RetryPolicy>(json).is_err());
+
+        let too_many_attempts = format!(
+            r#"{{"max_attempts":{},"retry_worker_failures":true,"retry_deadline_exceeded":true}}"#,
+            RetryPolicy::MAX_ATTEMPTS + 1
+        );
+        assert!(serde_json::from_str::<RetryPolicy>(&too_many_attempts).is_err());
+
+        let impossible_progress = r#"{"completed_units":11,"total_units":10,"rate":null}"#;
+        assert!(serde_json::from_str::<WorkProgress>(impossible_progress).is_err());
+    }
+
+    #[test]
+    fn uuid_validation_rejects_non_v7_values() {
+        assert!(matches!(
+            WorkQueueId::from_uuid(Uuid::nil()),
+            Err(WorkQueueValidationError::UuidNotVersionSeven { .. })
+        ));
+    }
+
+    #[test]
+    fn digest_wrapper_matches_sha256_and_round_trips() {
+        let digest = WorkPayloadDigest::digest(b"payload");
+        assert_eq!(digest.as_str().len(), 64);
+        assert_eq!(
+            digest.to_string().parse::<WorkPayloadDigest>().unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn workload_revisions_use_canonical_lowercase_hex() {
+        let revision = WorkloadRevision::digest(b"worker");
+        assert_eq!(revision.to_string().len(), 64);
+        assert_eq!(
+            revision.to_string().parse::<WorkloadRevision>().unwrap(),
+            revision
+        );
+        assert!(
+            revision
+                .to_string()
+                .to_uppercase()
+                .parse::<WorkloadRevision>()
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_string(&revision).unwrap(),
+            format!("\"{revision}\"")
+        );
+    }
+
+    #[test]
+    fn assignments_bind_payloads_to_valid_lease_windows() {
+        let payload = json!({"range": [0, 10]});
+        let mut assignment = WorkAssignment {
+            queue_id: "01912345-6789-7abc-8def-0123456789ab".parse().unwrap(),
+            unit_id: WorkUnitId::new("first").unwrap(),
+            payload_digest: WorkUnitSpec::digest_payload(&payload).unwrap(),
+            payload,
+            progress_total: NonZeroU64::new(10),
+            ordinal: 0,
+            lease_id: LeaseId::from_bytes([1; 16]),
+            attempt: NonZeroU16::new(1).unwrap(),
+            issued_at_unix_seconds: 100,
+            expires_at_unix_seconds: 160,
+        };
+        assert!(assignment.validate().is_ok());
+
+        assignment.payload = json!({"range": [0, 11]});
+        assert!(matches!(
+            assignment.validate(),
+            Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
+        ));
+    }
+}

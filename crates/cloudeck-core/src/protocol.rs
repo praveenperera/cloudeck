@@ -1,0 +1,999 @@
+//! Separately versioned wire types for durable leased-work services
+
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::{Value, value::RawValue};
+use thiserror::Error;
+
+use crate::domain::{
+    LeaseId, MAX_RESULT_BYTES, MutationId, QueueSummary, ResultPolicy, WorkAssignment,
+    WorkFailureCategory, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkUnitId, WorkUnitState,
+    WorkerId, WorkerSummary,
+};
+
+/// Current durable leased-work protocol major version
+pub const WORK_PROTOCOL_VERSION: u16 = 1;
+/// Maximum UTF-8 bytes in a worker failure reason
+pub const MAX_FAILURE_REASON_BYTES: usize = 1_024;
+/// Maximum unit identifiers in one explicit operator requeue request
+pub const MAX_REQUEUE_UNITS: usize = 10_000;
+/// Maximum unit events returned by one operator inspection
+pub const MAX_UNIT_INSPECTION_EVENTS: u16 = 256;
+
+/// A versioned leased-work request envelope
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkProtocolRequest {
+    /// Protocol major version
+    pub version: u16,
+    /// Operation-specific request body
+    #[serde(flatten)]
+    pub action: WorkAction,
+}
+
+impl WorkProtocolRequest {
+    /// Constructs an envelope using the current protocol version
+    #[must_use]
+    pub const fn new(action: WorkAction) -> Self {
+        Self {
+            version: WORK_PROTOCOL_VERSION,
+            action,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkProtocolRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // decode outside adjacent-tag buffering so retained result bytes remain exact
+        let request = RawWorkProtocolRequest::deserialize(deserializer)?;
+        let payload = request.payload.get();
+        let action = match request.action {
+            WorkActionName::Register => decode_action(payload, WorkAction::Register),
+            WorkActionName::Claim => decode_action(payload, WorkAction::Claim),
+            WorkActionName::Renew => decode_action(payload, WorkAction::Renew),
+            WorkActionName::Complete => decode_action(payload, WorkAction::Complete),
+            WorkActionName::Fail => decode_action(payload, WorkAction::Fail),
+            WorkActionName::Heartbeat => decode_action(payload, WorkAction::Heartbeat),
+            WorkActionName::QueueSummary => decode_action(payload, WorkAction::QueueSummary),
+            WorkActionName::WorkerSummaries => decode_action(payload, WorkAction::WorkerSummaries),
+            WorkActionName::UnitInspection => decode_action(payload, WorkAction::UnitInspection),
+            WorkActionName::Cancel => decode_action(payload, WorkAction::Cancel),
+            WorkActionName::Requeue => decode_action(payload, WorkAction::Requeue),
+        }
+        .map_err(de::Error::custom)?;
+
+        Ok(Self {
+            version: request.version,
+            action,
+        })
+    }
+}
+
+fn decode_action<T>(
+    payload: &str,
+    action: impl FnOnce(T) -> WorkAction,
+) -> Result<WorkAction, serde_json::Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_str(payload).map(action)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkProtocolRequest {
+    version: u16,
+    action: WorkActionName,
+    payload: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkActionName {
+    Register,
+    Claim,
+    Renew,
+    Complete,
+    Fail,
+    Heartbeat,
+    QueueSummary,
+    WorkerSummaries,
+    UnitInspection,
+    Cancel,
+    Requeue,
+}
+
+/// Operations supported by a version-1 leased-work service
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "payload", rename_all = "snake_case")]
+pub enum WorkAction {
+    /// Register or authenticate a queue-scoped worker identity
+    Register(RegisterWorkerRequest),
+    /// Claim the next deterministic eligible unit
+    Claim(ClaimWorkRequest),
+    /// Extend an active lease with monotonic progress
+    Renew(RenewLeaseRequest),
+    /// Accept one final result for an active lease
+    Complete(CompleteLeaseRequest),
+    /// Record one typed active-lease failure
+    Fail(FailLeaseRequest),
+    /// Record worker liveness while it holds no work
+    Heartbeat(HeartbeatRequest),
+    /// Inspect aggregate queue progress
+    QueueSummary(QueueSummaryRequest),
+    /// Inspect registered worker observations
+    WorkerSummaries(WorkerSummariesRequest),
+    /// Inspect one unit, its retained result, and a bounded event page
+    UnitInspection(UnitInspectionRequest),
+    /// Record monotonic operator cancellation intent
+    Cancel(CancelQueueRequest),
+    /// Requeue selected terminal failures through operator authority
+    Requeue(RequeueWorkUnitsRequest),
+}
+
+impl WorkAction {
+    /// Returns whether the operation changes durable or latest-observation state
+    #[must_use]
+    pub const fn is_mutating(&self) -> bool {
+        !matches!(
+            self,
+            Self::QueueSummary(_) | Self::WorkerSummaries(_) | Self::UnitInspection(_)
+        )
+    }
+
+    /// Returns the stable operation name used in diagnostics
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Register(_) => "register",
+            Self::Claim(_) => "claim",
+            Self::Renew(_) => "renew",
+            Self::Complete(_) => "complete",
+            Self::Fail(_) => "fail",
+            Self::Heartbeat(_) => "heartbeat",
+            Self::QueueSummary(_) => "queue_summary",
+            Self::WorkerSummaries(_) => "worker_summaries",
+            Self::UnitInspection(_) => "unit_inspection",
+            Self::Cancel(_) => "cancel",
+            Self::Requeue(_) => "requeue",
+        }
+    }
+}
+
+/// Queue and worker identity supplied when a worker first connects
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterWorkerRequest {
+    /// Queue protected by the HTTP credential
+    pub queue_id: WorkQueueId,
+    /// Stable worker identity
+    pub worker_id: WorkerId,
+    /// Idempotency identity for this registration
+    pub mutation_id: MutationId,
+}
+
+/// Idempotent request for the next eligible unit
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimWorkRequest {
+    /// Queue to claim from
+    pub queue_id: WorkQueueId,
+    /// Authenticated worker making the claim
+    pub worker_id: WorkerId,
+    /// Identity that returns the same still-active lease after uncertain delivery
+    pub mutation_id: MutationId,
+}
+
+/// Complete authority required for any active-lease mutation
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveLeaseIdentity {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Leased work unit
+    pub unit_id: WorkUnitId,
+    /// Authenticated lease holder
+    pub worker_id: WorkerId,
+    /// Unguessable active lease authority
+    pub lease_id: LeaseId,
+}
+
+/// Idempotent active-lease renewal
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewLeaseRequest {
+    /// Complete active lease identity
+    pub lease: ActiveLeaseIdentity,
+    /// Idempotency identity for this observation
+    pub mutation_id: MutationId,
+    /// Latest monotonic progress, when the queue defines progress semantics
+    pub progress: Option<WorkProgress>,
+}
+
+/// A bounded opaque JSON result body
+#[derive(Debug, Clone)]
+pub struct WorkResultBody {
+    raw: Box<RawValue>,
+    value: Value,
+}
+
+impl PartialEq for WorkResultBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw.get() == other.raw.get()
+    }
+}
+
+impl Eq for WorkResultBody {}
+
+impl WorkResultBody {
+    /// Validates a result against the compiled retained-result safety ceiling
+    pub fn new(value: Value) -> Result<Self, WorkProtocolValueError> {
+        let encoded =
+            serde_json::to_string(&value).map_err(WorkProtocolValueError::EncodeResult)?;
+        let raw = RawValue::from_string(encoded).map_err(WorkProtocolValueError::EncodeResult)?;
+        if raw.get().len() > MAX_RESULT_BYTES as usize {
+            return Err(WorkProtocolValueError::ResultTooLarge {
+                maximum: MAX_RESULT_BYTES,
+                actual: raw.get().len(),
+            });
+        }
+
+        Ok(Self { raw, value })
+    }
+
+    /// Returns the opaque JSON value
+    #[must_use]
+    pub const fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Consumes the wrapper and returns the opaque JSON value
+    #[must_use]
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// Returns the exact UTF-8 JSON representation bound by this result's digest
+    #[must_use]
+    pub fn raw_json(&self) -> &str {
+        self.raw.get()
+    }
+
+    /// Returns the SHA-256 identity of the exact JSON body
+    pub fn digest(&self) -> Result<WorkPayloadDigest, WorkProtocolValueError> {
+        Ok(WorkPayloadDigest::digest(self.raw.get().as_bytes()))
+    }
+
+    /// Validates this result body against a queue's retention policy
+    pub fn validate_policy(&self, policy: ResultPolicy) -> Result<(), WorkProtocolValueError> {
+        let ResultPolicy::RetainJson { max_bytes } = policy else {
+            return Err(WorkProtocolValueError::ResultBodyNotRetained);
+        };
+        let actual = self.raw.get().len();
+        if actual > max_bytes.get() as usize {
+            return Err(WorkProtocolValueError::ResultTooLarge {
+                maximum: max_bytes.get(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for WorkResultBody {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkResultBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if raw.get().len() > MAX_RESULT_BYTES as usize {
+            return Err(de::Error::custom(WorkProtocolValueError::ResultTooLarge {
+                maximum: MAX_RESULT_BYTES,
+                actual: raw.get().len(),
+            }));
+        }
+        let value = serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+
+        Ok(Self { raw, value })
+    }
+}
+
+/// Idempotent active-lease completion
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteLeaseRequest {
+    /// Complete active lease identity
+    pub lease: ActiveLeaseIdentity,
+    /// Idempotency identity for this completion delivery
+    pub mutation_id: MutationId,
+    /// Digest of the canonical application result, retained even without a body
+    pub result_digest: WorkPayloadDigest,
+    /// Optional bounded JSON body allowed by the queue result policy
+    pub result: Option<WorkResultBody>,
+}
+
+impl CompleteLeaseRequest {
+    /// Validates the optional result body against a queue's exact policy
+    pub fn validate_result_policy(
+        &self,
+        policy: ResultPolicy,
+    ) -> Result<(), WorkProtocolValueError> {
+        match &self.result {
+            Some(result) => {
+                result.validate_policy(policy)?;
+                if result.digest()? != self.result_digest {
+                    return Err(WorkProtocolValueError::ResultDigestMismatch);
+                }
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// A bounded sanitized worker failure reason
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkFailureReason(String);
+
+impl WorkFailureReason {
+    /// Validates a sanitized nonempty reason
+    pub fn new(value: impl Into<String>) -> Result<Self, WorkProtocolValueError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > MAX_FAILURE_REASON_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(WorkProtocolValueError::InvalidFailureReason);
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the sanitized reason
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorkFailureReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkFailureReason {
+    type Err = WorkProtocolValueError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl Serialize for WorkFailureReason {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkFailureReason {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+/// Idempotent active-lease failure report
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailLeaseRequest {
+    /// Complete active lease identity
+    pub lease: ActiveLeaseIdentity,
+    /// Idempotency identity for this failure delivery
+    pub mutation_id: MutationId,
+    /// Stable application-independent failure category
+    pub category: WorkFailureCategory,
+    /// Sanitized bounded diagnostic
+    pub reason: WorkFailureReason,
+}
+
+/// Idempotent idle worker liveness observation
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatRequest {
+    /// Queue protected by the HTTP credential
+    pub queue_id: WorkQueueId,
+    /// Authenticated idle worker
+    pub worker_id: WorkerId,
+    /// Idempotency identity for this observation
+    pub mutation_id: MutationId,
+}
+
+/// Read-only queue summary request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueSummaryRequest {
+    /// Queue to inspect
+    pub queue_id: WorkQueueId,
+}
+
+/// Read-only worker summary request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSummariesRequest {
+    /// Queue whose workers are inspected
+    pub queue_id: WorkQueueId,
+}
+
+/// Bounded operator-only inspection request for one work unit
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitInspectionRequest {
+    /// Queue containing the unit
+    pub queue_id: WorkQueueId,
+    /// Unit to inspect
+    pub unit_id: WorkUnitId,
+    /// Return events with a larger sequence
+    #[serde(default)]
+    pub after_event_sequence: u64,
+    /// Maximum event rows to return
+    pub event_limit: u16,
+}
+
+impl UnitInspectionRequest {
+    /// Validates the nonzero bounded event page size
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.event_limit == 0 || self.event_limit > MAX_UNIT_INSPECTION_EVENTS {
+            return Err(WorkProtocolValueError::InvalidInspectionEventLimit {
+                actual: self.event_limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One append-only work-unit event returned to an operator
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkUnitEvent {
+    /// Queue-wide durable event sequence
+    pub sequence: u64,
+    /// Lease related to the event, when present
+    pub lease_id: Option<LeaseId>,
+    /// Stable event kind
+    pub kind: String,
+    /// Observation time as Unix seconds
+    pub observed_at_unix_seconds: i64,
+    /// Bounded event detail, when present
+    pub detail: Option<String>,
+}
+
+/// Bounded operator view of one unit and its retained output
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkUnitInspection {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Current durable state
+    pub state: WorkUnitState,
+    /// Number of issued lease attempts
+    pub attempt_count: u16,
+    /// Accepted result identity, when completed
+    pub result_digest: Option<WorkPayloadDigest>,
+    /// Retained JSON result body, when queue policy permits it
+    pub result: Option<Value>,
+    /// Stable terminal failure category, when present
+    pub failure_category: Option<WorkFailureCategory>,
+    /// Sanitized terminal failure reason, when present
+    pub failure_reason: Option<String>,
+    /// Bounded append-only event page
+    pub events: Vec<WorkUnitEvent>,
+    /// Last returned sequence for a later page
+    pub next_event_sequence: u64,
+}
+
+/// Idempotent operator cancellation request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelQueueRequest {
+    /// Queue to cancel
+    pub queue_id: WorkQueueId,
+    /// Idempotency identity for cancellation intent
+    pub mutation_id: MutationId,
+}
+
+/// Explicit idempotent operator requeue request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequeueWorkUnitsRequest {
+    /// Queue containing the terminal failures
+    pub queue_id: WorkQueueId,
+    /// Idempotency identity for the exact selected set
+    pub mutation_id: MutationId,
+    /// Selected terminally failed unit identifiers
+    pub unit_ids: Vec<WorkUnitId>,
+}
+
+impl RequeueWorkUnitsRequest {
+    /// Validates a nonempty bounded set without duplicate units
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.unit_ids.is_empty() || self.unit_ids.len() > MAX_REQUEUE_UNITS {
+            return Err(WorkProtocolValueError::InvalidRequeueCount {
+                actual: self.unit_ids.len(),
+            });
+        }
+        let mut sorted = self.unit_ids.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(WorkProtocolValueError::DuplicateRequeueUnit);
+        }
+        Ok(())
+    }
+}
+
+/// A versioned leased-work response envelope
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkProtocolResponse {
+    /// Protocol major version
+    pub version: u16,
+    /// Successful operation result or structured failure
+    #[serde(flatten)]
+    pub result: WorkResult,
+}
+
+impl WorkProtocolResponse {
+    /// Constructs an envelope using the current protocol version
+    #[must_use]
+    pub const fn new(result: WorkResult) -> Self {
+        Self {
+            version: WORK_PROTOCOL_VERSION,
+            result,
+        }
+    }
+}
+
+/// Successful and failed leased-work results
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", content = "payload", rename_all = "snake_case")]
+pub enum WorkResult {
+    /// Worker registration was accepted
+    Registered(MutationReceipt),
+    /// Claim resolved to an assignment or confirmed that no work is available
+    Claimed(ClaimOutcome),
+    /// Lease expiry was extended or queue cancellation was observed
+    Renewed(RenewalOutcome),
+    /// Completion was durably accepted or returned from stored history
+    Completed(CompletionOutcome),
+    /// Failure was durably accepted
+    Failed(FailureOutcome),
+    /// Idle heartbeat was accepted
+    Heartbeat(MutationReceipt),
+    /// Aggregate queue summary
+    QueueSummary(QueueSummary),
+    /// Latest worker summaries
+    WorkerSummaries(Vec<WorkerSummary>),
+    /// One bounded operator-only unit inspection
+    UnitInspection(WorkUnitInspection),
+    /// Queue cancellation intent was accepted
+    Cancelled(MutationReceipt),
+    /// Selected failures were requeued
+    Requeued(RequeueOutcome),
+    /// Stable structured service rejection
+    Error(WorkProtocolError),
+}
+
+/// Receipt for a mutation with no additional result data
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationReceipt {
+    /// Idempotency identity accepted by the service
+    pub mutation_id: MutationId,
+}
+
+/// Claim result bound to its idempotency identity
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimOutcome {
+    /// Claim identity that created or recovered this result
+    pub mutation_id: MutationId,
+    /// Active assignment, or none when no unit is eligible
+    pub assignment: Option<WorkAssignment>,
+}
+
+/// Lease renewal result
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalOutcome {
+    /// Renewal identity accepted by the service
+    pub mutation_id: MutationId,
+    /// New lease expiry as Unix time in whole seconds
+    pub expires_at_unix_seconds: i64,
+    /// Whether durable cancellation intent requires the worker to stop
+    pub queue_cancelled: bool,
+}
+
+/// Idempotent completion result
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionOutcome {
+    /// Completion mutation identity
+    pub mutation_id: MutationId,
+    /// Digest of the one accepted result
+    pub result_digest: WorkPayloadDigest,
+    /// Whether the outcome came from an earlier accepted delivery
+    pub already_accepted: bool,
+}
+
+/// Durable failure transition result
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailureOutcome {
+    /// Failure mutation identity
+    pub mutation_id: MutationId,
+    /// Resulting pending or terminal state
+    pub unit_state: WorkUnitState,
+}
+
+/// Explicit terminal-failure requeue result
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequeueOutcome {
+    /// Requeue mutation identity
+    pub mutation_id: MutationId,
+    /// Number of selected units moved to pending
+    pub requeued_units: u32,
+}
+
+/// Structured leased-work service error safe to log
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkProtocolError {
+    /// Stable machine-readable error code
+    pub code: WorkErrorCode,
+    /// Sanitized human-readable message
+    pub message: String,
+    /// Whether the same idempotent request can be retried
+    pub retryable: bool,
+}
+
+/// Stable protocol-v1 leased-work error code
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkErrorCode {
+    /// Request JSON does not follow the protocol schema
+    InvalidRequest,
+    /// Request uses an unsupported protocol version
+    UnsupportedVersion,
+    /// Request body exceeds the service bound
+    RequestTooLarge,
+    /// HTTP authentication failed
+    Unauthorized,
+    /// Credential does not grant this queue or operator action
+    Forbidden,
+    /// Queue does not exist
+    QueueNotFound,
+    /// Worker does not exist or is not registered
+    WorkerNotRegistered,
+    /// Queue is no longer accepting claims
+    QueueClosed,
+    /// No unit is currently eligible
+    NoWorkAvailable,
+    /// Active lease identity does not match durable state
+    LeaseMismatch,
+    /// Active lease expired before the mutation was accepted
+    LeaseExpired,
+    /// Progress moved backwards within one active lease
+    ProgressConflict,
+    /// An idempotency identity was reused with different content
+    MutationConflict,
+    /// An accepted completion has another result digest
+    ResultConflict,
+    /// Optional result body violates the queue policy
+    ResultRejected,
+    /// Selected work unit is not an eligible terminal failure
+    UnitNotRequeueable,
+    /// Durable state rejected an invariant or database operation
+    StateUnavailable,
+    /// Service failed internally
+    Internal,
+    /// A newer service returned a code unknown to this client
+    Unknown(String),
+}
+
+impl WorkErrorCode {
+    /// Returns the stable wire label
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::RequestTooLarge => "request_too_large",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::QueueNotFound => "queue_not_found",
+            Self::WorkerNotRegistered => "worker_not_registered",
+            Self::QueueClosed => "queue_closed",
+            Self::NoWorkAvailable => "no_work_available",
+            Self::LeaseMismatch => "lease_mismatch",
+            Self::LeaseExpired => "lease_expired",
+            Self::ProgressConflict => "progress_conflict",
+            Self::MutationConflict => "mutation_conflict",
+            Self::ResultConflict => "result_conflict",
+            Self::ResultRejected => "result_rejected",
+            Self::UnitNotRequeueable => "unit_not_requeueable",
+            Self::StateUnavailable => "state_unavailable",
+            Self::Internal => "internal",
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
+impl From<String> for WorkErrorCode {
+    fn from(code: String) -> Self {
+        match code.as_str() {
+            "invalid_request" => Self::InvalidRequest,
+            "unsupported_version" => Self::UnsupportedVersion,
+            "request_too_large" => Self::RequestTooLarge,
+            "unauthorized" => Self::Unauthorized,
+            "forbidden" => Self::Forbidden,
+            "queue_not_found" => Self::QueueNotFound,
+            "worker_not_registered" => Self::WorkerNotRegistered,
+            "queue_closed" => Self::QueueClosed,
+            "no_work_available" => Self::NoWorkAvailable,
+            "lease_mismatch" => Self::LeaseMismatch,
+            "lease_expired" => Self::LeaseExpired,
+            "progress_conflict" => Self::ProgressConflict,
+            "mutation_conflict" => Self::MutationConflict,
+            "result_conflict" => Self::ResultConflict,
+            "result_rejected" => Self::ResultRejected,
+            "unit_not_requeueable" => Self::UnitNotRequeueable,
+            "state_unavailable" => Self::StateUnavailable,
+            "internal" => Self::Internal,
+            _ => Self::Unknown(code),
+        }
+    }
+}
+
+impl fmt::Display for WorkErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for WorkErrorCode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkErrorCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(String::deserialize(deserializer)?.into())
+    }
+}
+
+/// A protocol primitive violates a version-1 bound or policy
+#[derive(Debug, Error)]
+pub enum WorkProtocolValueError {
+    /// A failure reason is empty, too long, or contains control characters
+    #[error(
+        "failure reason must contain 1 to {MAX_FAILURE_REASON_BYTES} bytes without control characters"
+    )]
+    InvalidFailureReason,
+    /// A result body cannot be serialized
+    #[error("failed to encode work result: {0}")]
+    EncodeResult(#[source] serde_json::Error),
+    /// A serialized result body exceeds its compiled or queue-specific bound
+    #[error("work result is {actual} bytes; maximum is {maximum} bytes")]
+    ResultTooLarge {
+        /// Maximum serialized JSON bytes
+        maximum: u32,
+        /// Actual serialized JSON bytes
+        actual: usize,
+    },
+    /// A result body was supplied for a digest-only queue
+    #[error("queue result policy does not retain result bodies")]
+    ResultBodyNotRetained,
+    /// A retained result body does not match its declared digest
+    #[error("retained result body does not match its declared digest")]
+    ResultDigestMismatch,
+    /// A requeue selection is empty or exceeds its compiled limit
+    #[error("requeue request contains {actual} units; expected 1 to {MAX_REQUEUE_UNITS}")]
+    InvalidRequeueCount {
+        /// Actual selected unit count
+        actual: usize,
+    },
+    /// A requeue request selects one unit more than once
+    #[error("requeue request contains a duplicate unit id")]
+    DuplicateRequeueUnit,
+    /// A unit inspection asks for zero or too many event rows
+    #[error("unit inspection event limit is {actual}; expected 1 to {MAX_UNIT_INSPECTION_EVENTS}")]
+    InvalidInspectionEventLimit {
+        /// Requested event count
+        actual: u16,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{
+        ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, MutationReceipt, WorkAction,
+        WorkErrorCode, WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse,
+        WorkProtocolValueError, WorkResult, WorkResultBody,
+    };
+    use crate::domain::{
+        LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId,
+    };
+
+    fn queue_id() -> WorkQueueId {
+        "01912345-6789-7abc-8def-0123456789ab".parse().unwrap()
+    }
+
+    fn mutation_id() -> MutationId {
+        "01912345-6789-7abc-8def-0123456789ac".parse().unwrap()
+    }
+
+    #[test]
+    fn requests_use_a_versioned_flat_action_envelope() {
+        let request = WorkProtocolRequest::new(WorkAction::Claim(ClaimWorkRequest {
+            queue_id: queue_id(),
+            worker_id: WorkerId::new("worker-a").unwrap(),
+            mutation_id: mutation_id(),
+        }));
+
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["action"], "claim");
+        assert_eq!(json["payload"]["queue_id"], queue_id().as_str());
+    }
+
+    #[test]
+    fn responses_use_a_versioned_flat_result_envelope() {
+        let response = WorkProtocolResponse::new(WorkResult::Registered(MutationReceipt {
+            mutation_id: mutation_id(),
+        }));
+        let encoded = serde_json::to_string(&response).unwrap();
+
+        assert_eq!(
+            encoded,
+            format!(
+                r#"{{"version":1,"result":"registered","payload":{{"mutation_id":"{}"}}}}"#,
+                mutation_id()
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkProtocolResponse>(&encoded).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn request_payloads_deny_unknown_fields() {
+        let value = json!({
+            "version": 1,
+            "action": "claim",
+            "payload": {
+                "queue_id": queue_id(),
+                "worker_id": "worker-a",
+                "mutation_id": mutation_id(),
+                "surprise": true
+            }
+        });
+
+        assert!(serde_json::from_str::<WorkProtocolRequest>(&value.to_string()).is_err());
+
+        let value = json!({
+            "version": 1,
+            "action": "claim",
+            "payload": {
+                "queue_id": queue_id(),
+                "worker_id": "worker-a",
+                "mutation_id": mutation_id()
+            },
+            "surprise": true
+        });
+        assert!(serde_json::from_str::<WorkProtocolRequest>(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn result_and_reason_bounds_are_enforced_during_deserialization() {
+        let oversized = Value::String("x".repeat(super::MAX_RESULT_BYTES as usize));
+        assert!(matches!(
+            WorkResultBody::new(oversized),
+            Err(WorkProtocolValueError::ResultTooLarge { .. })
+        ));
+        assert!(WorkFailureReason::new("x".repeat(super::MAX_FAILURE_REASON_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn result_body_preserves_the_exact_wire_json_for_its_digest() {
+        let source = r#"{"z":1, "a":{"nested":true}}"#;
+        let result: WorkResultBody = serde_json::from_str(source).unwrap();
+
+        assert_eq!(result.raw_json(), source);
+        assert_eq!(serde_json::to_string(&result).unwrap(), source);
+        assert_eq!(result.digest().unwrap(), WorkPayloadDigest::digest(source));
+    }
+
+    #[test]
+    fn completion_request_with_a_result_body_round_trips() {
+        let result: WorkResultBody = serde_json::from_str(r#"{"matches": [ ]}"#).unwrap();
+        let request = WorkProtocolRequest::new(WorkAction::Complete(CompleteLeaseRequest {
+            lease: ActiveLeaseIdentity {
+                queue_id: queue_id(),
+                unit_id: WorkUnitId::new("unit-a").unwrap(),
+                worker_id: WorkerId::new("worker-a").unwrap(),
+                lease_id: LeaseId::from_bytes([1; 16]),
+            },
+            mutation_id: "01912345-6789-7abc-8def-0123456789ae".parse().unwrap(),
+            result_digest: result.digest().unwrap(),
+            result: Some(result),
+        }));
+        let encoded = serde_json::to_vec(&request).unwrap();
+
+        let decoded = serde_json::from_slice::<WorkProtocolRequest>(&encoded).unwrap();
+
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn envelope_decoding_keeps_retained_result_bytes_exact() {
+        // whitespace and key order are part of the accepted SHA-256 identity
+        let body = r#"{"z":1,  "a":[ 2 ]}"#;
+        let digest = WorkPayloadDigest::digest(body);
+        let envelope = format!(
+            r#"{{"version":1,"action":"complete","payload":{{"lease":{{"queue_id":"{queue}","unit_id":"unit-a","worker_id":"worker-a","lease_id":"{lease}"}},"mutation_id":"{mutation}","result_digest":"{digest}","result":{body}}}}}"#,
+            queue = queue_id(),
+            lease = LeaseId::from_bytes([1; 16]),
+            mutation = mutation_id(),
+        );
+
+        let decoded = serde_json::from_str::<WorkProtocolRequest>(&envelope).unwrap();
+        let WorkAction::Complete(completion) = decoded.action else {
+            panic!("complete envelope must decode to a completion action");
+        };
+        let result = completion.result.expect("completion retains its body");
+
+        assert_eq!(result.raw_json(), body);
+        assert_eq!(result.digest().unwrap(), digest);
+        assert_eq!(completion.result_digest, digest);
+    }
+
+    #[test]
+    fn stable_codes_preserve_unknown_future_values() {
+        let known: WorkErrorCode = serde_json::from_str(r#""lease_expired""#).unwrap();
+        assert_eq!(known, WorkErrorCode::LeaseExpired);
+
+        let unknown: WorkErrorCode = serde_json::from_str(r#""future_code""#).unwrap();
+        assert_eq!(unknown.as_str(), "future_code");
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), r#""future_code""#);
+    }
+}
