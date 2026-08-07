@@ -1,0 +1,513 @@
+//! Durable queue transitions for one Durable Object
+//!
+//! Every transition is a synchronous function over a [`QueueStore`]. Nothing
+//! here reads a clock, performs I/O, or awaits, so the Worker glue supplies the
+//! current time and the whole transition commits as one Durable Object storage
+//! transaction.
+
+pub mod claim;
+pub mod init;
+pub mod lease;
+pub mod operator;
+pub mod reap;
+
+#[cfg(test)]
+mod tests;
+
+use std::num::NonZeroU16;
+
+use cloudeck_core::{
+    LeaseId, MutationId, QueueRequest, QueueState, RandomError, RequestDigest, WorkAction,
+    WorkAssignment, WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkResult,
+    WorkUnitId, WorkUnitState, WorkerId,
+};
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+
+use crate::store::{
+    LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError,
+    UnitRow, WorkerRow,
+};
+
+/// Shortest window for which replay records are kept
+///
+/// A caller retries an uncertain delivery within seconds, so one hour covers
+/// every realistic retry while bounding the row count of a long-running queue,
+/// which ExecDeck's on-disk store does not need to do. A queue whose leases run
+/// longer than that scales the window up; see [`reap`].
+pub const MUTATION_RETENTION_SECONDS: i64 = 60 * 60;
+
+/// Largest count that survives the JavaScript number boundary intact
+///
+/// Durable Object SQLite binds integers through JavaScript numbers, so a count
+/// above this cannot round-trip. The store rejects one as corrupt durable
+/// state, which is a retryable 503; rejecting it here instead tells the caller
+/// that the request itself is wrong.
+pub const MAX_SAFE_COUNT: u64 = (1 << 53) - 1;
+
+/// Multiplier that turns the lease duration into a worker freshness window
+const FRESHNESS_LEASE_MULTIPLIER: i64 = 2;
+
+/// Durable queue transitions bound to one store and one observation time
+pub struct QueueService<'a, S: QueueStore + ?Sized> {
+    store: &'a mut S,
+    now: i64,
+}
+
+impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
+    /// Binds a store to the current time in whole Unix seconds
+    pub fn new(store: &'a mut S, now: i64) -> Self {
+        Self { store, now }
+    }
+
+    /// Executes one protocol action against durable state
+    ///
+    /// Authority is resolved before this point; the caller must already have
+    /// proven that the action is allowed.
+    pub fn execute(&mut self, action: WorkAction) -> Result<WorkResult, ServiceError> {
+        match action {
+            WorkAction::Register(request) => {
+                self.register(&request.worker_id, &request.mutation_id)
+            }
+            WorkAction::Heartbeat(request) => {
+                self.heartbeat(&request.worker_id, &request.mutation_id)
+            }
+            WorkAction::Claim(request) => self.claim(&request.worker_id, &request.mutation_id),
+            WorkAction::Renew(request) => self.renew(&request),
+            WorkAction::Complete(request) => self.complete(&request),
+            WorkAction::Fail(request) => self.fail(&request),
+            WorkAction::QueueSummary(_) => Ok(WorkResult::QueueSummary(self.queue_summary()?)),
+            WorkAction::WorkerSummaries(_) => {
+                Ok(WorkResult::WorkerSummaries(self.worker_summaries()?))
+            }
+            WorkAction::UnitInspection(request) => {
+                Ok(WorkResult::UnitInspection(self.inspect_unit(&request)?))
+            }
+            WorkAction::Cancel(request) => self.cancel(&request),
+            WorkAction::Requeue(request) => self.requeue(&request),
+        }
+    }
+
+    /// Returns the queue row or reports that this object holds no queue
+    fn require_queue(&self) -> Result<QueueRow, ServiceError> {
+        self.store.queue()?.ok_or(ServiceError::QueueNotFound)
+    }
+
+    /// Returns one unit named by a caller
+    fn require_unit(&self, unit_id: &WorkUnitId) -> Result<UnitRow, ServiceError> {
+        self.store.unit(unit_id)?.ok_or(ServiceError::UnknownUnit)
+    }
+
+    /// Returns one unit referenced by durable state rather than by a caller
+    fn require_owned_unit(&self, unit_id: &WorkUnitId) -> Result<UnitRow, ServiceError> {
+        self.store
+            .unit(unit_id)?
+            .ok_or(ServiceError::Corrupt("lease references a missing unit"))
+    }
+
+    fn require_lease(&self, lease_id: LeaseId) -> Result<LeaseRow, ServiceError> {
+        self.store
+            .lease(lease_id)?
+            .ok_or(ServiceError::LeaseMismatch)
+    }
+
+    /// Records the latest authenticated contact for one worker
+    fn touch_worker(
+        &mut self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<(), ServiceError> {
+        let worker = match self.store.worker(worker_id)? {
+            Some(mut worker) => {
+                worker.last_seen_at = self.now;
+                worker.last_mutation_id = mutation_id.clone();
+                worker
+            }
+            None => WorkerRow {
+                worker_id: worker_id.clone(),
+                registered_at: self.now,
+                last_seen_at: self.now,
+                last_mutation_id: mutation_id.clone(),
+            },
+        };
+        self.store.put_worker(&worker)?;
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<WorkResult, ServiceError> {
+        self.require_queue()?;
+        self.touch_worker(worker_id, mutation_id)?;
+        Ok(WorkResult::Registered(cloudeck_core::MutationReceipt {
+            mutation_id: mutation_id.clone(),
+        }))
+    }
+
+    fn heartbeat(
+        &mut self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<WorkResult, ServiceError> {
+        self.require_queue()?;
+        self.touch_worker(worker_id, mutation_id)?;
+        Ok(WorkResult::Heartbeat(cloudeck_core::MutationReceipt {
+            mutation_id: mutation_id.clone(),
+        }))
+    }
+
+    /// Returns a stored outcome when an idempotency identity is replayed
+    ///
+    /// Reusing an identity for another operation or for different content is a
+    /// caller error rather than a replay.
+    fn replay(
+        &self,
+        mutation_id: &MutationId,
+        operation: MutationOperation,
+        request_digest: &RequestDigest,
+    ) -> Result<Option<String>, ServiceError> {
+        let Some(row) = self.store.mutation(mutation_id)? else {
+            return Ok(None);
+        };
+        if row.operation != operation || row.request_digest != *request_digest {
+            return Err(ServiceError::MutationConflict);
+        }
+        Ok(Some(row.outcome))
+    }
+
+    fn record_mutation(
+        &mut self,
+        mutation_id: &MutationId,
+        operation: MutationOperation,
+        request_digest: RequestDigest,
+        outcome: impl Into<String>,
+    ) -> Result<(), ServiceError> {
+        self.store.put_mutation(&MutationRow {
+            mutation_id: mutation_id.clone(),
+            operation,
+            request_digest,
+            outcome: outcome.into(),
+            created_at: self.now,
+        })?;
+        Ok(())
+    }
+
+    fn append_event(&mut self, event: NewUnitEvent<'_>) -> Result<(), ServiceError> {
+        self.store.append_unit_event(event)?;
+        Ok(())
+    }
+
+    /// Advances the aggregate lifecycle once no unit can change again
+    fn refresh_queue_state(&mut self, queue: &mut QueueRow) -> Result<(), ServiceError> {
+        let units = self.store.unit_stats()?;
+        if units
+            .iter()
+            .any(|unit| matches!(unit.state, WorkUnitState::Pending | WorkUnitState::Leased))
+        {
+            return Ok(());
+        }
+        let next = match queue.state {
+            QueueState::Cancelling => QueueState::Cancelled,
+            QueueState::DeadlineExceeded => QueueState::DeadlineExceeded,
+            _ if units.iter().any(|unit| unit.state == WorkUnitState::Failed) => QueueState::Failed,
+            _ if units
+                .iter()
+                .all(|unit| unit.state == WorkUnitState::Completed) =>
+            {
+                QueueState::Completed
+            }
+            _ if units
+                .iter()
+                .all(|unit| unit.state == WorkUnitState::Cancelled) =>
+            {
+                QueueState::Cancelled
+            }
+            _ => QueueState::Failed,
+        };
+        if next == queue.state {
+            return Ok(());
+        }
+        queue.state = next;
+        queue.updated_at = self.now;
+        self.store.put_queue(queue)?;
+        Ok(())
+    }
+
+    /// Ends one lease and its unit because the queue stopped accepting work
+    ///
+    /// A lease that already finished keeps its recorded outcome. Overwriting a
+    /// completed lease here would lose the accepted result identity that a
+    /// repeated completion replays from.
+    fn cancel_active_lease(
+        &mut self,
+        lease: &mut LeaseRow,
+        reason: &str,
+    ) -> Result<(), ServiceError> {
+        if lease.status != crate::store::LeaseStatus::Active {
+            return Ok(());
+        }
+        let mut unit = self.require_owned_unit(&lease.unit_id)?;
+        if unit.active_lease_id == Some(lease.lease_id) {
+            unit.state = WorkUnitState::Cancelled;
+            unit.active_lease_id = None;
+            unit.updated_at = self.now;
+            self.store.put_unit(&unit)?;
+        }
+        lease.status = crate::store::LeaseStatus::Cancelled;
+        lease.failure_reason = Some(reason.to_owned());
+        lease.finished_at = Some(self.now);
+        self.store.put_lease(lease)?;
+        self.append_event(NewUnitEvent {
+            unit_id: &lease.unit_id,
+            lease_id: Some(lease.lease_id),
+            kind: crate::store::UnitEventKind::Cancelled,
+            observed_at: self.now,
+            detail: Some(reason.to_owned()),
+        })
+    }
+
+    /// Computes the expiry of a lease issued or renewed now
+    fn lease_expiry(&self, request: &QueueRequest) -> Result<i64, ServiceError> {
+        let expiry = self
+            .now
+            .checked_add(i64::from(request.lease_duration_seconds.get()))
+            .ok_or(ServiceError::Corrupt("lease expiry overflowed"))?;
+        Ok(expiry.min(request.deadline_unix_seconds))
+    }
+
+    fn assignment(
+        &self,
+        queue_id: &WorkQueueId,
+        unit: &UnitRow,
+        lease: &LeaseRow,
+    ) -> Result<WorkAssignment, ServiceError> {
+        let attempt = u16::try_from(lease.attempt)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(ServiceError::Corrupt("lease attempt is out of range"))?;
+        Ok(WorkAssignment {
+            queue_id: queue_id.clone(),
+            unit_id: unit.unit_id.clone(),
+            payload: serde_json::from_str(&unit.payload)
+                .map_err(|_| ServiceError::Corrupt("stored unit payload is not JSON"))?,
+            payload_digest: unit.payload_digest.clone(),
+            progress_total: unit.progress_total,
+            ordinal: unit.ordinal,
+            lease_id: lease.lease_id,
+            attempt,
+            issued_at_unix_seconds: lease.issued_at,
+            expires_at_unix_seconds: lease.expires_at,
+        })
+    }
+
+    /// Returns the window within which a worker observation counts as fresh
+    fn freshness_window(request: &QueueRequest) -> i64 {
+        i64::from(request.lease_duration_seconds.get()) * FRESHNESS_LEASE_MULTIPLIER
+    }
+}
+
+/// Binds an operation name to its exact request content
+///
+/// The operation name is mixed in so that two operations carrying identical
+/// payload fields cannot produce the same digest.
+pub fn mutation_request_digest<T: Serialize>(
+    operation: MutationOperation,
+    value: &T,
+) -> Result<RequestDigest, ServiceError> {
+    let mut hasher = Sha256::new();
+    hasher.update(operation.as_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(serde_json::to_vec(value)?);
+    Ok(RequestDigest::from_sha256(hasher.finalize().into()))
+}
+
+/// Returns the stable stored label for a unit state
+#[must_use]
+pub const fn unit_state_label(state: WorkUnitState) -> &'static str {
+    match state {
+        WorkUnitState::Pending => "pending",
+        WorkUnitState::Leased => "leased",
+        WorkUnitState::Completed => "completed",
+        WorkUnitState::Failed => "failed",
+        WorkUnitState::Cancelled => "cancelled",
+    }
+}
+
+/// Parses a stored unit state label
+pub fn parse_unit_state(value: &str) -> Result<WorkUnitState, StoreError> {
+    match value {
+        "pending" => Ok(WorkUnitState::Pending),
+        "leased" => Ok(WorkUnitState::Leased),
+        "completed" => Ok(WorkUnitState::Completed),
+        "failed" => Ok(WorkUnitState::Failed),
+        "cancelled" => Ok(WorkUnitState::Cancelled),
+        _ => Err(StoreError::Corrupt("unknown work unit state")),
+    }
+}
+
+/// Returns the stable stored label for a queue state
+#[must_use]
+pub const fn queue_state_label(state: QueueState) -> &'static str {
+    match state {
+        QueueState::Active => "active",
+        QueueState::Cancelling => "cancelling",
+        QueueState::Completed => "completed",
+        QueueState::Failed => "failed",
+        QueueState::Cancelled => "cancelled",
+        QueueState::DeadlineExceeded => "deadline_exceeded",
+    }
+}
+
+/// Parses a stored queue state label
+pub fn parse_queue_state(value: &str) -> Result<QueueState, StoreError> {
+    match value {
+        "active" => Ok(QueueState::Active),
+        "cancelling" => Ok(QueueState::Cancelling),
+        "completed" => Ok(QueueState::Completed),
+        "failed" => Ok(QueueState::Failed),
+        "cancelled" => Ok(QueueState::Cancelled),
+        "deadline_exceeded" => Ok(QueueState::DeadlineExceeded),
+        _ => Err(StoreError::Corrupt("unknown work queue state")),
+    }
+}
+
+/// Returns the stable stored label for a failure category
+#[must_use]
+pub const fn failure_category_label(category: WorkFailureCategory) -> &'static str {
+    match category {
+        WorkFailureCategory::WorkerUnavailable => "worker_unavailable",
+        WorkFailureCategory::HandlerFailed => "handler_failed",
+        WorkFailureCategory::DeadlineExceeded => "deadline_exceeded",
+        WorkFailureCategory::InvalidPayload => "invalid_payload",
+        WorkFailureCategory::InvalidResult => "invalid_result",
+        WorkFailureCategory::ApplicationRejected => "application_rejected",
+    }
+}
+
+/// Parses a stored failure category label
+pub fn parse_failure_category(value: &str) -> Result<WorkFailureCategory, StoreError> {
+    match value {
+        "worker_unavailable" => Ok(WorkFailureCategory::WorkerUnavailable),
+        "handler_failed" => Ok(WorkFailureCategory::HandlerFailed),
+        "deadline_exceeded" => Ok(WorkFailureCategory::DeadlineExceeded),
+        "invalid_payload" => Ok(WorkFailureCategory::InvalidPayload),
+        "invalid_result" => Ok(WorkFailureCategory::InvalidResult),
+        "application_rejected" => Ok(WorkFailureCategory::ApplicationRejected),
+        _ => Err(StoreError::Corrupt("unknown work failure category")),
+    }
+}
+
+/// A durable transition rejected a request
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    /// No credential proved authority for the request
+    #[error("unauthorized")]
+    Unauthorized,
+    /// This object holds no initialized queue
+    #[error("queue not found")]
+    QueueNotFound,
+    /// The queue no longer accepts the requested change
+    #[error("queue is closed")]
+    QueueClosed,
+    /// This queue identity already holds a different immutable definition
+    #[error("queue identity already holds a different definition")]
+    QueueConflict,
+    /// The caller named a unit the queue does not contain
+    #[error("unknown work unit")]
+    UnknownUnit,
+    /// The supplied lease identity does not match durable state
+    #[error("lease identity does not match durable state")]
+    LeaseMismatch,
+    /// The lease ended before the mutation was accepted
+    #[error("lease is no longer active")]
+    LeaseExpired,
+    /// Progress moved backwards or changed its declared total
+    #[error("progress conflict")]
+    ProgressConflict,
+    /// An idempotency identity was reused with different content
+    #[error("mutation identity was reused with different content")]
+    MutationConflict,
+    /// An accepted completion carries another result digest
+    #[error("completion result conflict")]
+    ResultConflict,
+    /// The optional result body violates the queue policy
+    #[error("result rejected: {0}")]
+    ResultRejected(&'static str),
+    /// The selected unit is not an eligible terminal failure
+    #[error("work unit is not requeueable")]
+    UnitNotRequeueable,
+    /// The request violates a protocol bound
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+    /// Durable storage failed or holds an unreadable value
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The platform randomness source failed
+    #[error("randomness unavailable: {0}")]
+    Random(#[from] RandomError),
+    /// A durable value could not be encoded
+    #[error("serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
+    /// Durable state violates an invariant this service maintains
+    #[error("durable state is inconsistent: {0}")]
+    Corrupt(&'static str),
+}
+
+impl ServiceError {
+    /// Maps a failure onto its stable HTTP status, wire code, and retry advice
+    #[must_use]
+    pub fn response(&self) -> (u16, WorkErrorCode, bool) {
+        match self {
+            Self::Unauthorized => (401, WorkErrorCode::Unauthorized, false),
+            Self::QueueNotFound => (404, WorkErrorCode::QueueNotFound, false),
+            Self::QueueClosed => (409, WorkErrorCode::QueueClosed, false),
+            Self::UnknownUnit | Self::InvalidRequest(_) => {
+                (400, WorkErrorCode::InvalidRequest, false)
+            }
+            Self::LeaseMismatch => (409, WorkErrorCode::LeaseMismatch, false),
+            Self::LeaseExpired => (409, WorkErrorCode::LeaseExpired, false),
+            Self::ProgressConflict => (409, WorkErrorCode::ProgressConflict, false),
+            Self::MutationConflict | Self::QueueConflict => {
+                (409, WorkErrorCode::MutationConflict, false)
+            }
+            Self::ResultConflict => (409, WorkErrorCode::ResultConflict, false),
+            Self::ResultRejected(_) => (400, WorkErrorCode::ResultRejected, false),
+            Self::UnitNotRequeueable => (409, WorkErrorCode::UnitNotRequeueable, false),
+            Self::Store(_) => (503, WorkErrorCode::StateUnavailable, true),
+            Self::Random(_) | Self::Serialization(_) | Self::Corrupt(_) => {
+                (500, WorkErrorCode::Internal, false)
+            }
+        }
+    }
+
+    /// Returns a message that is safe to return to the caller
+    ///
+    /// Internal failures describe durable storage, so they answer with the wire
+    /// code alone. Every other variant carries a fixed sanitized description of
+    /// what the caller got wrong.
+    #[must_use]
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::Store(_) | Self::Random(_) | Self::Serialization(_) | Self::Corrupt(_) => {
+                self.response().1.as_str().replace('_', " ")
+            }
+            caller_error => caller_error.to_string(),
+        }
+    }
+}
+
+/// Decodes a stored replay outcome
+fn decode_outcome<T: std::str::FromStr>(
+    outcome: &str,
+    field: &'static str,
+) -> Result<T, ServiceError> {
+    outcome.parse().map_err(|_| ServiceError::Corrupt(field))
+}
+
+/// Returns the accepted digest for a replayed completion
+fn decode_result_digest(outcome: &str) -> Result<WorkPayloadDigest, ServiceError> {
+    decode_outcome(outcome, "stored completion outcome is not a digest")
+}

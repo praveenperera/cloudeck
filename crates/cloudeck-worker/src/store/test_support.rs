@@ -1,0 +1,216 @@
+//! An in-memory [`QueueStore`] that runs the transitions on the host
+//!
+//! Ordering and filtering here match the SQL in [`super::sqlite`] statement for
+//! statement, so a transition test exercises the same selection rules the
+//! Durable Object uses.
+
+use std::{cmp::Reverse, collections::BTreeMap};
+
+use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerId};
+
+use super::{
+    LeaseRow, LeaseStatus, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow,
+    UnitStats, WorkerRow,
+};
+
+/// Durable queue state held in memory for one queue
+#[derive(Default)]
+pub struct MemoryQueueStore {
+    queue: Option<QueueRow>,
+    units: BTreeMap<WorkUnitId, UnitRow>,
+    leases: BTreeMap<LeaseId, LeaseRow>,
+    mutations: BTreeMap<MutationId, MutationRow>,
+    workers: BTreeMap<WorkerId, WorkerRow>,
+    events: Vec<(WorkUnitId, WorkUnitEvent)>,
+}
+
+impl MemoryQueueStore {
+    /// Creates an empty store, as an object holds before initialization
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of retained replay records
+    #[must_use]
+    pub fn mutation_count(&self) -> usize {
+        self.mutations.len()
+    }
+
+    /// Returns every event kind recorded for one unit, in sequence order
+    #[must_use]
+    pub fn event_kinds(&self, unit_id: &WorkUnitId) -> Vec<String> {
+        self.events
+            .iter()
+            .filter(|(unit, _)| unit == unit_id)
+            .map(|(_, event)| event.kind.clone())
+            .collect()
+    }
+
+    fn ordered_units(&self) -> Vec<UnitRow> {
+        let mut units: Vec<_> = self.units.values().cloned().collect();
+        units.sort_by_key(|unit| unit.ordinal);
+        units
+    }
+}
+
+impl QueueStore for MemoryQueueStore {
+    fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
+        Ok(self.queue.clone())
+    }
+
+    fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
+        self.queue = Some(queue.clone());
+        Ok(())
+    }
+
+    fn unit(&self, unit_id: &WorkUnitId) -> Result<Option<UnitRow>, StoreError> {
+        Ok(self.units.get(unit_id).cloned())
+    }
+
+    fn units(&self) -> Result<Vec<UnitRow>, StoreError> {
+        Ok(self.ordered_units())
+    }
+
+    fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError> {
+        Ok(self.ordered_units().iter().map(UnitStats::from).collect())
+    }
+
+    fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError> {
+        Ok(self
+            .ordered_units()
+            .into_iter()
+            .filter(|unit| unit.state == state)
+            .collect())
+    }
+
+    fn next_claimable_unit(&self) -> Result<Option<UnitRow>, StoreError> {
+        let mut pending: Vec<_> = self
+            .units
+            .values()
+            .filter(|unit| unit.state == WorkUnitState::Pending)
+            .collect();
+        pending.sort_by_key(|unit| (Reverse(unit.attempt_count), unit.ordinal));
+        Ok(pending.first().map(|unit| (*unit).clone()))
+    }
+
+    fn put_unit(&mut self, unit: &UnitRow) -> Result<(), StoreError> {
+        self.units.insert(unit.unit_id.clone(), unit.clone());
+        Ok(())
+    }
+
+    fn lease(&self, lease_id: LeaseId) -> Result<Option<LeaseRow>, StoreError> {
+        Ok(self.leases.get(&lease_id).cloned())
+    }
+
+    fn lease_by_claim(
+        &self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<Option<LeaseRow>, StoreError> {
+        Ok(self
+            .leases
+            .values()
+            .find(|lease| lease.worker_id == *worker_id && lease.claim_mutation_id == *mutation_id)
+            .cloned())
+    }
+
+    fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError> {
+        Ok(self
+            .leases
+            .values()
+            .filter(|lease| lease.status == LeaseStatus::Active)
+            .cloned()
+            .collect())
+    }
+
+    fn active_lease_count(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .leases
+            .values()
+            .filter(|lease| lease.status == LeaseStatus::Active)
+            .count() as u64)
+    }
+
+    fn expired_active_leases(&self, now: i64) -> Result<Vec<LeaseRow>, StoreError> {
+        Ok(self
+            .leases
+            .values()
+            .filter(|lease| lease.status == LeaseStatus::Active && lease.expires_at <= now)
+            .cloned()
+            .collect())
+    }
+
+    fn earliest_active_lease_expiry(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .leases
+            .values()
+            .filter(|lease| lease.status == LeaseStatus::Active)
+            .map(|lease| lease.expires_at)
+            .min())
+    }
+
+    fn put_lease(&mut self, lease: &LeaseRow) -> Result<(), StoreError> {
+        self.leases.insert(lease.lease_id, lease.clone());
+        Ok(())
+    }
+
+    fn mutation(&self, mutation_id: &MutationId) -> Result<Option<MutationRow>, StoreError> {
+        Ok(self.mutations.get(mutation_id).cloned())
+    }
+
+    fn put_mutation(&mut self, mutation: &MutationRow) -> Result<(), StoreError> {
+        self.mutations
+            .insert(mutation.mutation_id.clone(), mutation.clone());
+        Ok(())
+    }
+
+    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError> {
+        self.mutations.retain(|_, row| row.created_at >= before);
+        Ok(())
+    }
+
+    fn worker(&self, worker_id: &WorkerId) -> Result<Option<WorkerRow>, StoreError> {
+        Ok(self.workers.get(worker_id).cloned())
+    }
+
+    fn workers(&self) -> Result<Vec<WorkerRow>, StoreError> {
+        Ok(self.workers.values().cloned().collect())
+    }
+
+    fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError> {
+        self.workers
+            .insert(worker.worker_id.clone(), worker.clone());
+        Ok(())
+    }
+
+    fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {
+        let sequence = self.events.len() as u64 + 1;
+        self.events.push((
+            event.unit_id.clone(),
+            WorkUnitEvent {
+                sequence,
+                lease_id: event.lease_id,
+                kind: event.kind.as_str().to_owned(),
+                observed_at_unix_seconds: event.observed_at,
+                detail: event.detail,
+            },
+        ));
+        Ok(sequence)
+    }
+
+    fn unit_events(
+        &self,
+        unit_id: &WorkUnitId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkUnitEvent>, StoreError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|(unit, event)| unit == unit_id && event.sequence > after_sequence)
+            .map(|(_, event)| event.clone())
+            .take(usize::from(limit))
+            .collect())
+    }
+}

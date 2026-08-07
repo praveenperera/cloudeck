@@ -1,0 +1,349 @@
+//! The Durable Object that owns one queue's durable state
+//!
+//! The `durable_object` attribute macro generates the JavaScript-facing
+//! constructor and handlers, which carry no documentation of their own, so the
+//! documentation lint is relaxed for this module alone.
+
+#![allow(missing_docs)]
+
+use cloudeck_core::{
+    QueueState, WorkAction, WorkErrorCode, WorkProtocolRequest, WorkProtocolResponse,
+};
+use worker::{
+    DurableObject, Env, Request, Response, Result, State, console_error, durable::ScheduledTime,
+    durable_object, js_sys, wasm_bindgen::JsValue,
+};
+
+use crate::{
+    authority::{self, AUTHORITY_HEADER, GatewayAuthority, QueueAuthority, bearer_credential},
+    gateway::{action_queue_id, protocol_error, protocol_error_with_message, route_error},
+    service::{
+        QueueService, ServiceError,
+        init::{QueueInitialization, QueueReservation},
+    },
+    store::{QueueRow, QueueStore, StoreError, sqlite::SqliteQueueStore},
+    unix_seconds,
+    wire::{OperatorStatus, QueueInitializationRequest, QueueInitializationResponse, WorkerStatus},
+};
+
+/// Delay before a retry when an alarm handler fails for a recoverable reason
+///
+/// Cloudflare retries a failing alarm a limited number of times, so the handler
+/// schedules its own later alarm instead of relying on that budget.
+const ALARM_RETRY_SECONDS: i64 = 30;
+
+/// The durable owner of one queue's state
+///
+/// Cloudflare gives each object single-threaded execution, so one request runs
+/// its whole read and write phase without interleaving. That is what lets the
+/// transitions use plain reads and writes instead of compare-and-set, and what
+/// makes the writes of one transition commit atomically.
+#[durable_object(alarm)]
+pub struct QueueDurableObject {
+    state: State,
+}
+
+impl DurableObject for QueueDurableObject {
+    fn new(state: State, _env: Env) -> Self {
+        Self { state }
+    }
+
+    async fn fetch(&self, request: Request) -> Result<Response> {
+        let mut request = request;
+        let authority = gateway_authority(&request);
+        let now = unix_seconds();
+        match request.path().as_str() {
+            "/init" => self.initialize(&mut request, authority, now).await,
+            "/status" => self.status(&mut request, authority, now).await,
+            "/work" => self.work(&mut request, authority, now).await,
+            _ => route_error(404, "not_found", "unknown durable object route"),
+        }
+    }
+
+    /// Reaps every due lease, applies deadline policy, and reschedules itself
+    ///
+    /// Alarms are at-least-once, and reaping is driven by durable conditions
+    /// rather than by the alarm itself, so a repeated delivery changes nothing.
+    async fn alarm(&self) -> Result<Response> {
+        let now = unix_seconds();
+        let target = match self.reap(now) {
+            Ok(target) => target,
+            Err(error) => {
+                console_error!("cloudeck: lease reaping failed: {error}");
+                Some(now.saturating_add(ALARM_RETRY_SECONDS))
+            }
+        };
+        self.reconcile_alarm(target, AlarmUpdate::Exact).await?;
+        Response::empty()
+    }
+}
+
+impl QueueDurableObject {
+    /// Creates the queue this object owns, or confirms an identical one exists
+    async fn initialize(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Admin {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue initialization needs the admin token",
+            );
+        }
+        let Some(initialization) = read_initialization(request).await else {
+            return route_error(
+                400,
+                "invalid_request",
+                "queue initialization body is not valid",
+            );
+        };
+
+        let mut store = self.open()?;
+        // the alarm is armed only after validation accepts the deadline; the
+        // caller's raw value must never reach the platform alarm API. A retry
+        // of a failed reconcile heals through idempotent re-initialization
+        let (reservation, state) = match create_queue(&mut store, &initialization, now) {
+            Ok(outcome) => outcome,
+            Err(error) => return route_failure(&error),
+        };
+        self.reconcile_alarm(
+            Some(initialization.request.deadline_unix_seconds),
+            AlarmUpdate::OnlyEarlier,
+        )
+        .await?;
+
+        Response::from_json(&QueueInitializationResponse::new(
+            initialization.request.queue_id,
+            reservation,
+            state,
+        ))
+    }
+
+    /// Returns queue status in operator or worker detail
+    async fn status(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        let mut store = self.open()?;
+        let queue_authority = match resolve_authority(&mut store, request, authority, now) {
+            Ok(authority) => authority,
+            Err(error) => return route_failure(&error),
+        };
+        let service = QueueService::new(&mut store, now);
+        let summary = match service.queue_summary() {
+            Ok(summary) => summary,
+            Err(error) => return route_failure(&error),
+        };
+        if !queue_authority.is_operator() {
+            return Response::from_json(&WorkerStatus::from(summary));
+        }
+        match service.worker_summaries() {
+            Ok(workers) => Response::from_json(&OperatorStatus { summary, workers }),
+            Err(error) => route_failure(&error),
+        }
+    }
+
+    /// Serves one versioned work-protocol action
+    async fn work(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        let Ok(body) = request.text().await else {
+            return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+        };
+        let Ok(protocol_request) = serde_json::from_str::<WorkProtocolRequest>(&body) else {
+            return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+        };
+
+        let mut store = self.open()?;
+        let queue_authority = match resolve_authority(&mut store, request, authority, now) {
+            Ok(authority) => authority,
+            Err(error) => return protocol_failure(&error),
+        };
+        let action = protocol_request.action;
+        if !permits(queue_authority, &action) {
+            return protocol_error(401, WorkErrorCode::Unauthorized, false);
+        }
+        let queue = match store.queue() {
+            Ok(queue) => queue,
+            Err(error) => return protocol_failure(&error.into()),
+        };
+        // the gateway routes by the action's queue id, so a mismatch here means
+        // a routing fault rather than a caller error
+        let Some(queue) = queue.filter(|queue| queue.queue_id == *action_queue_id(&action)) else {
+            return protocol_error(404, WorkErrorCode::QueueNotFound, false);
+        };
+
+        if action.is_mutating() {
+            // the alarm is armed before the apply rather than after: a failure
+            // between the durable commit and a later reconcile would leave a
+            // live lease with nothing scheduled to reap it
+            self.reconcile_alarm(Some(predicted_alarm(&queue, now)), AlarmUpdate::OnlyEarlier)
+                .await?;
+        }
+        let result = match QueueService::new(&mut store, now).execute(action) {
+            Ok(result) => result,
+            Err(error) => return protocol_failure(&error),
+        };
+        Response::from_json(&WorkProtocolResponse::new(result))
+    }
+
+    /// Applies expiry and deadline policy, returning the next alarm instant
+    fn reap(&self, now: i64) -> std::result::Result<Option<i64>, ServiceError> {
+        let mut store = self
+            .open()
+            .map_err(|_| StoreError::Corrupt("durable storage is unavailable"))?;
+        if store.queue()?.is_none() {
+            return Ok(None);
+        }
+        let mut service = QueueService::new(&mut store, now);
+        service.reap_expired()?;
+        service.alarm_target()
+    }
+
+    fn open(&self) -> Result<SqliteQueueStore> {
+        SqliteQueueStore::open(self.state.storage().sql())
+            .map_err(|error| worker::Error::RustError(error.to_string()))
+    }
+
+    /// Keeps the object's single alarm aligned with the next durable deadline
+    async fn reconcile_alarm(&self, target: Option<i64>, update: AlarmUpdate) -> Result<()> {
+        let storage = self.state.storage();
+        let current = storage.get_alarm().await?;
+        let Some(target) = target else {
+            if current.is_some() {
+                storage.delete_alarm().await?;
+            }
+            return Ok(());
+        };
+        let target_millis = target.saturating_mul(1_000);
+        let stale = match update {
+            AlarmUpdate::Exact => current != Some(target_millis),
+            AlarmUpdate::OnlyEarlier => current.is_none_or(|current| current > target_millis),
+        };
+        if stale {
+            storage.set_alarm(absolute_time(target_millis)).await?;
+        }
+        Ok(())
+    }
+}
+
+/// How an alarm update relates to the alarm already scheduled
+enum AlarmUpdate {
+    /// Set the alarm to exactly this instant
+    Exact,
+    /// Set the alarm only when it would fire earlier than the current one
+    OnlyEarlier,
+}
+
+fn create_queue(
+    store: &mut SqliteQueueStore,
+    initialization: &QueueInitialization,
+    now: i64,
+) -> std::result::Result<(QueueReservation, QueueState), ServiceError> {
+    let mut service = QueueService::new(store, now);
+    let reservation = service.initialize(initialization)?;
+    let state = service.queue_state()?;
+    Ok((reservation, state))
+}
+
+/// Returns the earliest instant a mutating action can make durable state due
+///
+/// A claim or a renewal issues a lease expiring at
+/// `min(queue deadline, now + lease duration)`, and nothing a mutation does
+/// needs attention before then, so arming this ahead of the apply can only be
+/// early. Firing early is harmless: the alarm handler reconciles the exact
+/// target afterwards and reaping is driven by durable conditions.
+fn predicted_alarm(queue: &QueueRow, now: i64) -> i64 {
+    now.saturating_add(i64::from(queue.request.lease_duration_seconds.get()))
+        .min(queue.request.deadline_unix_seconds)
+}
+
+/// Turns the gateway's classification into a proven queue authority
+///
+/// Only this object holds the queue's credential verifier, so an unproven
+/// credential is checked here rather than at the gateway.
+fn resolve_authority(
+    store: &mut SqliteQueueStore,
+    request: &Request,
+    authority: GatewayAuthority,
+    now: i64,
+) -> std::result::Result<QueueAuthority, ServiceError> {
+    match authority {
+        GatewayAuthority::Admin => Ok(QueueAuthority::Admin),
+        GatewayAuthority::Operator => Ok(QueueAuthority::Operator),
+        GatewayAuthority::Anonymous => Err(ServiceError::Unauthorized),
+        GatewayAuthority::Unproven => {
+            let header = request.headers().get("authorization").ok().flatten();
+            let credential =
+                bearer_credential(header.as_deref()).ok_or(ServiceError::Unauthorized)?;
+            let service = QueueService::new(store, now);
+            if service.verify_worker_credential(&credential)? {
+                Ok(QueueAuthority::Worker)
+            } else {
+                Err(ServiceError::Unauthorized)
+            }
+        }
+    }
+}
+
+/// Returns whether a proven authority may run one action
+fn permits(authority: QueueAuthority, action: &WorkAction) -> bool {
+    if authority::requires_operator(action) {
+        authority.is_operator()
+    } else {
+        authority == QueueAuthority::Worker
+    }
+}
+
+async fn read_initialization(request: &mut Request) -> Option<QueueInitialization> {
+    let body = request.text().await.ok()?;
+    serde_json::from_str::<QueueInitializationRequest>(&body)
+        .ok()?
+        .into_initialization()
+}
+
+fn gateway_authority(request: &Request) -> GatewayAuthority {
+    request
+        .headers()
+        .get(AUTHORITY_HEADER)
+        .ok()
+        .flatten()
+        .map_or(GatewayAuthority::Anonymous, |value| {
+            GatewayAuthority::parse(&value)
+        })
+}
+
+fn route_failure(error: &ServiceError) -> Result<Response> {
+    let (status, code, _) = error.response();
+    if status >= 500 {
+        console_error!("cloudeck: durable route failed: {error}");
+    }
+    route_error(status, code.as_str(), &error.public_message())
+}
+
+fn protocol_failure(error: &ServiceError) -> Result<Response> {
+    let (status, code, retryable) = error.response();
+    if status >= 500 {
+        console_error!("cloudeck: durable transition failed: {error}");
+    }
+    // the sanitized message names which bound the request broke, which the wire
+    // code alone cannot: a rejected result may be too large, may not match its
+    // digest, or may not be retained by this queue at all
+    protocol_error_with_message(status, code, &error.public_message(), retryable)
+}
+
+/// Builds an absolute alarm instant from epoch milliseconds
+///
+/// `ScheduledTime::from(i64)` is a relative offset, so an absolute instant has
+/// to go through a JavaScript `Date`.
+fn absolute_time(millis: i64) -> ScheduledTime {
+    ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(millis as f64)))
+}

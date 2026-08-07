@@ -1,0 +1,712 @@
+//! Durable Object SQLite implementation of the queue store
+//!
+//! Every method runs one or more `sql.exec` calls and returns without
+//! suspending. The Durable Object runtime coalesces the writes of one
+//! uninterrupted synchronous run into a single atomic transaction, which is
+//! what makes a multi-statement transition safe without an explicit
+//! `BEGIN`/`COMMIT`.
+
+use std::num::NonZeroU64;
+
+use cloudeck_core::{
+    LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+};
+use serde::Deserialize;
+use worker::{SqlStorage, SqlStorageValue};
+
+use super::{
+    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
+    StoreError, UnitRow, UnitStats, WorkerRow,
+};
+use crate::service::{
+    failure_category_label, parse_failure_category, parse_queue_state, parse_unit_state,
+    queue_state_label, unit_state_label,
+};
+
+const UNIT_COLUMNS: &str = "unit_id, ordinal, payload, payload_digest, progress_total, state, \
+     attempt_count, active_lease_id, result_digest, result, failure_category, failure_reason, \
+     created_at, updated_at";
+const UNIT_STATS_COLUMNS: &str = "state, attempt_count, progress_total, active_lease_id";
+const LEASE_COLUMNS: &str = "lease_id, unit_id, worker_id, claim_mutation_id, issued_at, \
+     last_observed_at, expires_at, attempt, progress_completed, rate_per_second, \
+     last_mutation_id, status, result_digest, failure_category, failure_reason, finished_at";
+
+/// Durable Object SQLite storage for exactly one queue
+pub struct SqliteQueueStore {
+    sql: SqlStorage,
+}
+
+impl SqliteQueueStore {
+    /// Creates the durable schema if it does not exist and binds the store
+    pub fn open(sql: SqlStorage) -> Result<Self, StoreError> {
+        let store = Self { sql };
+        for statement in SCHEMA {
+            store.execute(statement, None)?;
+        }
+        Ok(store)
+    }
+
+    fn execute(
+        &self,
+        query: &str,
+        bindings: Option<Vec<SqlStorageValue>>,
+    ) -> Result<worker::SqlCursor, StoreError> {
+        self.sql.exec(query, bindings).map_err(StoreError::backend)
+    }
+
+    fn query<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        bindings: Option<Vec<SqlStorageValue>>,
+    ) -> Result<Vec<T>, StoreError> {
+        self.execute(sql, bindings)?
+            .to_array()
+            .map_err(StoreError::backend)
+    }
+
+    fn query_one<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        bindings: Option<Vec<SqlStorageValue>>,
+    ) -> Result<Option<T>, StoreError> {
+        Ok(self.query(sql, bindings)?.into_iter().next())
+    }
+}
+
+impl QueueStore for SqliteQueueStore {
+    fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
+        self.query_one::<QueueDto>(
+            "SELECT queue_id, request_digest, request, state, credential_hash, created_at, \
+             updated_at FROM queue WHERE singleton = 0",
+            None,
+        )?
+        .map(QueueDto::into_row)
+        .transpose()
+    }
+
+    fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, state, \
+             credential_hash, created_at, updated_at) VALUES (0, ?, ?, ?, ?, ?, ?, ?)",
+            Some(vec![
+                queue.queue_id.as_str().into(),
+                queue.request_digest.as_str().into(),
+                serde_json::to_string(&queue.request)
+                    .map_err(StoreError::backend)?
+                    .into(),
+                queue_state_label(queue.state).into(),
+                queue.credential_hash.to_hex().into(),
+                queue.created_at.into(),
+                queue.updated_at.into(),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    fn unit(&self, unit_id: &WorkUnitId) -> Result<Option<UnitRow>, StoreError> {
+        self.query_one::<UnitDto>(
+            &format!("SELECT {UNIT_COLUMNS} FROM units WHERE unit_id = ?"),
+            Some(vec![unit_id.as_str().into()]),
+        )?
+        .map(UnitDto::into_row)
+        .transpose()
+    }
+
+    fn units(&self) -> Result<Vec<UnitRow>, StoreError> {
+        self.query::<UnitDto>(
+            &format!("SELECT {UNIT_COLUMNS} FROM units ORDER BY ordinal ASC"),
+            None,
+        )?
+        .into_iter()
+        .map(UnitDto::into_row)
+        .collect()
+    }
+
+    fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError> {
+        self.query::<UnitStatsDto>(
+            &format!("SELECT {UNIT_STATS_COLUMNS} FROM units ORDER BY ordinal ASC"),
+            None,
+        )?
+        .into_iter()
+        .map(UnitStatsDto::into_stats)
+        .collect()
+    }
+
+    fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError> {
+        self.query::<UnitDto>(
+            &format!("SELECT {UNIT_COLUMNS} FROM units WHERE state = ? ORDER BY ordinal ASC"),
+            Some(vec![unit_state_label(state).into()]),
+        )?
+        .into_iter()
+        .map(UnitDto::into_row)
+        .collect()
+    }
+
+    fn next_claimable_unit(&self) -> Result<Option<UnitRow>, StoreError> {
+        self.query_one::<UnitDto>(
+            &format!(
+                "SELECT {UNIT_COLUMNS} FROM units WHERE state = 'pending' \
+                 ORDER BY attempt_count DESC, ordinal ASC LIMIT 1"
+            ),
+            None,
+        )?
+        .map(UnitDto::into_row)
+        .transpose()
+    }
+
+    fn put_unit(&mut self, unit: &UnitRow) -> Result<(), StoreError> {
+        self.execute(
+            &format!(
+                "INSERT OR REPLACE INTO units ({UNIT_COLUMNS}) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            Some(vec![
+                unit.unit_id.as_str().into(),
+                integer(unit.ordinal)?,
+                unit.payload.clone().into(),
+                unit.payload_digest.as_str().into(),
+                optional_count(unit.progress_total.map(NonZeroU64::get))?,
+                unit_state_label(unit.state).into(),
+                integer(unit.attempt_count)?,
+                text(unit.active_lease_id.map(|id| id.to_string())),
+                text(unit.result_digest.as_ref().map(ToString::to_string)),
+                text(unit.result.clone()),
+                text(
+                    unit.failure_category
+                        .map(|category| failure_category_label(category).to_owned()),
+                ),
+                text(unit.failure_reason.clone()),
+                unit.created_at.into(),
+                unit.updated_at.into(),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    fn lease(&self, lease_id: LeaseId) -> Result<Option<LeaseRow>, StoreError> {
+        self.query_one::<LeaseDto>(
+            &format!("SELECT {LEASE_COLUMNS} FROM leases WHERE lease_id = ?"),
+            Some(vec![lease_id.to_string().into()]),
+        )?
+        .map(LeaseDto::into_row)
+        .transpose()
+    }
+
+    fn lease_by_claim(
+        &self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<Option<LeaseRow>, StoreError> {
+        self.query_one::<LeaseDto>(
+            &format!(
+                "SELECT {LEASE_COLUMNS} FROM leases WHERE worker_id = ? AND claim_mutation_id = ?"
+            ),
+            Some(vec![worker_id.as_str().into(), mutation_id.as_str().into()]),
+        )?
+        .map(LeaseDto::into_row)
+        .transpose()
+    }
+
+    fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError> {
+        self.query::<LeaseDto>(
+            &format!("SELECT {LEASE_COLUMNS} FROM leases WHERE status = 'active'"),
+            None,
+        )?
+        .into_iter()
+        .map(LeaseDto::into_row)
+        .collect()
+    }
+
+    fn active_lease_count(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .query_one::<CountDto>(
+                "SELECT COUNT(*) AS count FROM leases WHERE status = 'active'",
+                None,
+            )?
+            .map_or(0, |row| row.count))
+    }
+
+    fn expired_active_leases(&self, now: i64) -> Result<Vec<LeaseRow>, StoreError> {
+        self.query::<LeaseDto>(
+            &format!(
+                "SELECT {LEASE_COLUMNS} FROM leases WHERE status = 'active' AND expires_at <= ?"
+            ),
+            Some(vec![now.into()]),
+        )?
+        .into_iter()
+        .map(LeaseDto::into_row)
+        .collect()
+    }
+
+    fn earliest_active_lease_expiry(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .query_one::<ExpiryDto>(
+                "SELECT MIN(expires_at) AS expiry FROM leases WHERE status = 'active'",
+                None,
+            )?
+            .and_then(|row| row.expiry))
+    }
+
+    fn put_lease(&mut self, lease: &LeaseRow) -> Result<(), StoreError> {
+        self.execute(
+            &format!(
+                "INSERT OR REPLACE INTO leases ({LEASE_COLUMNS}) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            Some(vec![
+                lease.lease_id.to_string().into(),
+                lease.unit_id.as_str().into(),
+                lease.worker_id.as_str().into(),
+                lease.claim_mutation_id.as_str().into(),
+                lease.issued_at.into(),
+                lease.last_observed_at.into(),
+                lease.expires_at.into(),
+                integer(lease.attempt)?,
+                integer(lease.progress_completed)?,
+                lease
+                    .rate_per_second
+                    .map_or(SqlStorageValue::Null, SqlStorageValue::Float),
+                text(lease.last_mutation_id.as_ref().map(ToString::to_string)),
+                lease.status.as_str().into(),
+                text(lease.result_digest.as_ref().map(ToString::to_string)),
+                text(
+                    lease
+                        .failure_category
+                        .map(|category| failure_category_label(category).to_owned()),
+                ),
+                text(lease.failure_reason.clone()),
+                lease
+                    .finished_at
+                    .map_or(SqlStorageValue::Null, SqlStorageValue::Integer),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    fn mutation(&self, mutation_id: &MutationId) -> Result<Option<MutationRow>, StoreError> {
+        self.query_one::<MutationDto>(
+            "SELECT mutation_id, operation, request_digest, outcome, created_at \
+             FROM mutations WHERE mutation_id = ?",
+            Some(vec![mutation_id.as_str().into()]),
+        )?
+        .map(MutationDto::into_row)
+        .transpose()
+    }
+
+    fn put_mutation(&mut self, mutation: &MutationRow) -> Result<(), StoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO mutations (mutation_id, operation, request_digest, outcome, \
+             created_at) VALUES (?, ?, ?, ?, ?)",
+            Some(vec![
+                mutation.mutation_id.as_str().into(),
+                mutation.operation.as_str().into(),
+                mutation.request_digest.as_str().into(),
+                mutation.outcome.clone().into(),
+                mutation.created_at.into(),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError> {
+        self.execute(
+            "DELETE FROM mutations WHERE created_at < ?",
+            Some(vec![before.into()]),
+        )?;
+        Ok(())
+    }
+
+    fn worker(&self, worker_id: &WorkerId) -> Result<Option<WorkerRow>, StoreError> {
+        self.query_one::<WorkerDto>(
+            "SELECT worker_id, registered_at, last_seen_at, last_mutation_id \
+             FROM workers WHERE worker_id = ?",
+            Some(vec![worker_id.as_str().into()]),
+        )?
+        .map(WorkerDto::into_row)
+        .transpose()
+    }
+
+    fn workers(&self) -> Result<Vec<WorkerRow>, StoreError> {
+        self.query::<WorkerDto>(
+            "SELECT worker_id, registered_at, last_seen_at, last_mutation_id \
+             FROM workers ORDER BY worker_id ASC",
+            None,
+        )?
+        .into_iter()
+        .map(WorkerDto::into_row)
+        .collect()
+    }
+
+    fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO workers (worker_id, registered_at, last_seen_at, \
+             last_mutation_id) VALUES (?, ?, ?, ?)",
+            Some(vec![
+                worker.worker_id.as_str().into(),
+                worker.registered_at.into(),
+                worker.last_seen_at.into(),
+                worker.last_mutation_id.as_str().into(),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {
+        // the sequence is assigned explicitly so that the queue-wide ordering
+        // does not depend on rowid reuse rules
+        let sequence = self
+            .query_one::<SequenceDto>(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM unit_events",
+                None,
+            )?
+            .map_or(1, |row| row.next);
+        self.execute(
+            "INSERT INTO unit_events (sequence, unit_id, lease_id, kind, observed_at, detail) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            Some(vec![
+                integer(sequence)?,
+                event.unit_id.as_str().into(),
+                text(event.lease_id.map(|id| id.to_string())),
+                event.kind.as_str().into(),
+                event.observed_at.into(),
+                text(event.detail),
+            ]),
+        )?;
+        Ok(sequence)
+    }
+
+    fn unit_events(
+        &self,
+        unit_id: &WorkUnitId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkUnitEvent>, StoreError> {
+        self.query::<UnitEventDto>(
+            "SELECT sequence, lease_id, kind, observed_at, detail FROM unit_events \
+             WHERE unit_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?",
+            Some(vec![
+                unit_id.as_str().into(),
+                integer(after_sequence)?,
+                i64::from(limit).into(),
+            ]),
+        )?
+        .into_iter()
+        .map(UnitEventDto::into_event)
+        .collect()
+    }
+}
+
+/// Durable schema statements applied on every Durable Object construction
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS queue (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+        queue_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        request TEXT NOT NULL,
+        state TEXT NOT NULL,
+        credential_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS units (
+        unit_id TEXT PRIMARY KEY,
+        ordinal INTEGER NOT NULL UNIQUE,
+        payload TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        progress_total INTEGER,
+        state TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL,
+        active_lease_id TEXT,
+        result_digest TEXT,
+        result TEXT,
+        failure_category TEXT,
+        failure_reason TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS units_claim_order
+        ON units (state, attempt_count DESC, ordinal ASC)",
+    "CREATE TABLE IF NOT EXISTS leases (
+        lease_id TEXT PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        claim_mutation_id TEXT NOT NULL,
+        issued_at INTEGER NOT NULL,
+        last_observed_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
+        progress_completed INTEGER NOT NULL,
+        rate_per_second REAL,
+        last_mutation_id TEXT,
+        status TEXT NOT NULL,
+        result_digest TEXT,
+        failure_category TEXT,
+        failure_reason TEXT,
+        finished_at INTEGER
+    )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS leases_by_claim
+        ON leases (worker_id, claim_mutation_id)",
+    "CREATE INDEX IF NOT EXISTS leases_by_expiry ON leases (status, expires_at)",
+    "CREATE TABLE IF NOT EXISTS mutations (
+        mutation_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS mutations_by_age ON mutations (created_at)",
+    "CREATE TABLE IF NOT EXISTS unit_events (
+        sequence INTEGER PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        lease_id TEXT,
+        kind TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        detail TEXT
+    )",
+    "CREATE INDEX IF NOT EXISTS unit_events_by_unit ON unit_events (unit_id, sequence)",
+    "CREATE TABLE IF NOT EXISTS workers (
+        worker_id TEXT PRIMARY KEY,
+        registered_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        last_mutation_id TEXT NOT NULL
+    )",
+];
+
+fn text(value: Option<String>) -> SqlStorageValue {
+    value.map_or(SqlStorageValue::Null, SqlStorageValue::String)
+}
+
+fn optional_count(value: Option<u64>) -> Result<SqlStorageValue, StoreError> {
+    value.map_or(Ok(SqlStorageValue::Null), integer)
+}
+
+/// Binds a count that must survive the JavaScript number boundary intact
+fn integer(value: u64) -> Result<SqlStorageValue, StoreError> {
+    i64::try_from(value)
+        .ok()
+        .and_then(|value| SqlStorageValue::try_from_i64(value).ok())
+        .ok_or(StoreError::Corrupt("count exceeds the safe integer range"))
+}
+
+#[derive(Deserialize)]
+struct QueueDto {
+    queue_id: String,
+    request_digest: String,
+    request: String,
+    state: String,
+    credential_hash: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl QueueDto {
+    fn into_row(self) -> Result<QueueRow, StoreError> {
+        Ok(QueueRow {
+            queue_id: parse(&self.queue_id, "queue id")?,
+            request_digest: parse(&self.request_digest, "queue request digest")?,
+            request: serde_json::from_str(&self.request)
+                .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?,
+            state: parse_queue_state(&self.state)?,
+            credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
+                .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct UnitDto {
+    unit_id: String,
+    ordinal: u64,
+    payload: String,
+    payload_digest: String,
+    progress_total: Option<u64>,
+    state: String,
+    attempt_count: u64,
+    active_lease_id: Option<String>,
+    result_digest: Option<String>,
+    result: Option<String>,
+    failure_category: Option<String>,
+    failure_reason: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl UnitDto {
+    fn into_row(self) -> Result<UnitRow, StoreError> {
+        Ok(UnitRow {
+            unit_id: parse(&self.unit_id, "unit id")?,
+            ordinal: self.ordinal,
+            payload: self.payload,
+            payload_digest: parse(&self.payload_digest, "payload digest")?,
+            progress_total: self.progress_total.and_then(NonZeroU64::new),
+            state: parse_unit_state(&self.state)?,
+            attempt_count: self.attempt_count,
+            active_lease_id: parse_optional(self.active_lease_id.as_deref(), "active lease id")?,
+            result_digest: parse_optional(self.result_digest.as_deref(), "result digest")?,
+            result: self.result,
+            failure_category: self
+                .failure_category
+                .as_deref()
+                .map(parse_failure_category)
+                .transpose()?,
+            failure_reason: self.failure_reason,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct UnitStatsDto {
+    state: String,
+    attempt_count: u64,
+    progress_total: Option<u64>,
+    active_lease_id: Option<String>,
+}
+
+impl UnitStatsDto {
+    fn into_stats(self) -> Result<UnitStats, StoreError> {
+        Ok(UnitStats {
+            state: parse_unit_state(&self.state)?,
+            attempt_count: self.attempt_count,
+            progress_total: self.progress_total.and_then(NonZeroU64::new),
+            active_lease_id: parse_optional(self.active_lease_id.as_deref(), "active lease id")?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct LeaseDto {
+    lease_id: String,
+    unit_id: String,
+    worker_id: String,
+    claim_mutation_id: String,
+    issued_at: i64,
+    last_observed_at: i64,
+    expires_at: i64,
+    attempt: u64,
+    progress_completed: u64,
+    rate_per_second: Option<f64>,
+    last_mutation_id: Option<String>,
+    status: String,
+    result_digest: Option<String>,
+    failure_category: Option<String>,
+    failure_reason: Option<String>,
+    finished_at: Option<i64>,
+}
+
+impl LeaseDto {
+    fn into_row(self) -> Result<LeaseRow, StoreError> {
+        Ok(LeaseRow {
+            lease_id: parse(&self.lease_id, "lease id")?,
+            unit_id: parse(&self.unit_id, "unit id")?,
+            worker_id: parse(&self.worker_id, "worker id")?,
+            claim_mutation_id: parse(&self.claim_mutation_id, "claim mutation id")?,
+            issued_at: self.issued_at,
+            last_observed_at: self.last_observed_at,
+            expires_at: self.expires_at,
+            attempt: self.attempt,
+            progress_completed: self.progress_completed,
+            rate_per_second: self.rate_per_second,
+            last_mutation_id: parse_optional(self.last_mutation_id.as_deref(), "mutation id")?,
+            status: LeaseStatus::parse(&self.status)?,
+            result_digest: parse_optional(self.result_digest.as_deref(), "result digest")?,
+            failure_category: self
+                .failure_category
+                .as_deref()
+                .map(parse_failure_category)
+                .transpose()?,
+            failure_reason: self.failure_reason,
+            finished_at: self.finished_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MutationDto {
+    mutation_id: String,
+    operation: String,
+    request_digest: String,
+    outcome: String,
+    created_at: i64,
+}
+
+impl MutationDto {
+    fn into_row(self) -> Result<MutationRow, StoreError> {
+        Ok(MutationRow {
+            mutation_id: parse(&self.mutation_id, "mutation id")?,
+            operation: MutationOperation::parse(&self.operation)?,
+            request_digest: parse(&self.request_digest, "mutation request digest")?,
+            outcome: self.outcome,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerDto {
+    worker_id: String,
+    registered_at: i64,
+    last_seen_at: i64,
+    last_mutation_id: String,
+}
+
+impl WorkerDto {
+    fn into_row(self) -> Result<WorkerRow, StoreError> {
+        Ok(WorkerRow {
+            worker_id: parse(&self.worker_id, "worker id")?,
+            registered_at: self.registered_at,
+            last_seen_at: self.last_seen_at,
+            last_mutation_id: parse(&self.last_mutation_id, "mutation id")?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct UnitEventDto {
+    sequence: u64,
+    lease_id: Option<String>,
+    kind: String,
+    observed_at: i64,
+    detail: Option<String>,
+}
+
+impl UnitEventDto {
+    fn into_event(self) -> Result<WorkUnitEvent, StoreError> {
+        Ok(WorkUnitEvent {
+            sequence: self.sequence,
+            lease_id: parse_optional(self.lease_id.as_deref(), "lease id")?,
+            kind: self.kind,
+            observed_at_unix_seconds: self.observed_at,
+            detail: self.detail,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ExpiryDto {
+    expiry: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SequenceDto {
+    next: u64,
+}
+
+#[derive(Deserialize)]
+struct CountDto {
+    count: u64,
+}
+
+fn parse<T: std::str::FromStr>(value: &str, field: &'static str) -> Result<T, StoreError> {
+    value.parse().map_err(|_| StoreError::Corrupt(field))
+}
+
+fn parse_optional<T: std::str::FromStr>(
+    value: Option<&str>,
+    field: &'static str,
+) -> Result<Option<T>, StoreError> {
+    value.map(|value| parse(value, field)).transpose()
+}

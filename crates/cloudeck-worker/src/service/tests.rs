@@ -1,0 +1,1231 @@
+//! Host tests for the durable transitions, claim order, replay, and alarms
+
+use std::num::NonZeroU64;
+
+use cloudeck_core::{
+    ActiveLeaseIdentity, CancelQueueRequest, ClaimWorkRequest, CompleteLeaseRequest,
+    FailLeaseRequest, HeartbeatRequest, LeaseDurationSeconds, MaximumActiveLeases, MutationId,
+    PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueRequest, QueueState,
+    RegisterWorkerRequest, RenewLeaseRequest, RequeueWorkUnitsRequest, ResultPolicy,
+    ResultSizeLimit, RetryPolicy, UnitInspectionRequest, WorkAction, WorkAssignment,
+    WorkFailureCategory, WorkFailureReason, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate,
+    WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerCredential,
+    WorkerId, WorkerState, WorkloadRevision,
+};
+use serde_json::json;
+
+use super::{
+    MAX_SAFE_COUNT, MUTATION_RETENTION_SECONDS, QueueService, ServiceError,
+    init::{QueueInitialization, QueueReservation},
+};
+use crate::store::{LeaseStatus, QueueStore, test_support::MemoryQueueStore};
+
+const NOW: i64 = 1_700_000_000;
+const QUEUE_ID: &str = "01912345-6789-7abc-8def-0123456789ab";
+const LEASE_SECONDS: u32 = 60;
+
+fn queue_id() -> WorkQueueId {
+    QUEUE_ID.parse().unwrap()
+}
+
+/// Builds a distinct canonical UUIDv7 mutation identity for one test step
+fn mutation(seed: u8) -> MutationId {
+    format!("01912345-6789-7abc-8def-0123456789{seed:02x}")
+        .parse()
+        .unwrap()
+}
+
+fn worker(name: &str) -> WorkerId {
+    WorkerId::new(name).unwrap()
+}
+
+fn unit_id(ordinal: usize) -> WorkUnitId {
+    WorkUnitId::new(format!("unit-{ordinal}")).unwrap()
+}
+
+fn units(count: usize) -> Vec<WorkUnitSpec> {
+    (0..count)
+        .map(|ordinal| {
+            WorkUnitSpec::new(
+                unit_id(ordinal),
+                ordinal as u64,
+                json!({ "n": ordinal }),
+                NonZeroU64::new(100),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// Builds a manifest whose units declare no progress semantics
+fn units_without_progress(count: usize) -> Vec<WorkUnitSpec> {
+    (0..count)
+        .map(|ordinal| {
+            WorkUnitSpec::new(
+                unit_id(ordinal),
+                ordinal as u64,
+                json!({ "n": ordinal }),
+                None,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
+    QueueRequest {
+        queue_id: queue_id(),
+        workload_revision: WorkloadRevision::digest(b"workload"),
+        manifest_digest: QueueRequest::manifest_digest(units).unwrap(),
+        payload_schema: PayloadSchemaId::new("test.v1").unwrap(),
+        max_payload_bytes: PayloadSizeLimit::default(),
+        lease_duration_seconds: LeaseDurationSeconds::new(LEASE_SECONDS).unwrap(),
+        retry_policy: RetryPolicy::new(3, true, true).unwrap(),
+        progress_unit: Some(ProgressUnitLabel::new("items").unwrap()),
+        result_policy: ResultPolicy::DigestOnly,
+        deadline_unix_seconds: NOW + 3_600,
+        max_active_leases: MaximumActiveLeases::new(8).unwrap(),
+    }
+}
+
+/// Initializes a fresh store from one manifest and an adjusted request
+fn initialize(
+    units: Vec<WorkUnitSpec>,
+    adjust: impl FnOnce(&mut QueueRequest),
+) -> Result<QueueReservation, ServiceError> {
+    let mut request = queue_request(&units);
+    adjust(&mut request);
+    request.manifest_digest = QueueRequest::manifest_digest(&units).unwrap();
+
+    let mut store = MemoryQueueStore::new();
+    QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
+        request,
+        units,
+        credential_hash: WorkerCredential::generate().unwrap().hash(),
+    })
+}
+
+/// One initialized queue, its store, and the observation time under test
+struct Harness {
+    store: MemoryQueueStore,
+    now: i64,
+}
+
+impl Harness {
+    fn new(unit_count: usize) -> Self {
+        Self::with_request(units(unit_count), |_| {})
+    }
+
+    fn with_request(units: Vec<WorkUnitSpec>, adjust: impl FnOnce(&mut QueueRequest)) -> Self {
+        let mut request = queue_request(&units);
+        adjust(&mut request);
+        request.manifest_digest = QueueRequest::manifest_digest(&units).unwrap();
+
+        let credential = WorkerCredential::generate().unwrap();
+        let mut store = MemoryQueueStore::new();
+        let reservation = QueueService::new(&mut store, NOW)
+            .initialize(&QueueInitialization {
+                request,
+                units,
+                credential_hash: credential.hash(),
+            })
+            .unwrap();
+        assert_eq!(reservation, QueueReservation::Created);
+
+        Self { store, now: NOW }
+    }
+
+    fn at(&mut self, now: i64) -> &mut Self {
+        self.now = now;
+        self
+    }
+
+    fn service(&mut self) -> QueueService<'_, MemoryQueueStore> {
+        QueueService::new(&mut self.store, self.now)
+    }
+
+    fn execute(&mut self, action: WorkAction) -> Result<WorkResult, ServiceError> {
+        self.service().execute(action)
+    }
+
+    fn claim(&mut self, name: &str, seed: u8) -> Option<WorkAssignment> {
+        let result = self
+            .execute(WorkAction::Claim(ClaimWorkRequest {
+                queue_id: queue_id(),
+                worker_id: worker(name),
+                mutation_id: mutation(seed),
+            }))
+            .unwrap();
+        assignment(result)
+    }
+
+    fn queue_state(&mut self) -> QueueState {
+        self.service().queue_state().unwrap()
+    }
+
+    fn unit_state(&self, ordinal: usize) -> WorkUnitState {
+        self.store.unit(&unit_id(ordinal)).unwrap().unwrap().state
+    }
+}
+
+fn assignment(result: WorkResult) -> Option<WorkAssignment> {
+    match result {
+        WorkResult::Claimed(outcome) => outcome.assignment,
+        other => panic!("expected a claim result, got {other:?}"),
+    }
+}
+
+fn lease_identity(assignment: &WorkAssignment, name: &str) -> ActiveLeaseIdentity {
+    ActiveLeaseIdentity {
+        queue_id: queue_id(),
+        unit_id: assignment.unit_id.clone(),
+        worker_id: worker(name),
+        lease_id: assignment.lease_id,
+    }
+}
+
+fn complete(assignment: &WorkAssignment, name: &str, seed: u8, digest: &str) -> WorkAction {
+    WorkAction::Complete(CompleteLeaseRequest {
+        lease: lease_identity(assignment, name),
+        mutation_id: mutation(seed),
+        result_digest: WorkPayloadDigest::digest(digest),
+        result: None,
+    })
+}
+
+fn fail(
+    assignment: &WorkAssignment,
+    name: &str,
+    seed: u8,
+    category: WorkFailureCategory,
+) -> WorkAction {
+    WorkAction::Fail(FailLeaseRequest {
+        lease: lease_identity(assignment, name),
+        mutation_id: mutation(seed),
+        category,
+        reason: WorkFailureReason::new("handler exited").unwrap(),
+    })
+}
+
+#[test]
+fn initialization_is_idempotent_and_binds_the_credential_verifier() {
+    let units = units(2);
+    let request = queue_request(&units);
+    let credential = WorkerCredential::generate().unwrap();
+    let mut store = MemoryQueueStore::new();
+    let initialization = QueueInitialization {
+        request: request.clone(),
+        units: units.clone(),
+        credential_hash: credential.hash(),
+    };
+
+    let created = QueueService::new(&mut store, NOW)
+        .initialize(&initialization)
+        .unwrap();
+    let repeated = QueueService::new(&mut store, NOW)
+        .initialize(&initialization)
+        .unwrap();
+
+    assert_eq!(created, QueueReservation::Created);
+    assert_eq!(repeated, QueueReservation::Existing);
+    assert!(
+        QueueService::new(&mut store, NOW)
+            .verify_worker_credential(&credential)
+            .unwrap()
+    );
+    assert!(
+        !QueueService::new(&mut store, NOW)
+            .verify_worker_credential(&WorkerCredential::generate().unwrap())
+            .unwrap()
+    );
+}
+
+#[test]
+fn initialization_rejects_a_different_definition_for_the_same_queue() {
+    let units = units(2);
+    let credential = WorkerCredential::generate().unwrap();
+    let mut store = MemoryQueueStore::new();
+    QueueService::new(&mut store, NOW)
+        .initialize(&QueueInitialization {
+            request: queue_request(&units),
+            units: units.clone(),
+            credential_hash: credential.hash(),
+        })
+        .unwrap();
+
+    let mut changed = queue_request(&units);
+    changed.retry_policy = RetryPolicy::new(9, true, true).unwrap();
+    let conflict = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
+        request: changed,
+        units: units.clone(),
+        credential_hash: credential.hash(),
+    });
+    let rotated = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
+        request: queue_request(&units),
+        units,
+        credential_hash: WorkerCredential::generate().unwrap().hash(),
+    });
+
+    assert!(matches!(conflict, Err(ServiceError::QueueConflict)));
+    assert!(matches!(rotated, Err(ServiceError::QueueConflict)));
+}
+
+#[test]
+fn initialization_rejects_a_deadline_outside_its_usable_window() {
+    let elapsed = initialize(units(1), |request| {
+        request.deadline_unix_seconds = NOW - 1;
+    });
+    // a deadline this far out is milliseconds submitted as seconds, which would
+    // disable deadline enforcement for the life of the queue
+    let unreachable = initialize(units(1), |request| {
+        request.deadline_unix_seconds = NOW + 200 * 365 * 24 * 60 * 60;
+    });
+
+    assert!(matches!(elapsed, Err(ServiceError::InvalidRequest(_))));
+    assert!(matches!(unreachable, Err(ServiceError::InvalidRequest(_))));
+}
+
+#[test]
+fn a_count_beyond_the_safe_integer_range_is_a_caller_error() {
+    // the store cannot round-trip either count through a JavaScript number, so
+    // both have to be refused as bad requests rather than as unusable state
+    let oversized = initialize(
+        vec![
+            WorkUnitSpec::new(
+                unit_id(0),
+                0,
+                json!({ "n": 0 }),
+                NonZeroU64::new(MAX_SAFE_COUNT + 1),
+            )
+            .unwrap(),
+        ],
+        |_| {},
+    );
+
+    let mut harness = Harness::with_request(units_without_progress(1), |request| {
+        request.progress_unit = None;
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    let renewed = harness.execute(WorkAction::Renew(RenewLeaseRequest {
+        lease: lease_identity(&assignment, "worker-a"),
+        mutation_id: mutation(2),
+        progress: Some(WorkProgress::new(MAX_SAFE_COUNT + 1, None, None).unwrap()),
+    }));
+
+    assert!(matches!(oversized, Err(ServiceError::InvalidRequest(_))));
+    assert!(matches!(renewed, Err(ServiceError::InvalidRequest(_))));
+}
+
+#[test]
+fn an_object_holding_no_queue_refuses_a_credential_like_any_other() {
+    let mut store = MemoryQueueStore::new();
+
+    let verified = QueueService::new(&mut store, NOW)
+        .verify_worker_credential(&WorkerCredential::generate().unwrap());
+
+    // reporting the missing queue instead would tell an unauthenticated caller
+    // which queue identities exist
+    assert!(matches!(verified, Ok(false)));
+}
+
+#[test]
+fn claims_follow_manifest_order_until_a_unit_is_retried() {
+    let mut harness = Harness::new(3);
+
+    let first = harness.claim("worker-a", 1).unwrap();
+    let second = harness.claim("worker-b", 2).unwrap();
+    assert_eq!(first.unit_id, unit_id(0));
+    assert_eq!(second.unit_id, unit_id(1));
+
+    // returning the first unit to pending gives it a higher attempt count, so it
+    // is retried before the untried third unit
+    harness
+        .execute(fail(
+            &first,
+            "worker-a",
+            3,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+    let retried = harness.claim("worker-a", 4).unwrap();
+
+    assert_eq!(retried.unit_id, unit_id(0));
+    assert_eq!(retried.attempt.get(), 2);
+    assert_eq!(harness.claim("worker-c", 5).unwrap().unit_id, unit_id(2));
+}
+
+#[test]
+fn repeating_a_claim_mutation_returns_the_same_active_lease() {
+    let mut harness = Harness::new(2);
+
+    let first = harness.claim("worker-a", 1).unwrap();
+    let repeated = harness.claim("worker-a", 1).unwrap();
+
+    assert_eq!(first.lease_id, repeated.lease_id);
+    assert_eq!(first.unit_id, repeated.unit_id);
+
+    // once the lease is reaped the same claim identity can no longer recover it
+    let expired = harness
+        .at(NOW + i64::from(LEASE_SECONDS) + 1)
+        .execute(WorkAction::Claim(ClaimWorkRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(1),
+        }));
+
+    assert!(matches!(expired, Err(ServiceError::LeaseExpired)));
+}
+
+#[test]
+fn a_claim_mutation_whose_lease_ended_reports_the_lost_lease() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+
+    let outcome = harness.execute(WorkAction::Claim(ClaimWorkRequest {
+        queue_id: queue_id(),
+        worker_id: worker("worker-a"),
+        mutation_id: mutation(1),
+    }));
+
+    assert!(matches!(outcome, Err(ServiceError::LeaseExpired)));
+}
+
+#[test]
+fn claims_stop_at_the_active_lease_ceiling_and_when_the_queue_ends() {
+    let mut harness = Harness::with_request(units(3), |request| {
+        request.max_active_leases = MaximumActiveLeases::new(1).unwrap();
+    });
+
+    assert!(harness.claim("worker-a", 1).is_some());
+    assert!(harness.claim("worker-b", 2).is_none());
+
+    let assignment = harness.store.active_leases().unwrap();
+    assert_eq!(assignment.len(), 1);
+}
+
+#[test]
+fn an_empty_and_a_terminal_queue_both_answer_with_no_assignment() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+
+    assert_eq!(harness.queue_state(), QueueState::Completed);
+    assert!(harness.claim("worker-b", 3).is_none());
+}
+
+#[test]
+fn renewal_extends_the_lease_and_keeps_progress_monotonic() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    let progress = |completed| {
+        WorkProgress::new(
+            completed,
+            NonZeroU64::new(100),
+            Some(WorkRate::new(2.0).unwrap()),
+        )
+        .unwrap()
+    };
+
+    let renewed = harness
+        .at(NOW + 10)
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: Some(progress(30)),
+        }));
+    let backwards = harness.execute(WorkAction::Renew(RenewLeaseRequest {
+        lease: lease_identity(&assignment, "worker-a"),
+        mutation_id: mutation(3),
+        progress: Some(progress(20)),
+    }));
+
+    assert!(matches!(
+        renewed,
+        Ok(WorkResult::Renewed(outcome))
+            if outcome.expires_at_unix_seconds == NOW + 10 + i64::from(LEASE_SECONDS)
+                && !outcome.queue_cancelled
+    ));
+    assert!(matches!(backwards, Err(ServiceError::ProgressConflict)));
+}
+
+#[test]
+fn a_replayed_renewal_returns_its_first_expiry_and_conflicts_on_new_content() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    let renew = |progress| {
+        WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress,
+        })
+    };
+
+    let first = harness.at(NOW + 10).execute(renew(None)).unwrap();
+    let replayed = harness.at(NOW + 20).execute(renew(None)).unwrap();
+    let conflict = harness.execute(renew(Some(
+        WorkProgress::new(5, NonZeroU64::new(100), None).unwrap(),
+    )));
+
+    assert_eq!(first, replayed);
+    assert!(matches!(conflict, Err(ServiceError::MutationConflict)));
+}
+
+#[test]
+fn a_mutation_identity_cannot_be_reused_for_another_operation() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: None,
+        }))
+        .unwrap();
+
+    let reused = harness.execute(complete(&assignment, "worker-a", 2, "{}"));
+
+    assert!(matches!(reused, Err(ServiceError::MutationConflict)));
+}
+
+#[test]
+fn lease_mutations_are_fenced_by_worker_unit_and_lease_identity() {
+    let mut harness = Harness::new(2);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    let other_worker = harness.execute(complete(&assignment, "worker-b", 2, "{}"));
+    let mut wrong_unit = assignment.clone();
+    wrong_unit.unit_id = unit_id(1);
+    let other_unit = harness.execute(complete(&wrong_unit, "worker-a", 3, "{}"));
+    let mut wrong_lease = assignment.clone();
+    wrong_lease.lease_id = cloudeck_core::LeaseId::from_bytes([9; 16]);
+    let other_lease = harness.execute(complete(&wrong_lease, "worker-a", 4, "{}"));
+
+    assert!(matches!(other_worker, Err(ServiceError::LeaseMismatch)));
+    assert!(matches!(other_unit, Err(ServiceError::LeaseMismatch)));
+    assert!(matches!(other_lease, Err(ServiceError::LeaseMismatch)));
+}
+
+#[test]
+fn completion_is_immutable_and_repeats_as_already_accepted() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    let first = harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+    let repeated = harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+    let redelivered = harness
+        .execute(complete(&assignment, "worker-a", 3, "{}"))
+        .unwrap();
+    let conflicting = harness.execute(complete(&assignment, "worker-a", 4, "{\"other\":1}"));
+
+    assert!(matches!(first, WorkResult::Completed(outcome) if !outcome.already_accepted));
+    assert!(matches!(repeated, WorkResult::Completed(outcome) if outcome.already_accepted));
+    assert!(matches!(redelivered, WorkResult::Completed(outcome) if outcome.already_accepted));
+    assert!(matches!(conflicting, Err(ServiceError::ResultConflict)));
+    assert_eq!(harness.unit_state(0), WorkUnitState::Completed);
+}
+
+#[test]
+fn a_retained_result_keeps_the_exact_bytes_the_worker_sent() {
+    // whitespace and key order are part of the accepted digest identity
+    let body = r#"{"z":1,  "a":[ 2 ]}"#;
+    let result: WorkResultBody = serde_json::from_str(body).unwrap();
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.result_policy = ResultPolicy::RetainJson {
+            max_bytes: ResultSizeLimit::new(1024).unwrap(),
+        };
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    harness
+        .execute(WorkAction::Complete(CompleteLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            result_digest: result.digest().unwrap(),
+            result: Some(result.clone()),
+        }))
+        .unwrap();
+
+    let stored = harness.store.unit(&unit_id(0)).unwrap().unwrap();
+    assert_eq!(stored.result.as_deref(), Some(body));
+    assert_eq!(stored.result_digest, Some(result.digest().unwrap()));
+}
+
+#[test]
+fn a_result_body_is_rejected_unless_the_policy_retains_it_and_it_matches() {
+    let result: WorkResultBody = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+    let mut digest_only = Harness::new(1);
+    let assignment = digest_only.claim("worker-a", 1).unwrap();
+
+    let refused = digest_only.execute(WorkAction::Complete(CompleteLeaseRequest {
+        lease: lease_identity(&assignment, "worker-a"),
+        mutation_id: mutation(2),
+        result_digest: result.digest().unwrap(),
+        result: Some(result.clone()),
+    }));
+
+    let mut retaining = Harness::with_request(units(1), |request| {
+        request.result_policy = ResultPolicy::RetainJson {
+            max_bytes: ResultSizeLimit::new(1024).unwrap(),
+        };
+    });
+    let assignment = retaining.claim("worker-a", 1).unwrap();
+    let mismatched = retaining.execute(WorkAction::Complete(CompleteLeaseRequest {
+        lease: lease_identity(&assignment, "worker-a"),
+        mutation_id: mutation(2),
+        result_digest: WorkPayloadDigest::digest("{}"),
+        result: Some(result),
+    }));
+
+    assert!(matches!(refused, Err(ServiceError::ResultRejected(_))));
+    assert!(matches!(mismatched, Err(ServiceError::ResultRejected(_))));
+}
+
+#[test]
+fn failure_applies_the_retry_policy_by_category_and_attempt_budget() {
+    let mut retryable = Harness::new(1);
+    let assignment = retryable.claim("worker-a", 1).unwrap();
+    let outcome = retryable
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+    assert!(
+        matches!(outcome, WorkResult::Failed(outcome) if outcome.unit_state == WorkUnitState::Pending)
+    );
+
+    let mut terminal = Harness::new(1);
+    let assignment = terminal.claim("worker-a", 1).unwrap();
+    let outcome = terminal
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+
+    assert!(
+        matches!(outcome, WorkResult::Failed(outcome) if outcome.unit_state == WorkUnitState::Failed)
+    );
+    assert_eq!(terminal.queue_state(), QueueState::Failed);
+}
+
+#[test]
+fn the_last_permitted_attempt_ends_the_unit() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.retry_policy = RetryPolicy::new(1, true, true).unwrap();
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    let outcome = harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+
+    assert!(
+        matches!(outcome, WorkResult::Failed(outcome) if outcome.unit_state == WorkUnitState::Failed)
+    );
+    assert_eq!(harness.queue_state(), QueueState::Failed);
+}
+
+#[test]
+fn an_expired_lease_returns_its_unit_to_pending_within_the_attempt_budget() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    let reaped = harness
+        .at(NOW + i64::from(LEASE_SECONDS) + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    assert_eq!(reaped, 1);
+    assert_eq!(harness.unit_state(0), WorkUnitState::Pending);
+    assert_eq!(
+        harness
+            .store
+            .event_kinds(&assignment.unit_id)
+            .last()
+            .unwrap(),
+        "lease_expired_requeued"
+    );
+
+    // reaping is driven by durable conditions, so a repeated alarm changes nothing
+    assert_eq!(harness.service().reap_expired().unwrap(), 0);
+}
+
+#[test]
+fn an_expired_lease_ends_its_unit_once_the_attempt_budget_is_spent() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.retry_policy = RetryPolicy::new(1, true, true).unwrap();
+    });
+    harness.claim("worker-a", 1).unwrap();
+
+    harness
+        .at(NOW + i64::from(LEASE_SECONDS) + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    assert_eq!(harness.unit_state(0), WorkUnitState::Failed);
+    assert_eq!(harness.queue_state(), QueueState::Failed);
+    assert_eq!(
+        harness.store.event_kinds(&unit_id(0)).last().unwrap(),
+        "lease_expired_terminal"
+    );
+}
+
+#[test]
+fn the_queue_deadline_ends_every_remaining_unit() {
+    let mut harness = Harness::new(3);
+    harness.claim("worker-a", 1).unwrap();
+
+    harness.at(NOW + 3_601).service().reap_expired().unwrap();
+
+    assert_eq!(harness.queue_state(), QueueState::DeadlineExceeded);
+    for ordinal in 0..3 {
+        assert_eq!(harness.unit_state(ordinal), WorkUnitState::Failed);
+    }
+    assert_eq!(harness.service().alarm_target().unwrap(), None);
+}
+
+#[test]
+fn the_alarm_targets_the_earlier_of_lease_expiry_and_queue_deadline() {
+    let mut harness = Harness::new(2);
+    assert_eq!(
+        harness.service().alarm_target().unwrap(),
+        Some(NOW + 3_600),
+        "with no lease the deadline is the only scheduled change"
+    );
+
+    harness.claim("worker-a", 1).unwrap();
+    assert_eq!(
+        harness.service().alarm_target().unwrap(),
+        Some(NOW + i64::from(LEASE_SECONDS))
+    );
+
+    let assignment = harness.claim("worker-b", 2).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-b", 3, "{}"))
+        .unwrap();
+    assert_eq!(
+        harness.service().alarm_target().unwrap(),
+        Some(NOW + i64::from(LEASE_SECONDS)),
+        "the remaining lease still needs reaping"
+    );
+}
+
+#[test]
+fn a_short_deadline_clamps_the_lease_window() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.deadline_unix_seconds = NOW + 10;
+    });
+
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    assert_eq!(assignment.expires_at_unix_seconds, NOW + 10);
+}
+
+#[test]
+fn cancellation_ends_pending_work_and_drains_active_leases() {
+    let mut harness = Harness::new(2);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    harness
+        .execute(WorkAction::Cancel(CancelQueueRequest {
+            queue_id: queue_id(),
+            mutation_id: mutation(2),
+        }))
+        .unwrap();
+
+    assert_eq!(harness.queue_state(), QueueState::Cancelling);
+    assert_eq!(harness.unit_state(1), WorkUnitState::Cancelled);
+    assert_eq!(harness.unit_state(0), WorkUnitState::Leased);
+
+    let renewed = harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(3),
+            progress: None,
+        }))
+        .unwrap();
+
+    assert!(matches!(renewed, WorkResult::Renewed(outcome) if outcome.queue_cancelled));
+    assert_eq!(harness.unit_state(0), WorkUnitState::Cancelled);
+    assert_eq!(harness.queue_state(), QueueState::Cancelled);
+    assert_eq!(harness.service().alarm_target().unwrap(), None);
+}
+
+#[test]
+fn cancellation_is_monotonic_and_replays_without_further_change() {
+    let mut harness = Harness::new(1);
+    let cancel = WorkAction::Cancel(CancelQueueRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(2),
+    });
+
+    harness.execute(cancel.clone()).unwrap();
+    let replayed = harness.execute(cancel);
+
+    assert!(replayed.is_ok());
+    assert_eq!(harness.queue_state(), QueueState::Cancelled);
+}
+
+#[test]
+fn requeue_returns_terminal_failures_and_reopens_the_queue() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+    assert_eq!(harness.queue_state(), QueueState::Failed);
+
+    let requeue = WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(3),
+        unit_ids: vec![unit_id(0)],
+    });
+    let first = harness.execute(requeue.clone()).unwrap();
+    let replayed = harness.execute(requeue).unwrap();
+
+    assert!(matches!(&first, WorkResult::Requeued(outcome) if outcome.requeued_units == 1));
+    assert_eq!(first, replayed);
+    assert_eq!(harness.unit_state(0), WorkUnitState::Pending);
+    assert_eq!(harness.queue_state(), QueueState::Active);
+}
+
+#[test]
+fn requeue_refuses_units_that_are_not_terminal_failures() {
+    let mut harness = Harness::new(2);
+    harness.claim("worker-a", 1).unwrap();
+
+    let leased = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(2),
+        unit_ids: vec![unit_id(0)],
+    }));
+    let unknown = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(3),
+        unit_ids: vec![WorkUnitId::new("absent").unwrap()],
+    }));
+    let repeated = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(4),
+        unit_ids: vec![unit_id(1), unit_id(1)],
+    }));
+
+    assert!(matches!(leased, Err(ServiceError::UnitNotRequeueable)));
+    assert!(matches!(unknown, Err(ServiceError::UnknownUnit)));
+    assert!(matches!(repeated, Err(ServiceError::InvalidRequest(_))));
+}
+
+#[test]
+fn unit_inspection_pages_the_append_only_event_history() {
+    let mut harness = Harness::new(2);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+
+    let inspect = |harness: &mut Harness, after, limit| {
+        harness
+            .service()
+            .inspect_unit(&UnitInspectionRequest {
+                queue_id: queue_id(),
+                unit_id: unit_id(0),
+                after_event_sequence: after,
+                event_limit: limit,
+            })
+            .unwrap()
+    };
+
+    let first = inspect(&mut harness, 0, 2);
+    let next = inspect(&mut harness, first.next_event_sequence, 10);
+
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["created", "assigned"]
+    );
+    assert_eq!(
+        next.events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["completed"]
+    );
+    assert!(
+        first.events[0].sequence < first.events[1].sequence,
+        "sequences increase across the whole queue"
+    );
+    assert_eq!(next.state, WorkUnitState::Completed);
+    assert!(next.result_digest.is_some());
+}
+
+#[test]
+fn unit_inspection_rejects_an_out_of_range_event_page() {
+    let mut harness = Harness::new(1);
+
+    let outcome = harness.service().inspect_unit(&UnitInspectionRequest {
+        queue_id: queue_id(),
+        unit_id: unit_id(0),
+        after_event_sequence: 0,
+        event_limit: 0,
+    });
+
+    assert!(matches!(outcome, Err(ServiceError::InvalidRequest(_))));
+}
+
+#[test]
+fn the_queue_summary_counts_states_and_estimates_from_fresh_rates_only() {
+    let mut harness = Harness::new(3);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: Some(
+                WorkProgress::new(10, NonZeroU64::new(100), Some(WorkRate::new(2.0).unwrap()))
+                    .unwrap(),
+            ),
+        }))
+        .unwrap();
+
+    let summary = harness.service().queue_summary().unwrap();
+
+    assert_eq!(summary.total_units, 3);
+    assert_eq!(summary.leased_units, 1);
+    assert_eq!(summary.pending_units, 2);
+    assert_eq!(summary.attempt_count, 1);
+    assert_eq!(summary.active_workers, 1);
+    assert_eq!(
+        summary.aggregate_rate.map(WorkRate::units_per_second),
+        Some(2.0)
+    );
+    // 90 remaining in the leased unit plus 100 in each pending unit, at 2 per second
+    assert_eq!(summary.eta_seconds, Some(145));
+
+    let stale = harness
+        .at(NOW + i64::from(LEASE_SECONDS) * 2 + 1)
+        .service()
+        .queue_summary()
+        .unwrap();
+
+    assert_eq!(stale.active_workers, 0);
+    assert_eq!(stale.stale_workers, 1);
+    assert_eq!(stale.aggregate_rate, None);
+    assert_eq!(stale.eta_seconds, None);
+}
+
+#[test]
+fn worker_summaries_report_freshness_and_the_lease_each_worker_holds() {
+    let mut harness = Harness::new(2);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Heartbeat(HeartbeatRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-b"),
+            mutation_id: mutation(2),
+        }))
+        .unwrap();
+
+    let summaries = harness.service().worker_summaries().unwrap();
+
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].worker_id, worker("worker-a"));
+    assert_eq!(summaries[0].state, WorkerState::Active);
+    assert_eq!(summaries[0].active_lease_id, Some(assignment.lease_id));
+    assert_eq!(summaries[1].worker_id, worker("worker-b"));
+    assert_eq!(summaries[1].active_lease_id, None);
+}
+
+#[test]
+fn registration_records_a_worker_before_it_holds_any_lease() {
+    let mut harness = Harness::new(1);
+
+    let registered = harness
+        .execute(WorkAction::Register(RegisterWorkerRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(1),
+        }))
+        .unwrap();
+
+    assert!(matches!(registered, WorkResult::Registered(_)));
+    assert_eq!(harness.service().worker_summaries().unwrap().len(), 1);
+}
+
+#[test]
+fn replay_records_are_pruned_once_no_caller_could_still_retry() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.deadline_unix_seconds = NOW + MUTATION_RETENTION_SECONDS * 4;
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: None,
+        }))
+        .unwrap();
+    assert_eq!(harness.store.mutation_count(), 1);
+
+    harness
+        .at(NOW + MUTATION_RETENTION_SECONDS + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    assert_eq!(harness.store.mutation_count(), 0);
+}
+
+#[test]
+fn actions_against_an_uninitialized_object_report_a_missing_queue() {
+    let mut store = MemoryQueueStore::new();
+
+    let outcome = QueueService::new(&mut store, NOW).execute(WorkAction::Claim(ClaimWorkRequest {
+        queue_id: queue_id(),
+        worker_id: worker("worker-a"),
+        mutation_id: mutation(1),
+    }));
+
+    assert!(matches!(outcome, Err(ServiceError::QueueNotFound)));
+    assert_eq!(
+        QueueService::new(&mut store, NOW).alarm_target().unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_late_renewal_after_completion_keeps_the_accepted_result() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+
+    // the queue is closed by now, so the renewal tells the worker to stop
+    let renewed = harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(3),
+            progress: None,
+        }))
+        .unwrap();
+    let redelivered = harness
+        .execute(complete(&assignment, "worker-a", 4, "{}"))
+        .unwrap();
+
+    assert!(matches!(renewed, WorkResult::Renewed(outcome) if outcome.queue_cancelled));
+    assert!(matches!(redelivered, WorkResult::Completed(outcome) if outcome.already_accepted));
+    assert_eq!(harness.unit_state(0), WorkUnitState::Completed);
+    assert_eq!(harness.queue_state(), QueueState::Completed);
+}
+
+#[test]
+fn replay_retention_covers_a_lease_longer_than_the_retention_floor() {
+    let lease_seconds = i64::from(LeaseDurationSeconds::MAX);
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.lease_duration_seconds =
+            LeaseDurationSeconds::new(LeaseDurationSeconds::MAX).unwrap();
+        request.deadline_unix_seconds = NOW + lease_seconds * 8;
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: None,
+        }))
+        .unwrap();
+
+    harness
+        .at(NOW + MUTATION_RETENTION_SECONDS + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    // the lease this renewal belongs to still has most of a day to run, so the
+    // flat floor would drop the record while the worker can still replay it
+    assert_eq!(harness.store.mutation_count(), 1);
+
+    harness
+        .at(NOW + lease_seconds * 2 + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    assert_eq!(harness.store.mutation_count(), 0);
+}
+
+#[test]
+fn requeue_refuses_a_queue_whose_deadline_has_passed() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+
+    let outcome = harness
+        .at(NOW + 3_601)
+        .execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+            queue_id: queue_id(),
+            mutation_id: mutation(3),
+            unit_ids: vec![unit_id(0)],
+        }));
+
+    assert!(matches!(outcome, Err(ServiceError::QueueClosed)));
+    // reactivating the queue would let the next alarm fail the unit again and
+    // overwrite the reason an operator is triaging
+    let unit = harness.store.unit(&unit_id(0)).unwrap().unwrap();
+    assert_eq!(unit.state, WorkUnitState::Failed);
+    assert_eq!(
+        unit.failure_category,
+        Some(WorkFailureCategory::ApplicationRejected)
+    );
+}
+
+#[test]
+fn a_summary_survives_rates_that_overflow_or_divide_to_nothing() {
+    let renew = |assignment: &WorkAssignment, name: &str, seed, rate| {
+        WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(assignment, name),
+            mutation_id: mutation(seed),
+            progress: Some(
+                WorkProgress::new(0, NonZeroU64::new(100), Some(WorkRate::new(rate).unwrap()))
+                    .unwrap(),
+            ),
+        })
+    };
+
+    let mut harness = Harness::new(2);
+    let first = harness.claim("worker-a", 1).unwrap();
+    let second = harness.claim("worker-b", 2).unwrap();
+    harness
+        .execute(renew(&first, "worker-a", 3, f64::MAX))
+        .unwrap();
+    harness
+        .execute(renew(&second, "worker-b", 4, f64::MAX))
+        .unwrap();
+
+    let summary = harness.service().queue_summary().unwrap();
+
+    assert_eq!(
+        summary.aggregate_rate.map(WorkRate::units_per_second),
+        Some(f64::MAX),
+        "a sum that reaches infinity clamps instead of failing every status call"
+    );
+
+    // the smallest rate a caller can send divides the remaining work into an
+    // estimate no f64 can hold, which is no estimate rather than a wrong one
+    let mut tiny = Harness::new(1);
+    let assignment = tiny.claim("worker-a", 1).unwrap();
+    tiny.execute(renew(&assignment, "worker-a", 2, f64::from_bits(1)))
+        .unwrap();
+
+    assert_eq!(tiny.service().queue_summary().unwrap().eta_seconds, None);
+}
+
+#[test]
+fn reaping_closes_an_active_lease_its_unit_no_longer_points_at() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+
+    // durable state should never hold this, but an active row no unit refers to
+    // would otherwise stay active forever, inflating the claim ceiling
+    let mut unit = harness.store.unit(&unit_id(0)).unwrap().unwrap();
+    unit.state = WorkUnitState::Completed;
+    unit.active_lease_id = None;
+    harness.store.put_unit(&unit).unwrap();
+
+    let reaped_at = NOW + i64::from(LEASE_SECONDS) + 1;
+    harness.at(reaped_at).service().reap_expired().unwrap();
+
+    let lease = harness.store.lease(assignment.lease_id).unwrap().unwrap();
+    assert_eq!(lease.status, LeaseStatus::Expired);
+    assert_eq!(lease.finished_at, Some(reaped_at));
+    assert_eq!(harness.store.active_lease_count().unwrap(), 0);
+    assert_eq!(
+        harness.unit_state(0),
+        WorkUnitState::Completed,
+        "the unit already moved on and must not be touched"
+    );
+}
+
+#[test]
+fn the_lean_queries_answer_exactly_what_the_full_rows_would() {
+    let mut harness = Harness::new(3);
+    let first = harness.claim("worker-a", 1).unwrap();
+    let second = harness.claim("worker-b", 2).unwrap();
+    harness
+        .execute(complete(&first, "worker-a", 3, "{}"))
+        .unwrap();
+    harness
+        .execute(fail(
+            &second,
+            "worker-b",
+            4,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+    harness.claim("worker-c", 5).unwrap();
+
+    let rows = harness.store.units().unwrap();
+    let stats = harness.store.unit_stats().unwrap();
+
+    assert_eq!(stats.len(), rows.len());
+    for (row, stats) in rows.iter().zip(&stats) {
+        assert_eq!(stats.state, row.state);
+        assert_eq!(stats.attempt_count, row.attempt_count);
+        assert_eq!(stats.progress_total, row.progress_total);
+        assert_eq!(stats.active_lease_id, row.active_lease_id);
+    }
+    assert_eq!(
+        harness.store.active_lease_count().unwrap(),
+        harness.store.active_leases().unwrap().len() as u64
+    );
+}
+
+#[test]
+fn a_worker_holding_several_leases_reports_the_latest_one() {
+    let mut harness = Harness::new(2);
+    let first = harness.claim("worker-a", 1).unwrap();
+    let second = harness.at(NOW + 5).claim("worker-a", 2).unwrap();
+    assert_ne!(first.lease_id, second.lease_id);
+
+    let summaries = harness.service().worker_summaries().unwrap();
+
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].active_lease_id, Some(second.lease_id));
+    assert_eq!(summaries[0].active_unit_id, Some(unit_id(1)));
+}

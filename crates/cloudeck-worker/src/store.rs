@@ -1,0 +1,418 @@
+//! Durable row types and the synchronous storage boundary for queue transitions
+//!
+//! Every method is synchronous on purpose. A Durable Object coalesces the
+//! storage writes of one uninterrupted synchronous run into a single atomic
+//! transaction, so keeping the boundary free of futures makes it impossible to
+//! await between the reads and writes of one transition.
+
+pub mod sqlite;
+
+#[cfg(test)]
+pub mod test_support;
+
+use std::num::NonZeroU64;
+
+use cloudeck_core::{
+    LeaseId, MutationId, QueueRequest, QueueState, RequestDigest, WorkFailureCategory,
+    WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash,
+    WorkerId,
+};
+use thiserror::Error;
+
+/// Durable queue identity, immutable request, and current lifecycle
+#[derive(Debug, Clone)]
+pub struct QueueRow {
+    /// Canonical queue identity that also names the Durable Object
+    pub queue_id: WorkQueueId,
+    /// Digest of the immutable creation request, used for idempotent creation
+    pub request_digest: RequestDigest,
+    /// Immutable queue policy
+    pub request: QueueRequest,
+    /// Current aggregate lifecycle
+    pub state: QueueState,
+    /// SHA-256 verifier for the queue-scoped worker credential
+    pub credential_hash: WorkerCredentialHash,
+    /// Creation time as Unix seconds
+    pub created_at: i64,
+    /// Latest change time as Unix seconds
+    pub updated_at: i64,
+}
+
+/// One independently claimable durable work unit
+#[derive(Debug, Clone)]
+pub struct UnitRow {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Zero-based manifest position
+    pub ordinal: u64,
+    /// Exact canonical payload JSON bound by [`Self::payload_digest`]
+    pub payload: String,
+    /// Digest of the canonical payload bytes
+    pub payload_digest: WorkPayloadDigest,
+    /// Declared progress total, when the queue defines progress semantics
+    pub progress_total: Option<NonZeroU64>,
+    /// Current durable lifecycle
+    pub state: WorkUnitState,
+    /// Number of leases issued for this unit
+    pub attempt_count: u64,
+    /// Lease that currently owns the unit
+    pub active_lease_id: Option<LeaseId>,
+    /// Accepted result identity, when completed
+    pub result_digest: Option<WorkPayloadDigest>,
+    /// Exact retained result JSON, when queue policy retains bodies
+    pub result: Option<String>,
+    /// Latest failure category
+    pub failure_category: Option<WorkFailureCategory>,
+    /// Latest sanitized failure reason
+    pub failure_reason: Option<String>,
+    /// Creation time as Unix seconds
+    pub created_at: i64,
+    /// Latest change time as Unix seconds
+    pub updated_at: i64,
+}
+
+/// The part of a unit the aggregate views read
+///
+/// Status and completion checks visit every unit in the queue, so they read
+/// this projection instead of [`UnitRow`]. The payload and the retained result
+/// are the two largest columns and neither view uses them.
+#[derive(Debug, Clone)]
+pub struct UnitStats {
+    /// Current durable lifecycle
+    pub state: WorkUnitState,
+    /// Number of leases issued for this unit
+    pub attempt_count: u64,
+    /// Declared progress total, when the queue defines progress semantics
+    pub progress_total: Option<NonZeroU64>,
+    /// Lease that currently owns the unit
+    pub active_lease_id: Option<LeaseId>,
+}
+
+impl From<&UnitRow> for UnitStats {
+    fn from(unit: &UnitRow) -> Self {
+        Self {
+            state: unit.state,
+            attempt_count: unit.attempt_count,
+            progress_total: unit.progress_total,
+            active_lease_id: unit.active_lease_id,
+        }
+    }
+}
+
+/// Lifecycle of one issued lease
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseStatus {
+    /// The lease owns its unit and has not expired
+    Active,
+    /// The lease accepted a final result
+    Completed,
+    /// The lease reported a failure that ended its unit
+    Failed,
+    /// The lease reported a failure that returned its unit to pending
+    RetryableFailed,
+    /// The lease expired before the worker reported an outcome
+    Expired,
+    /// Queue cancellation ended the lease
+    Cancelled,
+}
+
+impl LeaseStatus {
+    /// Returns the stable stored label
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::RetryableFailed => "retryable_failed",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a stored label
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "retryable_failed" => Ok(Self::RetryableFailed),
+            "expired" => Ok(Self::Expired),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(StoreError::Corrupt("unknown lease status")),
+        }
+    }
+}
+
+/// Active or historical lease identity for one work-unit attempt
+#[derive(Debug, Clone)]
+pub struct LeaseRow {
+    /// Unguessable lease authority
+    pub lease_id: LeaseId,
+    /// Leased unit
+    pub unit_id: WorkUnitId,
+    /// Worker that holds the lease
+    pub worker_id: WorkerId,
+    /// Claim mutation that issued the lease
+    pub claim_mutation_id: MutationId,
+    /// Issue time as Unix seconds
+    pub issued_at: i64,
+    /// Latest worker observation as Unix seconds
+    pub last_observed_at: i64,
+    /// Expiry time as Unix seconds
+    pub expires_at: i64,
+    /// One-based attempt number
+    pub attempt: u64,
+    /// Latest completed progress units
+    pub progress_completed: u64,
+    /// Latest observed progress rate
+    pub rate_per_second: Option<f64>,
+    /// Latest accepted mutation against this lease
+    pub last_mutation_id: Option<MutationId>,
+    /// Current lease lifecycle
+    pub status: LeaseStatus,
+    /// Accepted result identity, when completed
+    pub result_digest: Option<WorkPayloadDigest>,
+    /// Failure category, when the lease ended in failure
+    pub failure_category: Option<WorkFailureCategory>,
+    /// Sanitized failure reason, when the lease ended in failure
+    pub failure_reason: Option<String>,
+    /// End time as Unix seconds
+    pub finished_at: Option<i64>,
+}
+
+/// A protocol operation that carries a replayable idempotency identity
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationOperation {
+    /// Lease renewal
+    Renew,
+    /// Lease completion
+    Complete,
+    /// Lease failure
+    Fail,
+    /// Operator cancellation
+    Cancel,
+    /// Operator requeue
+    Requeue,
+}
+
+impl MutationOperation {
+    /// Returns the stable stored label
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Renew => "renew",
+            Self::Complete => "complete",
+            Self::Fail => "fail",
+            Self::Cancel => "cancel",
+            Self::Requeue => "requeue",
+        }
+    }
+
+    /// Parses a stored label
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "renew" => Ok(Self::Renew),
+            "complete" => Ok(Self::Complete),
+            "fail" => Ok(Self::Fail),
+            "cancel" => Ok(Self::Cancel),
+            "requeue" => Ok(Self::Requeue),
+            _ => Err(StoreError::Corrupt("unknown mutation operation")),
+        }
+    }
+}
+
+/// Durable replay record for one caller-supplied mutation identity
+#[derive(Debug, Clone)]
+pub struct MutationRow {
+    /// Caller-supplied idempotency identity
+    pub mutation_id: MutationId,
+    /// Operation that first used the identity
+    pub operation: MutationOperation,
+    /// Digest of the exact request content bound to the identity
+    pub request_digest: RequestDigest,
+    /// Encoded outcome replayed to a repeated delivery
+    pub outcome: String,
+    /// Record time as Unix seconds
+    pub created_at: i64,
+}
+
+/// Latest authenticated observation for one registered worker
+#[derive(Debug, Clone)]
+pub struct WorkerRow {
+    /// Worker identity
+    pub worker_id: WorkerId,
+    /// First registration time as Unix seconds
+    pub registered_at: i64,
+    /// Latest authenticated contact as Unix seconds
+    pub last_seen_at: i64,
+    /// Latest mutation identity presented by the worker
+    pub last_mutation_id: MutationId,
+}
+
+/// Stable append-only unit event kind
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitEventKind {
+    /// The unit entered the queue
+    Created,
+    /// A lease was issued for the unit
+    Assigned,
+    /// A lease accepted a final result
+    Completed,
+    /// A worker failure returned the unit to pending
+    FailedRetryable,
+    /// A worker failure ended the unit
+    FailedTerminal,
+    /// Queue cancellation ended the unit
+    Cancelled,
+    /// The queue deadline ended the unit before any lease was issued
+    DeadlineFailed,
+    /// A lease expired and the unit returned to pending
+    LeaseExpiredRequeued,
+    /// A lease expired and the unit reached a terminal failure
+    LeaseExpiredTerminal,
+    /// An operator returned a terminal failure to pending
+    OperatorRequeued,
+}
+
+impl UnitEventKind {
+    /// Returns the stable wire label
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Assigned => "assigned",
+            Self::Completed => "completed",
+            Self::FailedRetryable => "failed_retryable",
+            Self::FailedTerminal => "failed_terminal",
+            Self::Cancelled => "cancelled",
+            Self::DeadlineFailed => "deadline_failed",
+            Self::LeaseExpiredRequeued => "lease_expired_requeued",
+            Self::LeaseExpiredTerminal => "lease_expired_terminal",
+            Self::OperatorRequeued => "operator_requeued",
+        }
+    }
+}
+
+/// One append-only unit event awaiting a durable queue-wide sequence
+#[derive(Debug, Clone)]
+pub struct NewUnitEvent<'a> {
+    /// Unit the event describes
+    pub unit_id: &'a WorkUnitId,
+    /// Lease related to the event, when any
+    pub lease_id: Option<LeaseId>,
+    /// Stable event kind
+    pub kind: UnitEventKind,
+    /// Observation time as Unix seconds
+    pub observed_at: i64,
+    /// Bounded human-readable detail
+    pub detail: Option<String>,
+}
+
+/// Durable state owned by one queue Durable Object
+///
+/// Implementations must apply every write immediately and must never suspend.
+pub trait QueueStore {
+    /// Returns the queue row, or `None` before initialization
+    fn queue(&self) -> Result<Option<QueueRow>, StoreError>;
+
+    /// Inserts or replaces the queue row
+    fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError>;
+
+    /// Returns one unit by identity
+    fn unit(&self, unit_id: &WorkUnitId) -> Result<Option<UnitRow>, StoreError>;
+
+    /// Returns every unit in manifest order
+    fn units(&self) -> Result<Vec<UnitRow>, StoreError>;
+
+    /// Returns the aggregate projection of every unit, in manifest order
+    fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError>;
+
+    /// Returns every unit in one state, in manifest order
+    fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError>;
+
+    /// Returns the next claimable unit
+    ///
+    /// Claim order is highest prior attempt count first, then lowest manifest
+    /// ordinal, so a unit that already lost a lease is retried before untried
+    /// work.
+    fn next_claimable_unit(&self) -> Result<Option<UnitRow>, StoreError>;
+
+    /// Inserts or replaces one unit
+    fn put_unit(&mut self, unit: &UnitRow) -> Result<(), StoreError>;
+
+    /// Returns one lease by identity
+    fn lease(&self, lease_id: LeaseId) -> Result<Option<LeaseRow>, StoreError>;
+
+    /// Returns the lease issued by one worker's claim mutation
+    fn lease_by_claim(
+        &self,
+        worker_id: &WorkerId,
+        mutation_id: &MutationId,
+    ) -> Result<Option<LeaseRow>, StoreError>;
+
+    /// Returns every active lease
+    fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError>;
+
+    /// Returns how many leases are active
+    ///
+    /// The claim path only compares this against the queue ceiling, so it never
+    /// materializes the rows.
+    fn active_lease_count(&self) -> Result<u64, StoreError>;
+
+    /// Returns every active lease that expired at or before `now`
+    fn expired_active_leases(&self, now: i64) -> Result<Vec<LeaseRow>, StoreError>;
+
+    /// Returns the earliest active lease expiry
+    fn earliest_active_lease_expiry(&self) -> Result<Option<i64>, StoreError>;
+
+    /// Inserts or replaces one lease
+    fn put_lease(&mut self, lease: &LeaseRow) -> Result<(), StoreError>;
+
+    /// Returns one replay record
+    fn mutation(&self, mutation_id: &MutationId) -> Result<Option<MutationRow>, StoreError>;
+
+    /// Inserts or replaces one replay record
+    fn put_mutation(&mut self, mutation: &MutationRow) -> Result<(), StoreError>;
+
+    /// Deletes replay records created before `before`
+    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError>;
+
+    /// Returns one registered worker
+    fn worker(&self, worker_id: &WorkerId) -> Result<Option<WorkerRow>, StoreError>;
+
+    /// Returns every registered worker in identity order
+    fn workers(&self) -> Result<Vec<WorkerRow>, StoreError>;
+
+    /// Inserts or replaces one registered worker
+    fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError>;
+
+    /// Appends one unit event and returns its queue-wide sequence
+    fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError>;
+
+    /// Returns one bounded ascending event page for a unit
+    fn unit_events(
+        &self,
+        unit_id: &WorkUnitId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkUnitEvent>, StoreError>;
+}
+
+/// Durable storage rejected an operation or returned an unreadable value
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The storage backend failed
+    #[error("durable storage failed: {0}")]
+    Backend(String),
+    /// A stored value does not match the durable schema
+    #[error("durable storage holds an invalid value: {0}")]
+    Corrupt(&'static str),
+}
+
+impl StoreError {
+    /// Wraps a backend failure without capturing caller-supplied secrets
+    pub fn backend(error: impl std::fmt::Display) -> Self {
+        Self::Backend(error.to_string())
+    }
+}
