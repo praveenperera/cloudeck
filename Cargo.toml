@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/cloudeck-core", "crates/cloudeck-worker"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+cloudeck-core = { path = "crates/cloudeck-core" }
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+js-sys = "0.3.103"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+sha2 = "0.11.0"
+subtle = "2.6.1"
+thiserror = "2.0.19"
+uuid = { version = "1.24.0", features = ["serde", "v7", "js"] }
+wasm-bindgen = "0.2.126"
+worker = "0.8.5"
+
+# strip is intentionally absent: stripping removes the externref table names
+# that wasm-bindgen's --force-enable-abort-handler pass needs; worker-build's
+# wasm-opt step already minimizes the shipped module
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+

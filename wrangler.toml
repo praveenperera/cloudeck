@@ -1,0 +1,16 @@
+name = "cloudeck"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-08-07"
+
+[build]
+command = "worker-build crates/cloudeck-worker --release --out-dir ../../build"
+
+[durable_objects]
+bindings = [
+  { name = "QUEUES", class_name = "QueueDurableObject" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueDurableObject"]
+
