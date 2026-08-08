@@ -6,7 +6,7 @@
 //! what makes a multi-statement transition safe without an explicit
 //! `BEGIN`/`COMMIT`.
 
-use std::num::NonZeroU64;
+use std::{cell::Cell, num::NonZeroU64};
 
 use cloudeck_core::{
     LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
@@ -31,19 +31,73 @@ const LEASE_COLUMNS: &str = "lease_id, unit_id, worker_id, claim_mutation_id, is
      last_observed_at, expires_at, attempt, progress_completed, rate_per_second, \
      last_mutation_id, status, result_digest, failure_category, failure_reason, finished_at";
 
+/// Whether this object's durable schema exists
+///
+/// Storage is asked at most once per store. The answer cannot go stale: nothing
+/// drops the schema, and the one call that creates it records the new answer.
+#[derive(Debug, Clone, Copy)]
+enum Schema {
+    /// Durable storage has not been asked yet
+    Unknown,
+    /// The tables exist, so every statement can run
+    Present,
+    /// The object holds no schema, so it holds no queue either
+    Absent,
+}
+
 /// Durable Object SQLite storage for exactly one queue
+///
+/// Binding a store creates nothing. An object materializes its tables only when
+/// [`Self::create_schema`] runs, which keeps a request that merely names a queue
+/// identity from leaving durable storage behind.
 pub struct SqliteQueueStore {
     sql: SqlStorage,
+    schema: Cell<Schema>,
 }
 
 impl SqliteQueueStore {
-    /// Creates the durable schema if it does not exist and binds the store
-    pub fn open(sql: SqlStorage) -> Result<Self, StoreError> {
-        let store = Self { sql };
-        for statement in SCHEMA {
-            store.execute(statement, None)?;
+    /// Binds the store without reading or writing durable storage
+    #[must_use]
+    pub fn open(sql: SqlStorage) -> Self {
+        Self {
+            sql,
+            schema: Cell::new(Schema::Unknown),
         }
-        Ok(store)
+    }
+
+    /// Creates the durable schema if it does not already exist
+    ///
+    /// This is the only write an object accepts before it holds a queue, so the
+    /// caller must have proven admin authority first.
+    pub fn create_schema(&mut self) -> Result<(), StoreError> {
+        for statement in SCHEMA {
+            self.execute(statement, None)?;
+        }
+        self.schema.set(Schema::Present);
+        Ok(())
+    }
+
+    /// Returns whether the durable schema exists, asking storage at most once
+    fn schema_present(&self) -> Result<bool, StoreError> {
+        match self.schema.get() {
+            Schema::Present => return Ok(true),
+            Schema::Absent => return Ok(false),
+            Schema::Unknown => {}
+        }
+        let present = self
+            .rows::<CountDto>(
+                "SELECT COUNT(*) AS count FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'queue'",
+                None,
+            )?
+            .first()
+            .is_some_and(|row| row.count > 0);
+        self.schema.set(if present {
+            Schema::Present
+        } else {
+            Schema::Absent
+        });
+        Ok(present)
     }
 
     fn execute(
@@ -54,7 +108,7 @@ impl SqliteQueueStore {
         self.sql.exec(query, bindings).map_err(StoreError::backend)
     }
 
-    fn query<T: serde::de::DeserializeOwned>(
+    fn rows<T: serde::de::DeserializeOwned>(
         &self,
         sql: &str,
         bindings: Option<Vec<SqlStorageValue>>,
@@ -64,12 +118,33 @@ impl SqliteQueueStore {
             .map_err(StoreError::backend)
     }
 
+    /// Reads rows, answering as empty state when the object holds no schema
+    fn query<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        bindings: Option<Vec<SqlStorageValue>>,
+    ) -> Result<Vec<T>, StoreError> {
+        if !self.schema_present()? {
+            return Ok(Vec::new());
+        }
+        self.rows(sql, bindings)
+    }
+
     fn query_one<T: serde::de::DeserializeOwned>(
         &self,
         sql: &str,
         bindings: Option<Vec<SqlStorageValue>>,
     ) -> Result<Option<T>, StoreError> {
         Ok(self.query(sql, bindings)?.into_iter().next())
+    }
+
+    /// Applies a write, which no object reaches before its schema exists
+    fn write(&self, sql: &str, bindings: Option<Vec<SqlStorageValue>>) -> Result<(), StoreError> {
+        if !self.schema_present()? {
+            return Err(StoreError::Corrupt("durable schema was never created"));
+        }
+        self.execute(sql, bindings)?;
+        Ok(())
     }
 }
 
@@ -85,7 +160,7 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
-        self.execute(
+        self.write(
             "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, state, \
              credential_hash, created_at, updated_at) VALUES (0, ?, ?, ?, ?, ?, ?, ?)",
             Some(vec![
@@ -99,8 +174,7 @@ impl QueueStore for SqliteQueueStore {
                 queue.created_at.into(),
                 queue.updated_at.into(),
             ]),
-        )?;
-        Ok(())
+        )
     }
 
     fn unit(&self, unit_id: &WorkUnitId) -> Result<Option<UnitRow>, StoreError> {
@@ -155,7 +229,7 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_unit(&mut self, unit: &UnitRow) -> Result<(), StoreError> {
-        self.execute(
+        self.write(
             &format!(
                 "INSERT OR REPLACE INTO units ({UNIT_COLUMNS}) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -179,8 +253,7 @@ impl QueueStore for SqliteQueueStore {
                 unit.created_at.into(),
                 unit.updated_at.into(),
             ]),
-        )?;
-        Ok(())
+        )
     }
 
     fn lease(&self, lease_id: LeaseId) -> Result<Option<LeaseRow>, StoreError> {
@@ -248,7 +321,7 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_lease(&mut self, lease: &LeaseRow) -> Result<(), StoreError> {
-        self.execute(
+        self.write(
             &format!(
                 "INSERT OR REPLACE INTO leases ({LEASE_COLUMNS}) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -279,8 +352,7 @@ impl QueueStore for SqliteQueueStore {
                     .finished_at
                     .map_or(SqlStorageValue::Null, SqlStorageValue::Integer),
             ]),
-        )?;
-        Ok(())
+        )
     }
 
     fn mutation(&self, mutation_id: &MutationId) -> Result<Option<MutationRow>, StoreError> {
@@ -294,7 +366,7 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_mutation(&mut self, mutation: &MutationRow) -> Result<(), StoreError> {
-        self.execute(
+        self.write(
             "INSERT OR REPLACE INTO mutations (mutation_id, operation, request_digest, outcome, \
              created_at) VALUES (?, ?, ?, ?, ?)",
             Some(vec![
@@ -304,16 +376,14 @@ impl QueueStore for SqliteQueueStore {
                 mutation.outcome.clone().into(),
                 mutation.created_at.into(),
             ]),
-        )?;
-        Ok(())
+        )
     }
 
-    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError> {
-        self.execute(
-            "DELETE FROM mutations WHERE created_at < ?",
+    fn prune_renew_mutations(&mut self, before: i64) -> Result<(), StoreError> {
+        self.write(
+            "DELETE FROM mutations WHERE operation = 'renew' AND created_at < ?",
             Some(vec![before.into()]),
-        )?;
-        Ok(())
+        )
     }
 
     fn worker(&self, worker_id: &WorkerId) -> Result<Option<WorkerRow>, StoreError> {
@@ -338,7 +408,7 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError> {
-        self.execute(
+        self.write(
             "INSERT OR REPLACE INTO workers (worker_id, registered_at, last_seen_at, \
              last_mutation_id) VALUES (?, ?, ?, ?)",
             Some(vec![
@@ -347,8 +417,7 @@ impl QueueStore for SqliteQueueStore {
                 worker.last_seen_at.into(),
                 worker.last_mutation_id.as_str().into(),
             ]),
-        )?;
-        Ok(())
+        )
     }
 
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {
@@ -360,7 +429,7 @@ impl QueueStore for SqliteQueueStore {
                 None,
             )?
             .map_or(1, |row| row.next);
-        self.execute(
+        self.write(
             "INSERT INTO unit_events (sequence, unit_id, lease_id, kind, observed_at, detail) \
              VALUES (?, ?, ?, ?, ?, ?)",
             Some(vec![
@@ -396,7 +465,7 @@ impl QueueStore for SqliteQueueStore {
     }
 }
 
-/// Durable schema statements applied on every Durable Object construction
+/// Durable schema statements applied only by [`SqliteQueueStore::create_schema`]
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS queue (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 0),

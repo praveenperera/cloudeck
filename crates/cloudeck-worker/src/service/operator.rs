@@ -7,8 +7,8 @@ use cloudeck_core::{
 };
 
 use super::{
-    MutationOperation, QueueService, ServiceError, decode_outcome, mutation_request_digest,
-    queue_state_label,
+    MAX_SAFE_COUNT, MutationOperation, QueueService, ServiceError, decode_outcome,
+    mutation_request_digest, queue_state_label,
 };
 use crate::store::{NewUnitEvent, QueueStore, UnitEventKind};
 
@@ -283,6 +283,13 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         request
             .validate()
             .map_err(|_| ServiceError::InvalidRequest("event limit is outside its bounds"))?;
+        // the store binds the cursor through a JavaScript number, so a larger one
+        // would answer as unusable durable state instead of as a bad request
+        if request.after_event_sequence > MAX_SAFE_COUNT {
+            return Err(ServiceError::InvalidRequest(
+                "event cursor exceeds the safe integer range",
+            ));
+        }
         let queue = self.require_queue()?;
         let unit = self.require_unit(&request.unit_id)?;
         let events = self.store.unit_events(

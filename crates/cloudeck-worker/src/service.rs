@@ -30,12 +30,13 @@ use crate::store::{
     UnitRow, WorkerRow,
 };
 
-/// Shortest window for which replay records are kept
+/// Shortest window for which renewal replay records are kept
 ///
 /// A caller retries an uncertain delivery within seconds, so one hour covers
 /// every realistic retry while bounding the row count of a long-running queue,
 /// which ExecDeck's on-disk store does not need to do. A queue whose leases run
-/// longer than that scales the window up; see [`reap`].
+/// longer than that scales the window up; see [`reap`]. Only renewals are
+/// pruned; every other replay record is kept for the life of the queue.
 pub const MUTATION_RETENTION_SECONDS: i64 = 60 * 60;
 
 /// Largest count that survives the JavaScript number boundary intact

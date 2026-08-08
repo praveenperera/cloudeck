@@ -9,8 +9,8 @@ use std::{cmp::Reverse, collections::BTreeMap};
 use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerId};
 
 use super::{
-    LeaseRow, LeaseStatus, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow,
-    UnitStats, WorkerRow,
+    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
+    StoreError, UnitRow, UnitStats, WorkerRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -165,8 +165,9 @@ impl QueueStore for MemoryQueueStore {
         Ok(())
     }
 
-    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError> {
-        self.mutations.retain(|_, row| row.created_at >= before);
+    fn prune_renew_mutations(&mut self, before: i64) -> Result<(), StoreError> {
+        self.mutations
+            .retain(|_, row| row.operation != MutationOperation::Renew || row.created_at >= before);
         Ok(())
     }
 

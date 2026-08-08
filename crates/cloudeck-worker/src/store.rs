@@ -375,8 +375,15 @@ pub trait QueueStore {
     /// Inserts or replaces one replay record
     fn put_mutation(&mut self, mutation: &MutationRow) -> Result<(), StoreError>;
 
-    /// Deletes replay records created before `before`
-    fn prune_mutations(&mut self, before: i64) -> Result<(), StoreError>;
+    /// Deletes renewal replay records created before `before`
+    ///
+    /// Renewal is the only operation whose row count grows with the life of a
+    /// queue rather than with operator action, so it is the only one worth
+    /// bounding. Cancellation and requeue rows are kept forever: a duplicate
+    /// delivery of either after its record was dropped would re-execute against
+    /// the whole manifest instead of replaying. Completion and failure replay
+    /// from the lease row, so their records are kept only for the conflict check.
+    fn prune_renew_mutations(&mut self, before: i64) -> Result<(), StoreError>;
 
     /// Returns one registered worker
     fn worker(&self, worker_id: &WorkerId) -> Result<Option<WorkerRow>, StoreError>;

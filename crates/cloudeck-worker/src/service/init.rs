@@ -47,6 +47,21 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             units,
             credential_hash,
         } = initialization;
+        // identity is settled before any validation so that a retry of an
+        // accepted creation still replays once its deadline has elapsed. The
+        // digest covers every field of the request, including the deadline, so a
+        // request that matches an existing queue was already validated once
+        let request_digest = request.request_digest()?;
+        if let Some(existing) = self.store.queue()? {
+            if existing.queue_id != request.queue_id
+                || existing.request_digest != request_digest
+                || existing.credential_hash != *credential_hash
+            {
+                return Err(ServiceError::QueueConflict);
+            }
+            return Ok(QueueReservation::Existing);
+        }
+
         request
             .validate_units(units)
             .map_err(|_| ServiceError::InvalidRequest("queue manifest is not valid"))?;
@@ -67,17 +82,6 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return Err(ServiceError::InvalidRequest(
                 "unit progress total exceeds the safe integer range",
             ));
-        }
-        let request_digest = request.request_digest()?;
-
-        if let Some(existing) = self.store.queue()? {
-            if existing.queue_id != request.queue_id
-                || existing.request_digest != request_digest
-                || existing.credential_hash != *credential_hash
-            {
-                return Err(ServiceError::QueueConflict);
-            }
-            return Ok(QueueReservation::Existing);
         }
 
         self.store.put_queue(&QueueRow {

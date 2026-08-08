@@ -271,6 +271,36 @@ fn initialization_rejects_a_different_definition_for_the_same_queue() {
 }
 
 #[test]
+fn an_identical_creation_replays_after_its_deadline_elapsed() {
+    let manifest = units(1);
+    let credential = WorkerCredential::generate().unwrap();
+    let mut store = MemoryQueueStore::new();
+    let initialization = QueueInitialization {
+        request: queue_request(&manifest),
+        units: manifest,
+        credential_hash: credential.hash(),
+    };
+
+    let created = QueueService::new(&mut store, NOW)
+        .initialize(&initialization)
+        .unwrap();
+    // rejecting the retry as invalid would leave an alarm that a failed first
+    // attempt never armed with no way left to heal it
+    let repeated = QueueService::new(&mut store, NOW + 3_601).initialize(&initialization);
+    let changed = QueueService::new(&mut store, NOW + 3_601).initialize(&QueueInitialization {
+        request: queue_request(&units(1)),
+        units: units(1),
+        credential_hash: WorkerCredential::generate().unwrap().hash(),
+    });
+
+    assert_eq!(created, QueueReservation::Created);
+    assert!(matches!(repeated, Ok(QueueReservation::Existing)));
+    // identity still decides the answer, so a rotated credential conflicts
+    // rather than reporting the elapsed deadline
+    assert!(matches!(changed, Err(ServiceError::QueueConflict)));
+}
+
+#[test]
 fn initialization_rejects_a_deadline_outside_its_usable_window() {
     let elapsed = initialize(units(1), |request| {
         request.deadline_unix_seconds = NOW - 1;
@@ -890,15 +920,25 @@ fn unit_inspection_pages_the_append_only_event_history() {
 #[test]
 fn unit_inspection_rejects_an_out_of_range_event_page() {
     let mut harness = Harness::new(1);
+    let inspect = |harness: &mut Harness, after, limit| {
+        harness.service().inspect_unit(&UnitInspectionRequest {
+            queue_id: queue_id(),
+            unit_id: unit_id(0),
+            after_event_sequence: after,
+            event_limit: limit,
+        })
+    };
 
-    let outcome = harness.service().inspect_unit(&UnitInspectionRequest {
-        queue_id: queue_id(),
-        unit_id: unit_id(0),
-        after_event_sequence: 0,
-        event_limit: 0,
-    });
+    let empty_page = inspect(&mut harness, 0, 0);
+    // the store cannot bind this cursor through a JavaScript number, so without
+    // the check it would answer as unusable state and retry forever
+    let unsafe_cursor = inspect(&mut harness, MAX_SAFE_COUNT + 1, 10);
 
-    assert!(matches!(outcome, Err(ServiceError::InvalidRequest(_))));
+    assert!(matches!(empty_page, Err(ServiceError::InvalidRequest(_))));
+    assert!(matches!(
+        unsafe_cursor,
+        Err(ServiceError::InvalidRequest(_))
+    ));
 }
 
 #[test]
@@ -1005,6 +1045,51 @@ fn replay_records_are_pruned_once_no_caller_could_still_retry() {
 }
 
 #[test]
+fn pruning_keeps_the_operator_replay_records_it_cannot_re_execute() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.deadline_unix_seconds = NOW + MUTATION_RETENTION_SECONDS * 4;
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            progress: None,
+        }))
+        .unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            3,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+    let requeue = WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(4),
+        unit_ids: vec![unit_id(0)],
+    });
+    harness.execute(requeue.clone()).unwrap();
+
+    harness
+        .at(NOW + MUTATION_RETENTION_SECONDS + 1)
+        .service()
+        .reap_expired()
+        .unwrap();
+
+    assert!(harness.store.mutation(&mutation(2)).unwrap().is_none());
+    assert!(harness.store.mutation(&mutation(3)).unwrap().is_some());
+    assert!(harness.store.mutation(&mutation(4)).unwrap().is_some());
+    // an operator requeue is bounded by operator action rather than by queue
+    // life, so its record is kept forever: a delayed duplicate delivery has to
+    // replay the count it returned instead of running against the manifest again
+    let replayed = harness.execute(requeue).unwrap();
+
+    assert!(matches!(replayed, WorkResult::Requeued(outcome) if outcome.requeued_units == 1));
+}
+
+#[test]
 fn actions_against_an_uninitialized_object_report_a_missing_queue() {
     let mut store = MemoryQueueStore::new();
 
@@ -1019,6 +1104,53 @@ fn actions_against_an_uninitialized_object_report_a_missing_queue() {
         QueueService::new(&mut store, NOW).alarm_target().unwrap(),
         None
     );
+    assert!(matches!(
+        QueueService::new(&mut store, NOW).queue_summary(),
+        Err(ServiceError::QueueNotFound)
+    ));
+    assert!(matches!(
+        QueueService::new(&mut store, NOW).worker_summaries(),
+        Err(ServiceError::QueueNotFound)
+    ));
+}
+
+#[test]
+fn every_read_of_an_uninitialized_object_answers_as_empty_state() {
+    // the SQLite store creates its schema only on the admin-authenticated init
+    // path, so each of these has to answer without touching durable storage
+    let store = MemoryQueueStore::new();
+
+    assert!(store.queue().unwrap().is_none());
+    assert!(store.unit(&unit_id(0)).unwrap().is_none());
+    assert!(store.units().unwrap().is_empty());
+    assert!(store.unit_stats().unwrap().is_empty());
+    assert!(
+        store
+            .units_in_state(WorkUnitState::Pending)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.next_claimable_unit().unwrap().is_none());
+    assert!(
+        store
+            .lease(cloudeck_core::LeaseId::from_bytes([0; 16]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .lease_by_claim(&worker("worker-a"), &mutation(1))
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.active_leases().unwrap().is_empty());
+    assert_eq!(store.active_lease_count().unwrap(), 0);
+    assert!(store.expired_active_leases(NOW).unwrap().is_empty());
+    assert!(store.earliest_active_lease_expiry().unwrap().is_none());
+    assert!(store.mutation(&mutation(1)).unwrap().is_none());
+    assert!(store.worker(&worker("worker-a")).unwrap().is_none());
+    assert!(store.workers().unwrap().is_empty());
+    assert!(store.unit_events(&unit_id(0), 0, 10).unwrap().is_empty());
 }
 
 #[test]

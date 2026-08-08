@@ -21,7 +21,7 @@ use crate::{
         QueueService, ServiceError,
         init::{QueueInitialization, QueueReservation},
     },
-    store::{QueueRow, QueueStore, StoreError, sqlite::SqliteQueueStore},
+    store::{QueueRow, QueueStore, sqlite::SqliteQueueStore},
     unix_seconds,
     wire::{OperatorStatus, QueueInitializationRequest, QueueInitializationResponse, WorkerStatus},
 };
@@ -101,10 +101,17 @@ impl QueueDurableObject {
             );
         };
 
-        let mut store = self.open()?;
-        // the alarm is armed only after validation accepts the deadline; the
-        // caller's raw value must never reach the platform alarm API. A retry
-        // of a failed reconcile heals through idempotent re-initialization
+        let mut store = self.open();
+        // this is the only path that may create durable storage, and it runs
+        // after the admin check, so naming an unknown queue identity cannot
+        // leave a materialized object behind
+        if let Err(error) = store.create_schema() {
+            return route_failure(&ServiceError::Store(error));
+        }
+        // the alarm is armed only after validation accepted the deadline, either
+        // for this request or for the identical one that created the queue,
+        // whose digest covers the deadline. A retry of a failed reconcile heals
+        // through idempotent re-initialization
         let (reservation, state) = match create_queue(&mut store, &initialization, now) {
             Ok(outcome) => outcome,
             Err(error) => return route_failure(&error),
@@ -129,7 +136,7 @@ impl QueueDurableObject {
         authority: GatewayAuthority,
         now: i64,
     ) -> Result<Response> {
-        let mut store = self.open()?;
+        let mut store = self.open();
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
             Err(error) => return route_failure(&error),
@@ -162,7 +169,7 @@ impl QueueDurableObject {
             return protocol_error(400, WorkErrorCode::InvalidRequest, false);
         };
 
-        let mut store = self.open()?;
+        let mut store = self.open();
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
             Err(error) => return protocol_failure(&error),
@@ -197,9 +204,9 @@ impl QueueDurableObject {
 
     /// Applies expiry and deadline policy, returning the next alarm instant
     fn reap(&self, now: i64) -> std::result::Result<Option<i64>, ServiceError> {
-        let mut store = self
-            .open()
-            .map_err(|_| StoreError::Corrupt("durable storage is unavailable"))?;
+        let mut store = self.open();
+        // an object whose schema was never created holds no queue and no lease,
+        // so the alarm has nothing to reap and nothing to reschedule
         if store.queue()?.is_none() {
             return Ok(None);
         }
@@ -208,9 +215,9 @@ impl QueueDurableObject {
         service.alarm_target()
     }
 
-    fn open(&self) -> Result<SqliteQueueStore> {
+    /// Binds this object's storage without creating anything in it
+    fn open(&self) -> SqliteQueueStore {
         SqliteQueueStore::open(self.state.storage().sql())
-            .map_err(|error| worker::Error::RustError(error.to_string()))
     }
 
     /// Keeps the object's single alarm aligned with the next durable deadline

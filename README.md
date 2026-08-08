@@ -41,13 +41,13 @@ whole transition as one atomic storage transaction.
 **Alarm-driven lease expiry.** Each object keeps a single alarm set to the
 earlier of the queue deadline and the earliest active lease expiry. When it
 fires, the object ends every due lease, applies retry and deadline policy,
-prunes old replay records, and reschedules itself. Reaping is driven by durable
-conditions rather than by the alarm, so a repeated alarm delivery changes
-nothing. A mutation arms the alarm before it commits rather than after, so it
-can be scheduled earlier than that target for a while; the handler reconciles
-the exact target when it runs. The claim path reaps as well, so an expired lease
-is recovered even if an alarm is late. If an alarm handler fails, it schedules a
-retry 30 seconds later.
+prunes old renewal replay records, and reschedules itself. Reaping is driven by
+durable conditions rather than by the alarm, so a repeated alarm delivery
+changes nothing. A mutation arms the alarm before it commits rather than after,
+so it can be scheduled earlier than that target for a while; the handler
+reconciles the exact target when it runs. The claim path reaps as well, so an
+expired lease is recovered even if an alarm is late. If an alarm handler fails,
+it schedules a retry 30 seconds later.
 
 **Mutation replay.** Every mutating action carries a caller-supplied UUIDv7
 `mutation_id`. For `renew`, `complete`, `fail`, `cancel`, and `requeue` the
@@ -189,11 +189,14 @@ fail until they are fixed.
 immutable queue policy, the complete ordered unit manifest, and the plaintext
 worker token for this queue.
 
-Creation is idempotent by content. Sending the identical body again returns
-`created: false`. Sending a different queue policy or a different worker token
-for a queue id that already exists returns 409 `mutation_conflict`. The manifest
-is covered by the policy through `manifest_digest`, and a manifest that does not
-match its declared digest is rejected with 400 `invalid_request`.
+Creation is idempotent by content: the queue id, the policy digest, and the
+worker token decide the answer before anything else is validated. Sending the
+identical body again returns `created: false`, even after the queue's deadline
+has elapsed. Sending a different queue policy or a different worker token for a
+queue id that already exists returns 409 `mutation_conflict`. The manifest is
+covered by the policy through `manifest_digest`, and a manifest that does not
+match its declared digest is rejected with 400 `invalid_request` when the queue
+is created.
 
 #### Computing the digests
 
@@ -214,7 +217,8 @@ echo '{"range":[0,10]}' | jq -cS . | tr -d '\n' | shasum -a 256
 unit, in manifest order. Each entry holds exactly `unit_id`, `ordinal`,
 `payload_digest`, and `progress_total`, in that order, and `progress_total` is
 `null` when the unit declares no total. Entry keys keep this order; do not sort
-them.
+them. The array is hashed as UTF-8 with non-ASCII characters left unescaped, so
+a unit id outside ASCII must not be written as a `\u` escape.
 
 ```python
 import hashlib, json
@@ -227,7 +231,7 @@ units = [
      "payload_digest": "6fe63fee2736fdcf5e79981630c6386309e1519e260566bc916d40bf72bf21ac",
      "progress_total": 10},
 ]
-manifest = json.dumps(units, separators=(",", ":"))
+manifest = json.dumps(units, separators=(",", ":"), ensure_ascii=False)
 print(hashlib.sha256(manifest.encode()).hexdigest())
 # e5ed4eed9e59f221c01135c3defa261b61533553a765db1bb8914a3c330f6642
 ```
@@ -756,11 +760,13 @@ When the queue deadline passes, every pending unit fails with
 - `claim` is idempotent through its own id instead of a stored record: repeating
   a claim returns the same lease while that lease is still active, and returns
   `lease_expired` once it is not.
-- Replay records are kept for one hour, or for twice the queue's lease duration
-  when that is longer, and are pruned during lease reaping. The longer window
-  means a renewal stays replayable for as long as the lease it renewed can run.
-  Retry within seconds; a retry older than the window is treated as a new
-  mutation.
+- Renewal replay records are kept for one hour, or for twice the queue's lease
+  duration when that is longer, and are pruned during lease reaping. The longer
+  window means a renewal stays replayable for as long as the lease it renewed
+  can run. Retry within seconds; a renewal retried after the window is treated
+  as a new renewal.
+- `cancel`, `requeue`, `complete`, and `fail` records are never pruned, so a
+  delayed duplicate of any of them replays for the life of the queue.
 - `register` and `heartbeat` only refresh the worker's latest observation, so
   repeating them is always safe.
 
@@ -782,7 +788,7 @@ When the queue deadline passes, every pending unit fails with
 | Unit ids in one requeue | 1 to 10,000, no duplicates |
 | Events in one unit inspection | 1 to 256 |
 | Bearer tokens and worker credentials | 32 to 256 visible ASCII bytes |
-| Mutation replay retention | the longer of 1 hour and 2 × the queue's lease duration |
+| Renewal replay retention | the longer of 1 hour and 2 × the queue's lease duration |
 | Worker freshness window | 2 × the queue's lease duration |
 
 Queue ids and mutation ids are canonical lowercase UUIDv7 values. Digests are 64

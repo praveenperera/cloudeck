@@ -23,7 +23,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let reaped = self.reap_with_queue(&mut queue)?;
         let retention = mutation_retention_seconds(&queue.request);
         self.store
-            .prune_mutations(self.now.saturating_sub(retention))?;
+            .prune_renew_mutations(self.now.saturating_sub(retention))?;
         Ok(reaped)
     }
 
@@ -160,7 +160,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     }
 }
 
-/// Returns how long replay records must outlive the mutations they answer
+/// Returns how long renewal replay records must outlive the renewals they answer
 ///
 /// A renewal can be redelivered at any point in the lease it renewed, and a
 /// lease may run far longer than the flat retention floor, so the window scales
