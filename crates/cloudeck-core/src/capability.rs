@@ -4,6 +4,7 @@
 //! reports which transport protocol, workload family, and schema versions it
 //! implements. [`WorkloadCapabilities::canonical_bytes`] encodes that document
 //! in one fixed byte form so any language can reproduce its SHA-256 identity
+//! and lets the service that binds a queue compute the digest from those bytes
 //!
 //! # Canonical encoding
 //!
@@ -27,6 +28,15 @@
 //! ```
 //!
 //! (shown wrapped; the real encoding contains no newline)
+//!
+//! # Wire versioning
+//!
+//! The handshake fixes the workload family and schema identity before a worker
+//! claims work
+//!
+//! Assignments and completions do not repeat that identity, so the transport
+//! stays at protocol version 1. Adding schema identity to each work assignment
+//! requires a new protocol version
 
 use std::{fmt, num::NonZeroU32, str::FromStr};
 
@@ -370,6 +380,9 @@ pub struct WorkloadCapabilities {
 
 impl WorkloadCapabilities {
     /// Encodes this document in its one canonical byte form
+    ///
+    /// Every protocol implementation must reproduce these bytes because a
+    /// capability-bound queue compares their SHA-256 digest
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut encoded = String::new();
@@ -543,6 +556,9 @@ pub struct RequiredCapability {
 
 impl RequiredCapability {
     /// Validates a presented document against the bound digest and identity
+    ///
+    /// The caller computes `presented_digest` from the presented document's
+    /// canonical bytes
     pub fn verify(
         &self,
         presented_digest: &CapabilityDigest,
@@ -883,6 +899,12 @@ mod tests {
     );
     const GOLDEN_DIGEST: &str = "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712";
 
+    const GOLDEN_MINIMAL: &str = concat!(
+        r#"{"cancellation":"none","max_payload_bytes":1,"max_result_bytes":1,"progress":null,"#,
+        r#""proof_schemas":[1],"protocol_versions":[1],"request_schemas":[1],"result_schemas":[1],"#,
+        r#""resume":"none","workload_family":"a"}"#
+    );
+
     fn schemas(versions: &[u32]) -> SchemaVersions {
         SchemaVersions::new(
             versions
@@ -916,13 +938,46 @@ mod tests {
     }
 
     #[test]
-    fn canonical_bytes_match_the_pinned_golden_vector() {
+    fn canonical_bytes_match_the_pinned_golden_vectors() {
         let capabilities = example();
         assert_eq!(
             String::from_utf8(capabilities.canonical_bytes()).unwrap(),
             GOLDEN_CANONICAL
         );
         assert_eq!(digest(&capabilities).as_str(), GOLDEN_DIGEST);
+
+        let minimal = WorkloadCapabilities {
+            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            workload_family: WorkloadFamily::new("a").unwrap(),
+            request_schemas: schemas(&[1]),
+            result_schemas: schemas(&[1]),
+            proof_schemas: schemas(&[1]),
+            max_payload_bytes: 1.try_into().unwrap(),
+            max_result_bytes: 1.try_into().unwrap(),
+            progress: None,
+            cancellation: CancellationSupport::None,
+            resume: ResumeSupport::None,
+        };
+        assert_eq!(
+            String::from_utf8(minimal.canonical_bytes()).unwrap(),
+            GOLDEN_MINIMAL
+        );
+    }
+
+    #[test]
+    fn canonical_bytes_are_independent_of_declared_version_order() {
+        let mut ascending = example();
+        ascending.request_schemas = schemas(&[1, 2, 3]);
+        let mut descending = example();
+        descending.request_schemas = SchemaVersions::new(vec![
+            SchemaVersion::new(3).unwrap(),
+            SchemaVersion::new(1).unwrap(),
+            SchemaVersion::new(2).unwrap(),
+        ])
+        .unwrap();
+
+        assert_eq!(ascending.canonical_bytes(), descending.canonical_bytes());
+        assert_ne!(ascending.canonical_bytes(), example().canonical_bytes());
     }
 
     #[test]
@@ -933,6 +988,12 @@ mod tests {
             capability_digest: digest(&capabilities),
             identity: identity.clone(),
         };
+        assert!(
+            required
+                .verify(&digest(&capabilities), &capabilities)
+                .is_ok()
+        );
+
         let mut changed = capabilities.clone();
         changed.resume = ResumeSupport::Checkpoint;
         let mismatch = required
@@ -945,7 +1006,7 @@ mod tests {
             capability_digest: digest(&capabilities),
             identity: WorkloadIdentity {
                 request_schema: SchemaVersion::new(9).unwrap(),
-                ..identity
+                ..identity.clone()
             },
         }
         .verify(&digest(&capabilities), &capabilities)
@@ -961,13 +1022,102 @@ mod tests {
             unsupported.error_code(),
             WorkErrorCode::CapabilityUnsupported
         );
+
+        assert!(matches!(
+            WorkloadIdentity {
+                workload_family: WorkloadFamily::new("other").unwrap(),
+                ..identity.clone()
+            }
+            .accept(&capabilities),
+            Err(CapabilityError::WorkloadFamilyMismatch { .. })
+        ));
+        assert!(matches!(
+            WorkloadIdentity {
+                protocol_version: 2,
+                ..identity
+            }
+            .accept(&capabilities),
+            Err(CapabilityError::UnsupportedProtocolVersion { required: 2 })
+        ));
     }
 
     #[test]
-    fn documents_reject_unknown_fields() {
+    fn documents_round_trip_and_reject_unknown_or_unbounded_fields() {
         let capabilities = example();
+        let encoded = serde_json::to_string(&capabilities).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkloadCapabilities>(&encoded).unwrap(),
+            capabilities
+        );
+
+        let published = json!({
+            "protocol_versions": [1],
+            "workload_family": "recoverme",
+            "request_schemas": [2],
+            "result_schemas": [1],
+            "proof_schemas": [1],
+            "max_payload_bytes": 65536,
+            "max_result_bytes": 1048576,
+            "progress": {"kind": "bounded_counter", "unit": "candidates"},
+            "cancellation": "cooperative",
+            "resume": "unit_boundary"
+        });
+        assert_eq!(
+            serde_json::from_value::<WorkloadCapabilities>(published).unwrap(),
+            capabilities
+        );
+
         let mut surprising = serde_json::to_value(&capabilities).unwrap();
         surprising["surprise"] = json!(true);
         assert!(serde_json::from_value::<WorkloadCapabilities>(surprising).is_err());
+
+        let mut oversized = serde_json::to_value(&capabilities).unwrap();
+        oversized["max_result_bytes"] = json!(crate::domain::MAX_RESULT_BYTES + 1);
+        assert!(serde_json::from_value::<WorkloadCapabilities>(oversized).is_err());
+
+        let mut empty = serde_json::to_value(&capabilities).unwrap();
+        empty["request_schemas"] = json!([]);
+        assert!(serde_json::from_value::<WorkloadCapabilities>(empty).is_err());
+    }
+
+    #[test]
+    fn labels_reject_syntax_that_would_need_json_escaping() {
+        assert!(WorkloadFamily::new("recover\"me").is_err());
+        assert!(WorkloadFamily::new("recover\\me").is_err());
+        assert!(WorkloadFamily::new("RecoverMe").is_err());
+        assert!(WorkloadFamily::new("-leading").is_err());
+        assert!(WorkloadFamily::new("").is_err());
+        assert!(WorkloadFamily::new("x".repeat(65)).is_err());
+        assert!(ProgressUnitName::new("candidates").is_ok());
+    }
+
+    #[test]
+    fn negotiation_selects_the_highest_declared_schema_versions() {
+        let mut capabilities = example();
+        capabilities.request_schemas = schemas(&[1, 2, 4]);
+        capabilities.result_schemas = schemas(&[1, 3]);
+
+        let identity = capabilities.negotiate(1).unwrap();
+        assert_eq!(identity.request_schema.get(), 4);
+        assert_eq!(identity.result_schema.get(), 3);
+        assert!(identity.accept(&capabilities).is_ok());
+        assert!(matches!(
+            capabilities.negotiate(7),
+            Err(CapabilityError::UnsupportedProtocolVersion { required: 7 })
+        ));
+    }
+
+    #[test]
+    fn size_capacities_must_cover_the_queue_bounds() {
+        let capabilities = example();
+        assert!(capabilities.accepts_sizes(65_536, 1_048_576).is_ok());
+        assert!(matches!(
+            capabilities.accepts_sizes(65_537, 1_048_576),
+            Err(CapabilityError::PayloadCapacityTooSmall { .. })
+        ));
+        assert!(matches!(
+            capabilities.accepts_sizes(65_536, 1_048_577),
+            Err(CapabilityError::ResultCapacityTooSmall { .. })
+        ));
     }
 }

@@ -6,7 +6,7 @@ publish.workspace = true
 
 [package.metadata.protocol]
 source = "execdeck-worker-protocol"
-source_commit = "55cf6e5b79ea9e779ebaaacc8d4c58b7de5fb234"
+source_commit = "59a17696336416047deb2e910e5d0c5baef077dc"
 
 [dependencies]
 getrandom.workspace = true

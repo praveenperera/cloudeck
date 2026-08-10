@@ -1,8 +1,14 @@
 //! Immutable content-addressed references to out-of-band work artifacts
 //!
 //! [`ArtifactRef`] carries a content digest, byte length, media type, opaque
-//! storage location, and optional compression identity. It transports and
-//! compares references without fetching or interpreting the bytes they name
+//! storage location, and optional compression identity. CloudDeck transports
+//! and compares the reference without fetching or interpreting its bytes
+//!
+//! The digest and byte length describe the stored bytes, including compression
+//! when present
+//!
+//! The location is an opaque value that only the workload and its storage
+//! backend interpret
 
 use std::{fmt, str::FromStr};
 
@@ -16,9 +22,13 @@ pub const MAX_MEDIA_TYPE_BYTES: usize = 255;
 /// The maximum UTF-8 bytes in an artifact storage location
 pub const MAX_ARTIFACT_LOCATION_BYTES: usize = 2048;
 /// The hard ceiling on a referenced artifact's byte length
+///
+/// The ceiling rejects nonsensical lengths while it permits large artifacts
 pub const MAX_ARTIFACT_BYTES: u64 = 1 << 40;
 
 /// A bounded IANA-style media type describing an artifact's byte content
+///
+/// The value is opaque apart from its bounded `type/subtype` syntax
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MediaType(String);
 
@@ -48,6 +58,8 @@ impl MediaType {
 artifact_string_impls!(MediaType, |value: &str| MediaType::new(value));
 
 /// A bounded opaque reference to where an artifact's bytes are stored
+///
+/// CloudDeck does not dereference or interpret this value
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArtifactLocation(String);
 
@@ -74,6 +86,9 @@ impl ArtifactLocation {
 artifact_string_impls!(ArtifactLocation, |value: &str| ArtifactLocation::new(value));
 
 /// The compression codec applied to an artifact's stored bytes
+///
+/// The content digest and byte length describe the compressed bytes when this
+/// value is present
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactCompression {
@@ -98,6 +113,9 @@ impl ArtifactCompression {
 }
 
 /// An immutable content-addressed reference to one out-of-band work artifact
+///
+/// Two references with the same digest identify the same stored bytes even when
+/// their locations differ
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArtifactRef {
     content_digest: Sha256Digest,
@@ -137,6 +155,8 @@ impl<'de> Deserialize<'de> for ArtifactRef {
 
 impl ArtifactRef {
     /// Constructs a validated artifact reference
+    ///
+    /// The byte length must not exceed [`MAX_ARTIFACT_BYTES`]
     pub fn new(
         content_digest: Sha256Digest,
         byte_length: u64,
@@ -316,5 +336,32 @@ mod tests {
             ),
             Err(ArtifactError::ByteLengthTooLarge { .. })
         ));
+
+        let mut oversized = serde_json::to_value(example()).unwrap();
+        oversized["byte_length"] = json!(MAX_ARTIFACT_BYTES + 1);
+        assert!(serde_json::from_value::<ArtifactRef>(oversized).is_err());
+    }
+
+    #[test]
+    fn media_types_and_locations_enforce_their_syntax() {
+        assert!(MediaType::new("application/json").is_ok());
+        assert!(MediaType::new("no-slash").is_err());
+        assert!(MediaType::new("").is_err());
+        assert!(MediaType::new(format!("text/{}", "x".repeat(255))).is_err());
+        assert!(MediaType::new("text/plain\n").is_err());
+
+        assert!(ArtifactLocation::new("https://host/path?query=1").is_ok());
+        assert!(ArtifactLocation::new("").is_err());
+        assert!(ArtifactLocation::new("bad\u{7f}control").is_err());
+        assert!(ArtifactLocation::new("x".repeat(2049)).is_err());
+    }
+
+    #[test]
+    fn compression_labels_use_stable_snake_case_wire_values() {
+        assert_eq!(
+            serde_json::to_value(ArtifactCompression::Gzip).unwrap(),
+            json!("gzip")
+        );
+        assert_eq!(ArtifactCompression::Brotli.as_str(), "brotli");
     }
 }
