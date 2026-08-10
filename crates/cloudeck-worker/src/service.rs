@@ -5,6 +5,7 @@
 //! current time and the whole transition commits as one Durable Object storage
 //! transaction.
 
+pub mod capability;
 pub mod claim;
 pub mod init;
 pub mod lease;
@@ -17,14 +18,15 @@ mod tests;
 use std::num::NonZeroU16;
 
 use cloudeck_core::{
-    LeaseId, MutationId, QueueRequest, QueueState, RandomError, RequestDigest, WorkAction,
-    WorkAssignment, WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkResult,
-    WorkUnitId, WorkUnitState, WorkerId,
+    CapabilityError, LeaseId, MutationId, QueueRequest, QueueState, RandomError, RequestDigest,
+    WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId,
+    WorkResult, WorkUnitId, WorkUnitState, WorkerId,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
+use crate::authority::{QueueAuthority, requires_operator};
 use crate::store::{
     LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError,
     UnitRow, WorkerRow,
@@ -62,11 +64,30 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         Self { store, now }
     }
 
-    /// Executes one protocol action against durable state
-    ///
-    /// Authority is resolved before this point; the caller must already have
-    /// proven that the action is allowed.
-    pub fn execute(&mut self, action: WorkAction) -> Result<WorkResult, ServiceError> {
+    /// Executes one authorized protocol action against durable state
+    pub fn execute(
+        &mut self,
+        action: WorkAction,
+        authority: QueueAuthority,
+    ) -> Result<WorkResult, ServiceError> {
+        let worker_hash = match (requires_operator(&action), authority) {
+            (true, QueueAuthority::Operator) => None,
+            (false, QueueAuthority::Worker(credential_hash)) => Some(credential_hash),
+            _ => return Err(ServiceError::Unauthorized),
+        };
+
+        if let Some(credential_hash) = worker_hash {
+            self.prepare_worker_action(&action, credential_hash)?;
+        }
+        let worker_id = action_worker_id(&action).cloned();
+        let result = self.execute_action(action)?;
+        if let (Some(credential_hash), Some(worker_id)) = (worker_hash, worker_id) {
+            self.refresh_worker_admission(&worker_id, credential_hash)?;
+        }
+        Ok(result)
+    }
+
+    fn execute_action(&mut self, action: WorkAction) -> Result<WorkResult, ServiceError> {
         match action {
             WorkAction::Register(request) => {
                 self.register(&request.worker_id, &request.mutation_id)
@@ -407,6 +428,9 @@ pub enum ServiceError {
     /// No credential proved authority for the request
     #[error("unauthorized")]
     Unauthorized,
+    /// A proven credential lacks the required worker capability admission
+    #[error("forbidden")]
+    Forbidden,
     /// This object holds no initialized queue
     #[error("queue not found")]
     QueueNotFound,
@@ -443,6 +467,9 @@ pub enum ServiceError {
     /// The request violates a protocol bound
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// A worker capability document does not satisfy the queue contract
+    #[error(transparent)]
+    Capability(#[from] CapabilityError),
     /// Durable storage failed or holds an unreadable value
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -463,6 +490,7 @@ impl ServiceError {
     pub fn response(&self) -> (u16, WorkErrorCode, bool) {
         match self {
             Self::Unauthorized => (401, WorkErrorCode::Unauthorized, false),
+            Self::Forbidden => (403, WorkErrorCode::Forbidden, false),
             Self::QueueNotFound => (404, WorkErrorCode::QueueNotFound, false),
             Self::QueueClosed => (409, WorkErrorCode::QueueClosed, false),
             Self::UnknownUnit | Self::InvalidRequest(_) => {
@@ -477,6 +505,7 @@ impl ServiceError {
             Self::ResultConflict => (409, WorkErrorCode::ResultConflict, false),
             Self::ResultRejected(_) => (400, WorkErrorCode::ResultRejected, false),
             Self::UnitNotRequeueable => (409, WorkErrorCode::UnitNotRequeueable, false),
+            Self::Capability(error) => (409, error.error_code(), false),
             Self::Store(_) => (503, WorkErrorCode::StateUnavailable, true),
             Self::Random(_) | Self::Serialization(_) | Self::Corrupt(_) => {
                 (500, WorkErrorCode::Internal, false)
@@ -497,6 +526,23 @@ impl ServiceError {
             }
             caller_error => caller_error.to_string(),
         }
+    }
+}
+
+/// Returns the worker identity carried by one worker action
+fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
+    match action {
+        WorkAction::Register(request) => Some(&request.worker_id),
+        WorkAction::Claim(request) => Some(&request.worker_id),
+        WorkAction::Renew(request) => Some(&request.lease.worker_id),
+        WorkAction::Complete(request) => Some(&request.lease.worker_id),
+        WorkAction::Fail(request) => Some(&request.lease.worker_id),
+        WorkAction::Heartbeat(request) => Some(&request.worker_id),
+        WorkAction::QueueSummary(_)
+        | WorkAction::WorkerSummaries(_)
+        | WorkAction::UnitInspection(_)
+        | WorkAction::Cancel(_)
+        | WorkAction::Requeue(_) => None,
     }
 }
 

@@ -3,14 +3,16 @@
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    ActiveLeaseIdentity, CancelQueueRequest, ClaimWorkRequest, CompleteLeaseRequest,
-    FailLeaseRequest, HeartbeatRequest, LeaseDurationSeconds, MaximumActiveLeases, MutationId,
-    PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueRequest, QueueState,
-    RegisterWorkerRequest, RenewLeaseRequest, RequeueWorkUnitsRequest, ResultPolicy,
-    ResultSizeLimit, RetryPolicy, UnitInspectionRequest, WorkAction, WorkAssignment,
-    WorkFailureCategory, WorkFailureReason, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate,
-    WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerCredential,
-    WorkerId, WorkerState, WorkloadRevision,
+    ActiveLeaseIdentity, CancelQueueRequest, CancellationSupport, ClaimWorkRequest,
+    CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LeaseDurationSeconds,
+    MaximumActiveLeases, MutationId, PayloadCapacity, PayloadSchemaId, PayloadSizeLimit,
+    ProgressUnitLabel, ProtocolVersions, QueueRequest, QueueState, RegisterWorkerRequest,
+    RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy,
+    ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions,
+    UnitInspectionRequest, WorkAction, WorkAssignment, WorkFailureCategory, WorkFailureReason,
+    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult,
+    WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerId,
+    WorkerState, WorkloadCapabilities, WorkloadFamily, WorkloadRevision, capability_digest,
 };
 use serde_json::json;
 
@@ -19,6 +21,10 @@ use super::{
     init::{QueueInitialization, QueueReservation},
 };
 use crate::store::{LeaseStatus, QueueStore, test_support::MemoryQueueStore};
+use crate::{
+    authority::{QueueAuthority, requires_operator},
+    store::QueueRow,
+};
 
 const NOW: i64 = 1_700_000_000;
 const QUEUE_ID: &str = "01912345-6789-7abc-8def-0123456789ab";
@@ -72,6 +78,29 @@ fn units_without_progress(count: usize) -> Vec<WorkUnitSpec> {
         .collect()
 }
 
+fn capabilities() -> WorkloadCapabilities {
+    WorkloadCapabilities {
+        protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+        workload_family: WorkloadFamily::new("test").unwrap(),
+        request_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+        result_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+        proof_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+        max_payload_bytes: PayloadSizeLimit::default().get().try_into().unwrap(),
+        max_result_bytes: ResultSizeLimit::default().get().try_into().unwrap(),
+        progress: None,
+        cancellation: CancellationSupport::Cooperative,
+        resume: ResumeSupport::UnitBoundary,
+    }
+}
+
+fn required_capability() -> RequiredCapability {
+    let capabilities = capabilities();
+    RequiredCapability {
+        capability_digest: capability_digest(&capabilities),
+        identity: capabilities.negotiate(1).unwrap(),
+    }
+}
+
 fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
     QueueRequest {
         queue_id: queue_id(),
@@ -85,6 +114,7 @@ fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
         result_policy: ResultPolicy::DigestOnly,
         deadline_unix_seconds: NOW + 3_600,
         max_active_leases: MaximumActiveLeases::new(8).unwrap(),
+        required_capability: None,
     }
 }
 
@@ -145,7 +175,16 @@ impl Harness {
     }
 
     fn execute(&mut self, action: WorkAction) -> Result<WorkResult, ServiceError> {
-        self.service().execute(action)
+        let authority = if requires_operator(&action) {
+            QueueAuthority::Operator
+        } else {
+            QueueAuthority::Worker(self.queue().credential_hash)
+        };
+        self.service().execute(action, authority)
+    }
+
+    fn queue(&self) -> QueueRow {
+        self.store.queue().unwrap().unwrap()
     }
 
     fn claim(&mut self, name: &str, seed: u8) -> Option<WorkAssignment> {
@@ -356,6 +395,221 @@ fn an_object_holding_no_queue_refuses_a_credential_like_any_other() {
     // reporting the missing queue instead would tell an unauthenticated caller
     // which queue identities exist
     assert!(matches!(verified, Ok(false)));
+}
+
+#[test]
+fn a_bound_queue_requires_durable_admission_before_register_and_claim() {
+    let required = required_capability();
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.required_capability = Some(required.clone());
+    });
+    let register = WorkAction::Register(RegisterWorkerRequest {
+        queue_id: queue_id(),
+        worker_id: worker("worker-a"),
+        mutation_id: mutation(1),
+    });
+
+    assert!(matches!(
+        harness.execute(register.clone()),
+        Err(ServiceError::Forbidden)
+    ));
+
+    let credential_hash = harness.queue().credential_hash;
+    let accepted = harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities()),
+            credential_hash,
+        )
+        .unwrap();
+    assert!(accepted.capability_bound);
+    assert_eq!(accepted.capability_digest, required.capability_digest);
+
+    // a new service value models a Durable Object instance reconstructed after
+    // eviction; admission is in the store rather than instance memory
+    harness.execute(register).unwrap();
+    assert!(harness.claim("worker-a", 2).is_some());
+}
+
+#[test]
+fn a_failed_handshake_revokes_an_earlier_admission() {
+    let required = required_capability();
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.required_capability = Some(required);
+    });
+    let credential_hash = harness.queue().credential_hash;
+    let request = WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities());
+    harness
+        .service()
+        .handshake(&request, credential_hash)
+        .unwrap();
+
+    let mut changed = capabilities();
+    changed.resume = ResumeSupport::Checkpoint;
+    let rejected = harness.service().handshake(
+        &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), changed),
+        credential_hash,
+    );
+    assert!(matches!(rejected, Err(ServiceError::Capability(_))));
+
+    let register = WorkAction::Register(RegisterWorkerRequest {
+        queue_id: queue_id(),
+        worker_id: worker("worker-a"),
+        mutation_id: mutation(1),
+    });
+    assert!(matches!(
+        harness.execute(register),
+        Err(ServiceError::Forbidden)
+    ));
+}
+
+#[test]
+fn authenticated_activity_refreshes_a_live_admission_until_it_lapses() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.required_capability = Some(required_capability());
+    });
+    let credential_hash = harness.queue().credential_hash;
+    harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities()),
+            credential_hash,
+        )
+        .unwrap();
+
+    harness
+        .at(NOW + 100)
+        .execute(WorkAction::Heartbeat(HeartbeatRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(1),
+        }))
+        .unwrap();
+    harness
+        .at(NOW + 219)
+        .execute(WorkAction::Register(RegisterWorkerRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(2),
+        }))
+        .unwrap();
+
+    let lapsed = harness
+        .at(NOW + 340)
+        .execute(WorkAction::Register(RegisterWorkerRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(3),
+        }));
+    assert!(matches!(lapsed, Err(ServiceError::Forbidden)));
+}
+
+#[test]
+fn credential_generation_changes_invalidate_admission() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.required_capability = Some(required_capability());
+    });
+    let credential_hash = harness.queue().credential_hash;
+    harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities()),
+            credential_hash,
+        )
+        .unwrap();
+
+    let changed_hash = WorkerCredential::generate().unwrap().hash();
+    let register = WorkAction::Register(RegisterWorkerRequest {
+        queue_id: queue_id(),
+        worker_id: worker("worker-a"),
+        mutation_id: mutation(1),
+    });
+    let rejected = harness
+        .service()
+        .execute(register.clone(), QueueAuthority::Worker(changed_hash));
+    assert!(matches!(rejected, Err(ServiceError::Forbidden)));
+
+    let revoked = harness
+        .service()
+        .execute(register, QueueAuthority::Worker(credential_hash));
+    assert!(matches!(revoked, Err(ServiceError::Forbidden)));
+}
+
+#[test]
+fn admission_expiry_participates_in_alarm_reaping() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.required_capability = Some(required_capability());
+    });
+    let credential_hash = harness.queue().credential_hash;
+    harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities()),
+            credential_hash,
+        )
+        .unwrap();
+
+    assert_eq!(harness.service().alarm_target().unwrap(), Some(NOW + 120));
+    harness.at(NOW + 121).service().reap_expired().unwrap();
+    assert!(
+        harness
+            .store
+            .worker_admission(&worker("worker-a"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(harness.service().alarm_target().unwrap(), Some(NOW + 3_600));
+}
+
+#[test]
+fn an_unbound_queue_negotiates_without_creating_admission() {
+    let mut harness = Harness::new(1);
+    let credential_hash = harness.queue().credential_hash;
+    let accepted = harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities()),
+            credential_hash,
+        )
+        .unwrap();
+
+    assert!(!accepted.capability_bound);
+    assert!(
+        harness
+            .store
+            .worker_admission(&worker("worker-a"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn handshake_checks_queue_capacities() {
+    let mut harness = Harness::new(1);
+    let credential_hash = harness.queue().credential_hash;
+    let mut too_small = capabilities();
+    too_small.max_payload_bytes = PayloadCapacity::new(1).unwrap();
+
+    let rejected = harness.service().handshake(
+        &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), too_small),
+        credential_hash,
+    );
+    assert!(matches!(rejected, Err(ServiceError::Capability(_))));
+
+    let mut retaining = Harness::with_request(units(1), |request| {
+        request.result_policy = ResultPolicy::RetainJson {
+            max_bytes: ResultSizeLimit::new(64 * 1024).unwrap(),
+        };
+    });
+    let credential_hash = retaining.queue().credential_hash;
+    let mut too_small = capabilities();
+    too_small.max_result_bytes = ResultCapacity::new(1).unwrap();
+
+    let rejected = retaining.service().handshake(
+        &WorkHandshakeRequest::new(queue_id(), worker("worker-a"), too_small),
+        credential_hash,
+    );
+    assert!(matches!(rejected, Err(ServiceError::Capability(_))));
 }
 
 #[test]
@@ -1093,11 +1347,15 @@ fn pruning_keeps_the_operator_replay_records_it_cannot_re_execute() {
 fn actions_against_an_uninitialized_object_report_a_missing_queue() {
     let mut store = MemoryQueueStore::new();
 
-    let outcome = QueueService::new(&mut store, NOW).execute(WorkAction::Claim(ClaimWorkRequest {
-        queue_id: queue_id(),
-        worker_id: worker("worker-a"),
-        mutation_id: mutation(1),
-    }));
+    let credential_hash = WorkerCredential::generate().unwrap().hash();
+    let outcome = QueueService::new(&mut store, NOW).execute(
+        WorkAction::Claim(ClaimWorkRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(1),
+        }),
+        QueueAuthority::Worker(credential_hash),
+    );
 
     assert!(matches!(outcome, Err(ServiceError::QueueNotFound)));
     assert_eq!(

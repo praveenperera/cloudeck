@@ -22,7 +22,8 @@ replay, the event audit, and lease expiry.
                     │  QueueDurableObject (one per queue)  │
                     │  SQLite storage:                     │
                     │    queue, units, leases,             │
-                    │    mutations, workers, unit events   │
+                    │    mutations, workers, admissions,   │
+                    │    unit events                       │
                     │  worker credential verifier          │
                     │  one alarm for the next deadline     │
                     └──────────────────────────────────────┘
@@ -38,16 +39,16 @@ The Durable Object runs one request at a time. Every transition performs its
 reads and writes in one uninterrupted synchronous run, so Cloudflare commits the
 whole transition as one atomic storage transaction.
 
-**Alarm-driven lease expiry.** Each object keeps a single alarm set to the
-earlier of the queue deadline and the earliest active lease expiry. When it
+**Alarm-driven expiry.** Each object keeps a single alarm set to the earliest
+queue deadline, active lease expiry, or capability admission expiry. When it
 fires, the object ends every due lease, applies retry and deadline policy,
-prunes old renewal replay records, and reschedules itself. Reaping is driven by
-durable conditions rather than by the alarm, so a repeated alarm delivery
-changes nothing. A mutation arms the alarm before it commits rather than after,
-so it can be scheduled earlier than that target for a while; the handler
-reconciles the exact target when it runs. The claim path reaps as well, so an
-expired lease is recovered even if an alarm is late. If an alarm handler fails,
-it schedules a retry 30 seconds later.
+prunes expired admissions and old renewal replay records, and reschedules
+itself. Reaping is driven by durable conditions rather than by the alarm, so a
+repeated alarm delivery changes nothing. A mutation arms the alarm before it
+commits rather than after, so it can be scheduled earlier than that target for
+a while; the handler reconciles the exact target when it runs. The claim path
+reaps as well, so an expired lease is recovered even if an alarm is late. If an
+alarm handler fails, it schedules a retry 30 seconds later.
 
 **Mutation replay.** Every mutating action carries a caller-supplied UUIDv7
 `mutation_id`. For `renew`, `complete`, `fail`, `cancel`, and `requeue` the
@@ -113,6 +114,11 @@ its tag or move the class name to `new_classes`; the storage backend of an
 existing class cannot be changed. Add a new `[[migrations]]` entry with a new
 tag only when a future change needs one.
 
+Capability admission adds an application SQL table, not a Durable Object class
+migration. Deploy this CloudDeck version before you create a capability-bound
+queue or start an ExecDeck typed worker that requires the handshake route.
+Existing queue requests have no capability binding and keep their old behavior.
+
 ## Local development
 
 ```sh
@@ -143,6 +149,7 @@ The queue transitions are plain synchronous functions over a storage trait, so
 | `POST /v1/queues` | admin | create one queue |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
 | `POST /v1/work` | worker or operator, per action | protocol v1 actions |
+| `POST /v1/work/handshake` | worker | capability negotiation |
 
 Credentials travel in the `Authorization` header as `Bearer <token>`.
 
@@ -316,6 +323,10 @@ Field notes:
 - `result_policy` is either `{"mode": "digest_only"}` or
   `{"mode": "retain_json", "max_bytes": N}`. Under `digest_only`, a completion
   that carries a result body is rejected with `result_rejected`.
+- `required_capability` is optional. When present, it binds the queue to one
+  canonical worker capability digest and one workload identity. The identity
+  must use worker protocol version 1. A bound worker must complete the
+  capability handshake before it can register or claim work.
 - `deadline_unix_seconds` is an absolute Unix time in whole seconds. It must be
   in the future at creation time and no more than 100 years away, which catches
   a millisecond timestamp sent where seconds were meant.
@@ -508,6 +519,83 @@ under the same id returns `mutation_conflict`.
 
 ## Worker guide
 
+### Capability handshake
+
+A worker can publish a bounded capability document. The document declares its
+worker protocol versions, workload family, application schema versions, payload
+and result limits, progress behavior, cancellation support, and resume support.
+CloudDeck hashes one canonical encoding of this document with SHA-256.
+
+A queue can bind the digest and required identity at creation:
+
+```json
+"required_capability": {
+  "capability_digest": "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712",
+  "identity": {
+    "protocol_version": 1,
+    "workload_family": "recoverme",
+    "request_schema": 2,
+    "result_schema": 1,
+    "proof_schema": 1
+  }
+}
+```
+
+Before `register` or `claim`, send the worker document to
+`POST /v1/work/handshake` with the queue worker token:
+
+```json
+{
+  "version": 1,
+  "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+  "worker_id": "worker-a",
+  "capabilities": {
+    "protocol_versions": [1],
+    "workload_family": "recoverme",
+    "request_schemas": [2],
+    "result_schemas": [1],
+    "proof_schemas": [1],
+    "max_payload_bytes": 65536,
+    "max_result_bytes": 1048576,
+    "progress": { "kind": "bounded_counter", "unit": "candidates" },
+    "cancellation": "cooperative",
+    "resume": "unit_boundary"
+  }
+}
+```
+
+An accepted response reports the negotiated identity, the computed digest, and
+whether the queue is bound:
+
+```json
+{
+  "version": 1,
+  "result": "accepted",
+  "payload": {
+    "protocol_version": 1,
+    "workload_family": "recoverme",
+    "request_schema": 2,
+    "result_schema": 1,
+    "proof_schema": 1,
+    "capability_digest": "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712",
+    "capability_bound": true
+  }
+}
+```
+
+For a bound queue, the admission lasts for at least 60 seconds and for twice
+the queue lease duration when that is longer. Successful worker activity keeps
+a live admission active. A failed handshake revokes an earlier admission. A
+new handshake is required after expiry or a worker credential change.
+
+An unbound queue accepts any capability document that supports worker protocol
+version 1 and the queue payload and retained-result limits. Existing unbound
+queues still permit `register` and `claim` without a handshake.
+
+`cloudeck-core` also exports the shared content-addressed `ArtifactRef` value
+types. Protocol v1 does not add artifact fields to queue payloads, assignments,
+or results.
+
 ### The envelope
 
 Every action goes to `POST /v1/work` with the queue's worker token and this
@@ -531,12 +619,14 @@ rejected at every level.
 ### The loop
 
 ```
-register ──▶ claim ──┬─▶ no assignment ─▶ heartbeat, wait, claim again
-                     │
-                     └─▶ assignment ─▶ renew … renew ─▶ complete
-                                              │
-                                              └────────▶ fail
+handshake ─▶ register ─▶ claim ──┬─▶ no assignment ─▶ heartbeat, wait, claim again
+                                │
+                                └─▶ assignment ─▶ renew … renew ─▶ complete
+                                                         │
+                                                         └────────▶ fail
 ```
+
+The handshake step is required only for a capability-bound queue.
 
 **register** announces the worker to the queue. `payload` holds `queue_id`,
 `worker_id`, and `mutation_id`. It records the worker's first contact and its
@@ -775,6 +865,7 @@ When the queue deadline passes, every pending unit fails with
 | Bound | Value |
 | --- | --- |
 | HTTP request body | 2 MiB |
+| Capability handshake body | 16 KiB |
 | Work units per queue | 1 to 1,000,000 |
 | Unit payload | at most `max_payload_bytes`, which the queue sets between 1 byte and 256 KiB |
 | Retained result body | at most `result_policy.max_bytes`, which the queue sets between 1 byte and 1 MiB |
@@ -790,6 +881,7 @@ When the queue deadline passes, every pending unit fails with
 | Bearer tokens and worker credentials | 32 to 256 visible ASCII bytes |
 | Renewal replay retention | the longer of 1 hour and 2 × the queue's lease duration |
 | Worker freshness window | 2 × the queue's lease duration |
+| Capability admission | the longer of 60 seconds and 2 × the queue's lease duration |
 
 Queue ids and mutation ids are canonical lowercase UUIDv7 values. Digests are 64
 lowercase hexadecimal digits; lease ids are 32.
@@ -806,7 +898,8 @@ Routes outside the work protocol answer with a flat error:
 { "error": "unauthorized", "message": "status needs an operator or worker token" }
 ```
 
-`POST /v1/work` answers inside the protocol envelope:
+`POST /v1/work` answers inside the protocol envelope. The handshake route uses
+the same error payload inside its handshake envelope:
 
 ```json
 {
@@ -822,7 +915,10 @@ Routes outside the work protocol answer with a flat error:
 | `unsupported_version` | 400 | `version` is not 1 |
 | `result_rejected` | 400 | the result body violates the queue policy or its digest |
 | `unauthorized` | 401 | no credential proved authority for this action |
+| `forbidden` | 403 | a bound worker has no live capability admission |
 | `queue_not_found` | 404 | no queue exists for this id, and the caller holds an operator credential |
+| `capability_mismatch` | 409 | the worker capability document has another canonical digest |
+| `capability_unsupported` | 409 | the worker does not support the required identity or size limits |
 | `queue_closed` | 409 | the queue no longer accepts this change |
 | `lease_mismatch` | 409 | the lease identity does not match durable state |
 | `lease_expired` | 409 | the lease ended before the mutation arrived |
@@ -843,11 +939,9 @@ answer: `unauthorized`. Only an operator credential distinguishes them and gets
 `queue_not_found`. Without that rule an unauthenticated caller could learn which
 queue ids exist by watching for 404 instead of 401.
 
-Protocol v1 also defines `forbidden`, `worker_not_registered`, and
-`no_work_available`. CloudDeck never returns them: authority failures answer
-`unauthorized`, any credential that verifies against the queue may work it, and
-an unavailable unit answers `claimed` with no assignment. A client should still
-accept them, along with codes a later service may add.
+Protocol v1 also defines `worker_not_registered` and `no_work_available`.
+CloudDeck does not return them. An unavailable unit answers `claimed` with no
+assignment. A client must still accept them and codes that a later service adds.
 
 Error messages are sanitized. Storage and internal failures reach the Worker log
 only; the caller receives the code alone.

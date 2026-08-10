@@ -7,7 +7,8 @@
 #![allow(missing_docs)]
 
 use cloudeck_core::{
-    QueueState, WorkAction, WorkErrorCode, WorkProtocolRequest, WorkProtocolResponse,
+    QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
+    WorkHandshakeResult, WorkProtocolRequest, WorkProtocolResponse,
 };
 use worker::{
     DurableObject, Env, Request, Response, Result, State, console_error, durable::ScheduledTime,
@@ -15,8 +16,11 @@ use worker::{
 };
 
 use crate::{
-    authority::{self, AUTHORITY_HEADER, GatewayAuthority, QueueAuthority, bearer_credential},
-    gateway::{action_queue_id, protocol_error, protocol_error_with_message, route_error},
+    authority::{AUTHORITY_HEADER, GatewayAuthority, QueueAuthority, bearer_credential},
+    gateway::{
+        action_queue_id, handshake_error, handshake_error_with_message, protocol_error,
+        protocol_error_with_message, route_error,
+    },
     service::{
         QueueService, ServiceError,
         init::{QueueInitialization, QueueReservation},
@@ -56,6 +60,7 @@ impl DurableObject for QueueDurableObject {
             "/init" => self.initialize(&mut request, authority, now).await,
             "/status" => self.status(&mut request, authority, now).await,
             "/work" => self.work(&mut request, authority, now).await,
+            "/handshake" => self.handshake(&mut request, authority, now).await,
             _ => route_error(404, "not_found", "unknown durable object route"),
         }
     }
@@ -175,9 +180,6 @@ impl QueueDurableObject {
             Err(error) => return protocol_failure(&error),
         };
         let action = protocol_request.action;
-        if !permits(queue_authority, &action) {
-            return protocol_error(401, WorkErrorCode::Unauthorized, false);
-        }
         let queue = match store.queue() {
             Ok(queue) => queue,
             Err(error) => return protocol_failure(&error.into()),
@@ -195,11 +197,50 @@ impl QueueDurableObject {
             self.reconcile_alarm(Some(predicted_alarm(&queue, now)), AlarmUpdate::OnlyEarlier)
                 .await?;
         }
-        let result = match QueueService::new(&mut store, now).execute(action) {
+        let result = match QueueService::new(&mut store, now).execute(action, queue_authority) {
             Ok(result) => result,
             Err(error) => return protocol_failure(&error),
         };
         Response::from_json(&WorkProtocolResponse::new(result))
+    }
+
+    /// Verifies a worker capability document and records durable admission
+    async fn handshake(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        let Ok(body) = request.text().await else {
+            return handshake_error(400, WorkErrorCode::InvalidRequest, false);
+        };
+        let Ok(handshake) = serde_json::from_str::<WorkHandshakeRequest>(&body) else {
+            return handshake_error(400, WorkErrorCode::InvalidRequest, false);
+        };
+        if handshake.version != WORK_PROTOCOL_VERSION {
+            return handshake_error(400, WorkErrorCode::UnsupportedVersion, false);
+        }
+
+        let mut store = self.open();
+        let queue_authority = match resolve_authority(&mut store, request, authority, now) {
+            Ok(authority) => authority,
+            Err(error) => return handshake_failure(&error),
+        };
+        let Some(credential_hash) = queue_authority.worker_credential_hash() else {
+            return handshake_error(401, WorkErrorCode::Unauthorized, false);
+        };
+        // every admission lives for at least 60 seconds, so this early alarm
+        // cannot miss the durable expiry that the synchronous transition writes
+        self.reconcile_alarm(Some(now.saturating_add(60)), AlarmUpdate::OnlyEarlier)
+            .await?;
+        let accepted =
+            match QueueService::new(&mut store, now).handshake(&handshake, credential_hash) {
+                Ok(accepted) => accepted,
+                Err(error) => return handshake_failure(&error),
+            };
+        Response::from_json(&WorkHandshakeResponse::new(WorkHandshakeResult::Accepted(
+            accepted,
+        )))
     }
 
     /// Applies expiry and deadline policy, returning the next alarm instant
@@ -292,21 +333,11 @@ fn resolve_authority(
             let credential =
                 bearer_credential(header.as_deref()).ok_or(ServiceError::Unauthorized)?;
             let service = QueueService::new(store, now);
-            if service.verify_worker_credential(&credential)? {
-                Ok(QueueAuthority::Worker)
-            } else {
-                Err(ServiceError::Unauthorized)
-            }
+            service
+                .worker_credential_hash(&credential)?
+                .map(QueueAuthority::Worker)
+                .ok_or(ServiceError::Unauthorized)
         }
-    }
-}
-
-/// Returns whether a proven authority may run one action
-fn permits(authority: QueueAuthority, action: &WorkAction) -> bool {
-    if authority::requires_operator(action) {
-        authority.is_operator()
-    } else {
-        authority == QueueAuthority::Worker
     }
 }
 
@@ -345,6 +376,14 @@ fn protocol_failure(error: &ServiceError) -> Result<Response> {
     // code alone cannot: a rejected result may be too large, may not match its
     // digest, or may not be retained by this queue at all
     protocol_error_with_message(status, code, &error.public_message(), retryable)
+}
+
+fn handshake_failure(error: &ServiceError) -> Result<Response> {
+    let (status, code, retryable) = error.response();
+    if status >= 500 {
+        console_error!("cloudeck: durable handshake failed: {error}");
+    }
+    handshake_error_with_message(status, code, &error.public_message(), retryable)
 }
 
 /// Builds an absolute alarm instant from epoch milliseconds

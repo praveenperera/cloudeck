@@ -9,14 +9,15 @@
 use std::{cell::Cell, num::NonZeroU64};
 
 use cloudeck_core::{
-    LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    CapabilityDigest, LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState,
+    WorkerCredentialHash, WorkerId,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
 
 use super::{
     LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, WorkerRow,
+    StoreError, UnitRow, UnitStats, WorkerAdmissionRow, WorkerRow,
 };
 use crate::service::{
     failure_category_label, parse_failure_category, parse_queue_state, parse_unit_state,
@@ -420,6 +421,55 @@ impl QueueStore for SqliteQueueStore {
         )
     }
 
+    fn worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<WorkerAdmissionRow>, StoreError> {
+        self.query_one::<WorkerAdmissionDto>(
+            "SELECT worker_id, capability_digest, credential_hash, expires_at \
+             FROM worker_admissions WHERE worker_id = ?",
+            Some(vec![worker_id.as_str().into()]),
+        )?
+        .map(WorkerAdmissionDto::into_row)
+        .transpose()
+    }
+
+    fn put_worker_admission(&mut self, admission: &WorkerAdmissionRow) -> Result<(), StoreError> {
+        self.write(
+            "INSERT OR REPLACE INTO worker_admissions \
+             (worker_id, capability_digest, credential_hash, expires_at) VALUES (?, ?, ?, ?)",
+            Some(vec![
+                admission.worker_id.as_str().into(),
+                admission.capability_digest.as_str().into(),
+                admission.credential_hash.to_hex().into(),
+                admission.expires_at.into(),
+            ]),
+        )
+    }
+
+    fn delete_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {
+        self.write(
+            "DELETE FROM worker_admissions WHERE worker_id = ?",
+            Some(vec![worker_id.as_str().into()]),
+        )
+    }
+
+    fn prune_expired_worker_admissions(&mut self, now: i64) -> Result<(), StoreError> {
+        self.write(
+            "DELETE FROM worker_admissions WHERE expires_at <= ?",
+            Some(vec![now.into()]),
+        )
+    }
+
+    fn earliest_worker_admission_expiry(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .query_one::<ExpiryDto>(
+                "SELECT MIN(expires_at) AS expiry FROM worker_admissions",
+                None,
+            )?
+            .and_then(|row| row.expiry))
+    }
+
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {
         // the sequence is assigned explicitly so that the queue-wide ordering
         // does not depend on rowid reuse rules
@@ -539,6 +589,14 @@ const SCHEMA: &[&str] = &[
         last_seen_at INTEGER NOT NULL,
         last_mutation_id TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS worker_admissions (
+        worker_id TEXT PRIMARY KEY,
+        capability_digest TEXT NOT NULL,
+        credential_hash TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS worker_admissions_by_expiry
+        ON worker_admissions (expires_at)",
 ];
 
 fn text(value: Option<String>) -> SqlStorageValue {
@@ -729,6 +787,29 @@ impl WorkerDto {
             registered_at: self.registered_at,
             last_seen_at: self.last_seen_at,
             last_mutation_id: parse(&self.last_mutation_id, "mutation id")?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerAdmissionDto {
+    worker_id: String,
+    capability_digest: String,
+    credential_hash: String,
+    expires_at: i64,
+}
+
+impl WorkerAdmissionDto {
+    fn into_row(self) -> Result<WorkerAdmissionRow, StoreError> {
+        Ok(WorkerAdmissionRow {
+            worker_id: parse(&self.worker_id, "worker id")?,
+            capability_digest: self
+                .capability_digest
+                .parse::<CapabilityDigest>()
+                .map_err(|_| StoreError::Corrupt("stored capability digest is not valid"))?,
+            credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
+                .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
+            expires_at: self.expires_at,
         })
     }
 }

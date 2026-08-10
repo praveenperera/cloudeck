@@ -14,7 +14,10 @@ use thiserror::Error;
 use uuid::{Uuid, Variant, Version};
 
 use crate::{
+    capability::{CapabilityDigest, RequiredCapability, WorkloadCapabilities},
+    digest::Sha256Digest,
     hex,
+    protocol::WORK_PROTOCOL_VERSION,
     random::{self, RandomError},
 };
 
@@ -288,6 +291,12 @@ impl WorkPayloadDigest {
         ))
     }
 
+    /// Wraps raw SHA-256 output into a work payload digest
+    #[must_use]
+    pub fn from_sha256(bytes: [u8; 32]) -> Self {
+        Self(RequestDigest::from_sha256(bytes))
+    }
+
     /// Returns the canonical lowercase hexadecimal representation
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -298,6 +307,14 @@ impl WorkPayloadDigest {
     #[must_use]
     pub fn as_request_digest(&self) -> &RequestDigest {
         &self.0
+    }
+
+    /// Returns the generic SHA-256 representation of this digest
+    #[must_use]
+    pub fn as_sha256(&self) -> Sha256Digest {
+        self.as_str()
+            .parse()
+            .expect("validated work payload digest remains valid")
     }
 }
 
@@ -593,6 +610,19 @@ pub struct QueueRequest {
     pub deadline_unix_seconds: i64,
     /// Authoritative queue-level active lease limit
     pub max_active_leases: MaximumActiveLeases,
+    /// Capability identity a worker must present before it claims work
+    ///
+    /// Queues created before capability binding existed carry no requirement
+    /// and accept any worker, so this field is absent from their stored request
+    /// JSON and from the digest that identifies it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_capability: Option<RequiredCapability>,
+}
+
+/// Computes the canonical SHA-256 identity of a capability document
+#[must_use]
+pub fn capability_digest(capabilities: &WorkloadCapabilities) -> CapabilityDigest {
+    CapabilityDigest::from_sha256(Sha256::digest(capabilities.canonical_bytes()).into())
 }
 
 impl QueueRequest {
@@ -600,6 +630,14 @@ impl QueueRequest {
     pub fn validate(&self) -> Result<(), WorkQueueValidationError> {
         if self.deadline_unix_seconds <= 0 {
             return Err(WorkQueueValidationError::InvalidDeadline);
+        }
+        if let Some(required) = &self.required_capability
+            && required.identity.protocol_version != WORK_PROTOCOL_VERSION
+        {
+            return Err(WorkQueueValidationError::UnsupportedProtocolVersion {
+                expected: WORK_PROTOCOL_VERSION,
+                actual: required.identity.protocol_version,
+            });
         }
         Ok(())
     }
@@ -1107,6 +1145,16 @@ pub enum WorkQueueValidationError {
     /// An absolute deadline is not a positive Unix timestamp
     #[error("queue deadline must be a positive Unix timestamp in seconds")]
     InvalidDeadline,
+    /// A required capability targets a protocol version other than version 1
+    #[error(
+        "required capability uses worker protocol version {actual}; this service supports version {expected}"
+    )]
+    UnsupportedProtocolVersion {
+        /// Protocol version supported by this service
+        expected: u16,
+        /// Protocol version bound by the queue
+        actual: u16,
+    },
     /// A manifest ordinal is not its canonical zero-based position
     #[error("manifest ordinal must be {expected}, got {actual}")]
     NonCanonicalOrdinal {
@@ -1299,8 +1347,15 @@ mod tests {
         LeaseId, MutationId, PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueRequest,
         ResultPolicy, RetryPolicy, WorkAssignment, WorkPayloadDigest, WorkProgress, WorkQueueId,
         WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec, WorkerId, WorkloadRevision,
+        capability_digest,
     };
-    use crate::domain::MaximumActiveLeases;
+    use crate::{
+        capability::{
+            CancellationSupport, ProtocolVersions, RequiredCapability, ResumeSupport,
+            SchemaVersion, SchemaVersions, WorkloadCapabilities, WorkloadFamily,
+        },
+        domain::MaximumActiveLeases,
+    };
 
     fn units() -> Vec<WorkUnitSpec> {
         vec![
@@ -1334,6 +1389,22 @@ mod tests {
             result_policy: ResultPolicy::DigestOnly,
             deadline_unix_seconds: 2_000_000_000,
             max_active_leases: MaximumActiveLeases::new(8).unwrap(),
+            required_capability: None,
+        }
+    }
+
+    fn capabilities() -> WorkloadCapabilities {
+        WorkloadCapabilities {
+            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            workload_family: WorkloadFamily::new("example").unwrap(),
+            request_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+            result_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+            proof_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
+            max_payload_bytes: 65_536.try_into().unwrap(),
+            max_result_bytes: 65_536.try_into().unwrap(),
+            progress: None,
+            cancellation: CancellationSupport::Cooperative,
+            resume: ResumeSupport::UnitBoundary,
         }
     }
 
@@ -1403,6 +1474,54 @@ mod tests {
 
         request.retry_policy = RetryPolicy::new(4, true, true).unwrap();
         assert_ne!(original, request.request_digest().unwrap());
+    }
+
+    #[test]
+    fn stored_queue_json_without_a_capability_keeps_its_identity() {
+        let units = units();
+        let request = queue_request(&units);
+
+        // a queue stored before capability binding existed has no such field
+        let stored = serde_json::to_value(&request).unwrap();
+        assert!(stored.get("required_capability").is_none());
+
+        let legacy = r#"{
+            "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+            "workload_revision": "5eba1d4de2b1f5b9ab5da4bbb42e2c6f1c2cbbfe8e0a04a3b0f5a2cbf0e1a2b3",
+            "manifest_digest": "3f2f4d0e1c8a7b6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d",
+            "payload_schema": "example/range-v1",
+            "max_payload_bytes": 65536,
+            "lease_duration_seconds": 60,
+            "retry_policy": {
+                "max_attempts": 3,
+                "retry_worker_failures": true,
+                "retry_deadline_exceeded": true
+            },
+            "progress_unit": "items",
+            "result_policy": {"mode": "digest_only"},
+            "deadline_unix_seconds": 2000000000,
+            "max_active_leases": 8
+        }"#;
+        let restored = serde_json::from_str::<QueueRequest>(legacy).unwrap();
+        assert_eq!(restored.required_capability, None);
+
+        // an unbound queue serializes and identifies exactly as it did before
+        let capabilities = capabilities();
+        let bound = QueueRequest {
+            required_capability: Some(RequiredCapability {
+                capability_digest: capability_digest(&capabilities),
+                identity: capabilities.negotiate(1).unwrap(),
+            }),
+            ..request.clone()
+        };
+        assert_ne!(
+            request.request_digest().unwrap(),
+            bound.request_digest().unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<QueueRequest>(&serde_json::to_string(&bound).unwrap()).unwrap(),
+            bound
+        );
     }
 
     #[test]

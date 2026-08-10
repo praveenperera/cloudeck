@@ -60,8 +60,8 @@ pub enum QueueAuthority {
     Admin,
     /// Deployment operator
     Operator,
-    /// Holder of this queue's worker credential
-    Worker,
+    /// Holder of this queue's worker credential under the current verifier
+    Worker(WorkerCredentialHash),
 }
 
 impl QueueAuthority {
@@ -69,6 +69,15 @@ impl QueueAuthority {
     #[must_use]
     pub const fn is_operator(self) -> bool {
         matches!(self, Self::Operator)
+    }
+
+    /// Returns the verifier generation proven for a worker request
+    #[must_use]
+    pub const fn worker_credential_hash(self) -> Option<WorkerCredentialHash> {
+        match self {
+            Self::Worker(hash) => Some(hash),
+            Self::Admin | Self::Operator => None,
+        }
     }
 }
 

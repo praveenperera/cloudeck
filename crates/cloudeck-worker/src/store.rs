@@ -13,9 +13,9 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    LeaseId, MutationId, QueueRequest, QueueState, RequestDigest, WorkFailureCategory,
-    WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash,
-    WorkerId,
+    CapabilityDigest, LeaseId, MutationId, QueueRequest, QueueState, RequestDigest,
+    WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState,
+    WorkerCredentialHash, WorkerId,
 };
 use thiserror::Error;
 
@@ -250,6 +250,19 @@ pub struct WorkerRow {
     pub last_mutation_id: MutationId,
 }
 
+/// Durable capability admission for one worker identity
+#[derive(Debug, Clone)]
+pub struct WorkerAdmissionRow {
+    /// Worker identity admitted by the capability handshake
+    pub worker_id: WorkerId,
+    /// Exact capability document identity that the service accepted
+    pub capability_digest: CapabilityDigest,
+    /// Queue credential verifier in force when admission was granted
+    pub credential_hash: WorkerCredentialHash,
+    /// Time after which another handshake is required, as Unix seconds
+    pub expires_at: i64,
+}
+
 /// Stable append-only unit event kind
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitEventKind {
@@ -393,6 +406,24 @@ pub trait QueueStore {
 
     /// Inserts or replaces one registered worker
     fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError>;
+
+    /// Returns one worker capability admission
+    fn worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<WorkerAdmissionRow>, StoreError>;
+
+    /// Inserts or replaces one worker capability admission
+    fn put_worker_admission(&mut self, admission: &WorkerAdmissionRow) -> Result<(), StoreError>;
+
+    /// Deletes one worker capability admission
+    fn delete_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError>;
+
+    /// Deletes admissions that expired at or before `now`
+    fn prune_expired_worker_admissions(&mut self, now: i64) -> Result<(), StoreError>;
+
+    /// Returns the earliest worker capability admission expiry
+    fn earliest_worker_admission_expiry(&self) -> Result<Option<i64>, StoreError>;
 
     /// Appends one unit event and returns its queue-wide sequence
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError>;

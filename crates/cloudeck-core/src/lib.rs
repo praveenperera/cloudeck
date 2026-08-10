@@ -15,21 +15,36 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod artifact;
+pub mod capability;
 pub mod credential;
+pub mod digest;
 pub mod domain;
 pub mod protocol;
 pub mod random;
 
 mod hex;
 
+pub use artifact::{
+    ArtifactCompression, ArtifactError, ArtifactLocation, ArtifactRef, MAX_ARTIFACT_BYTES,
+    MAX_ARTIFACT_LOCATION_BYTES, MAX_MEDIA_TYPE_BYTES, MediaType,
+};
+pub use capability::{
+    AcceptedCapability, CancellationSupport, CapabilityDigest, CapabilityError,
+    MAX_CAPABILITY_LABEL_BYTES, MAX_DECLARED_VERSIONS, PayloadCapacity, ProgressCapability,
+    ProgressKind, ProgressUnitName, ProtocolVersions, RequiredCapability, ResultCapacity,
+    ResumeSupport, SchemaVersion, SchemaVersions, WorkHandshakeRequest, WorkHandshakeResponse,
+    WorkHandshakeResult, WorkloadCapabilities, WorkloadFamily, WorkloadIdentity,
+};
 pub use credential::{CredentialError, WorkerCredential, WorkerCredentialHash};
+pub use digest::{Sha256Digest, Sha256DigestError};
 pub use domain::{
     DEFAULT_PAYLOAD_BYTES, DEFAULT_RESULT_BYTES, LeaseDurationSeconds, LeaseId, MAX_PAYLOAD_BYTES,
     MAX_RESULT_BYTES, MaximumActiveLeases, MutationId, PayloadSchemaId, PayloadSizeLimit,
     ProgressUnitLabel, QueueRequest, QueueState, QueueSummary, RequestDigest, ResultPolicy,
     ResultSizeLimit, RetryPolicy, WorkAssignment, WorkFailureCategory, WorkPayloadDigest,
     WorkProgress, WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec,
-    WorkUnitState, WorkerId, WorkerState, WorkerSummary, WorkloadRevision,
+    WorkUnitState, WorkerId, WorkerState, WorkerSummary, WorkloadRevision, capability_digest,
 };
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,

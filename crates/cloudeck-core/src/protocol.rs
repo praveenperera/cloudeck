@@ -710,6 +710,10 @@ pub enum WorkErrorCode {
     ResultConflict,
     /// Optional result body violates the queue policy
     ResultRejected,
+    /// Worker capability document has another canonical identity
+    CapabilityMismatch,
+    /// Worker capability document does not support the required contract
+    CapabilityUnsupported,
     /// Selected work unit is not an eligible terminal failure
     UnitNotRequeueable,
     /// Durable state rejected an invariant or database operation
@@ -740,6 +744,8 @@ impl WorkErrorCode {
             Self::MutationConflict => "mutation_conflict",
             Self::ResultConflict => "result_conflict",
             Self::ResultRejected => "result_rejected",
+            Self::CapabilityMismatch => "capability_mismatch",
+            Self::CapabilityUnsupported => "capability_unsupported",
             Self::UnitNotRequeueable => "unit_not_requeueable",
             Self::StateUnavailable => "state_unavailable",
             Self::Internal => "internal",
@@ -766,6 +772,8 @@ impl From<String> for WorkErrorCode {
             "mutation_conflict" => Self::MutationConflict,
             "result_conflict" => Self::ResultConflict,
             "result_rejected" => Self::ResultRejected,
+            "capability_mismatch" => Self::CapabilityMismatch,
+            "capability_unsupported" => Self::CapabilityUnsupported,
             "unit_not_requeueable" => Self::UnitNotRequeueable,
             "state_unavailable" => Self::StateUnavailable,
             "internal" => Self::Internal,

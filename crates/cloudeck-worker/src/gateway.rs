@@ -7,8 +7,9 @@
 //! worker sent, including whitespace and key order.
 
 use cloudeck_core::{
-    WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkProtocolError, WorkProtocolRequest,
-    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerCredential,
+    WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
+    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
+    WorkResult, WorkerCredential,
 };
 use serde::Deserialize;
 use worker::{
@@ -28,6 +29,8 @@ use crate::{
 pub const QUEUE_NAMESPACE_BINDING: &str = "QUEUES";
 /// Maximum bytes accepted in one HTTP request body
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes accepted in one capability handshake body
+pub const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
 const AUTHORIZATION_HEADER: &str = "authorization";
 /// Internal origin for requests the gateway sends to a Durable Object
@@ -40,6 +43,7 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
         (Method::Post, "/v1/queues") => initialize_queue(request, &env).await,
         (Method::Get, "/v1/status") => queue_status(request, &env).await,
         (Method::Post, "/v1/work") => work(request, &env).await,
+        (Method::Post, "/v1/work/handshake") => handshake(request, &env).await,
         _ => route_error(404, "not_found", "unknown route"),
     }
 }
@@ -216,6 +220,46 @@ async fn work(request: Request, env: &Env) -> Result<Response> {
     .await
 }
 
+/// Negotiates one worker capability document before registration or claim
+async fn handshake(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => {
+            console_error!("cloudeck: gateway is not configured: {error}");
+            return handshake_error(503, WorkErrorCode::StateUnavailable, true);
+        }
+    };
+    let mut request = request;
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    let body = match read_handshake_body(&mut request).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(probe) = serde_json::from_str::<ProtocolVersion>(&body) else {
+        return handshake_error(400, WorkErrorCode::InvalidRequest, false);
+    };
+    if probe.version != WORK_PROTOCOL_VERSION {
+        return handshake_error(400, WorkErrorCode::UnsupportedVersion, false);
+    }
+    let Ok(handshake) = serde_json::from_str::<WorkHandshakeRequest>(&body) else {
+        return handshake_error(400, WorkErrorCode::InvalidRequest, false);
+    };
+    let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
+    if authority != GatewayAuthority::Unproven {
+        return handshake_error(401, WorkErrorCode::Unauthorized, false);
+    }
+
+    let stub = queue_stub(env, &handshake.queue_id)?;
+    forward(
+        &stub,
+        "/handshake",
+        authority,
+        unproven_credential(authority, authorization),
+        Some(body),
+    )
+    .await
+}
+
 /// Sends a request to the Durable Object that owns one queue
 async fn forward(
     stub: &Stub,
@@ -325,6 +369,22 @@ async fn read_protocol_body(
     Ok(body)
 }
 
+async fn read_handshake_body(
+    request: &mut Request,
+) -> std::result::Result<String, Result<Response>> {
+    if declared_length(request).is_some_and(|length| length > MAX_HANDSHAKE_BYTES) {
+        return Err(handshake_error(413, WorkErrorCode::RequestTooLarge, false));
+    }
+    let body = request
+        .text()
+        .await
+        .map_err(|_| handshake_error(400, WorkErrorCode::InvalidRequest, false))?;
+    if body.len() > MAX_HANDSHAKE_BYTES {
+        return Err(handshake_error(413, WorkErrorCode::RequestTooLarge, false));
+    }
+    Ok(body)
+}
+
 fn declared_length(request: &Request) -> Option<usize> {
     request
         .headers()
@@ -377,6 +437,27 @@ pub fn protocol_error_with_message(
     retryable: bool,
 ) -> Result<Response> {
     let response = WorkProtocolResponse::new(WorkResult::Error(WorkProtocolError {
+        code,
+        message: message.to_owned(),
+        retryable,
+    }));
+    Response::from_json(&response).map(|response| response.with_status(status))
+}
+
+/// Builds one structured capability-handshake failure envelope
+pub fn handshake_error(status: u16, code: WorkErrorCode, retryable: bool) -> Result<Response> {
+    let message = code.as_str().replace('_', " ");
+    handshake_error_with_message(status, code, &message, retryable)
+}
+
+/// Builds a capability-handshake failure with a sanitized message
+pub fn handshake_error_with_message(
+    status: u16,
+    code: WorkErrorCode,
+    message: &str,
+    retryable: bool,
+) -> Result<Response> {
+    let response = WorkHandshakeResponse::new(WorkHandshakeResult::Error(WorkProtocolError {
         code,
         message: message.to_owned(),
         retryable,

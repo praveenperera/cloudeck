@@ -10,7 +10,7 @@ use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitStat
 
 use super::{
     LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, WorkerRow,
+    StoreError, UnitRow, UnitStats, WorkerAdmissionRow, WorkerRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -21,6 +21,7 @@ pub struct MemoryQueueStore {
     leases: BTreeMap<LeaseId, LeaseRow>,
     mutations: BTreeMap<MutationId, MutationRow>,
     workers: BTreeMap<WorkerId, WorkerRow>,
+    worker_admissions: BTreeMap<WorkerId, WorkerAdmissionRow>,
     events: Vec<(WorkUnitId, WorkUnitEvent)>,
 }
 
@@ -183,6 +184,38 @@ impl QueueStore for MemoryQueueStore {
         self.workers
             .insert(worker.worker_id.clone(), worker.clone());
         Ok(())
+    }
+
+    fn worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<WorkerAdmissionRow>, StoreError> {
+        Ok(self.worker_admissions.get(worker_id).cloned())
+    }
+
+    fn put_worker_admission(&mut self, admission: &WorkerAdmissionRow) -> Result<(), StoreError> {
+        self.worker_admissions
+            .insert(admission.worker_id.clone(), admission.clone());
+        Ok(())
+    }
+
+    fn delete_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {
+        self.worker_admissions.remove(worker_id);
+        Ok(())
+    }
+
+    fn prune_expired_worker_admissions(&mut self, now: i64) -> Result<(), StoreError> {
+        self.worker_admissions
+            .retain(|_, admission| admission.expires_at > now);
+        Ok(())
+    }
+
+    fn earliest_worker_admission_expiry(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .worker_admissions
+            .values()
+            .map(|admission| admission.expires_at)
+            .min())
     }
 
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {

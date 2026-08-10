@@ -130,9 +130,22 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         &self,
         credential: &cloudeck_core::WorkerCredential,
     ) -> Result<bool, ServiceError> {
-        Ok(self
-            .store
-            .queue()?
-            .is_some_and(|queue| queue.credential_hash.verifies(credential)))
+        Ok(self.worker_credential_hash(credential)?.is_some())
+    }
+
+    /// Returns the current verifier when a worker credential is valid
+    ///
+    /// The verifier is the credential generation bound into capability
+    /// admissions; the plaintext credential does not leave this boundary
+    pub fn worker_credential_hash(
+        &self,
+        credential: &cloudeck_core::WorkerCredential,
+    ) -> Result<Option<WorkerCredentialHash>, ServiceError> {
+        Ok(self.store.queue()?.and_then(|queue| {
+            queue
+                .credential_hash
+                .verifies(credential)
+                .then_some(queue.credential_hash)
+        }))
     }
 }

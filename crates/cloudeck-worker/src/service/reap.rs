@@ -24,6 +24,9 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let retention = mutation_retention_seconds(&queue.request);
         self.store
             .prune_renew_mutations(self.now.saturating_sub(retention))?;
+        if queue.request.required_capability.is_some() {
+            self.store.prune_expired_worker_admissions(self.now)?;
+        }
         Ok(reaped)
     }
 
@@ -141,22 +144,33 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
 
     /// Returns the instant at which durable state next needs attention
     ///
-    /// A terminal queue needs no alarm. Otherwise the queue deadline and the
-    /// earliest active lease expiry are the only times at which state changes
-    /// without a request, so the earlier of the two is the single alarm.
+    /// The queue deadline, active leases, and worker admissions are the only
+    /// durable values that become due without a request
     pub fn alarm_target(&self) -> Result<Option<i64>, ServiceError> {
         let Some(queue) = self.store.queue()? else {
             return Ok(None);
         };
-        if queue.state.is_terminal() {
-            return Ok(None);
-        }
-        let deadline = queue.request.deadline_unix_seconds;
-        let target = match self.store.earliest_active_lease_expiry()? {
-            Some(expiry) => expiry.min(deadline),
-            None => deadline,
+        let queue_target = if queue.state.is_terminal() {
+            None
+        } else {
+            Some(
+                self.store
+                    .earliest_active_lease_expiry()?
+                    .map_or(queue.request.deadline_unix_seconds, |expiry| {
+                        expiry.min(queue.request.deadline_unix_seconds)
+                    }),
+            )
         };
-        Ok(Some(target))
+        let admission_target = if queue.request.required_capability.is_some() {
+            self.store.earliest_worker_admission_expiry()?
+        } else {
+            None
+        };
+        Ok(match (queue_target, admission_target) {
+            (Some(queue), Some(admission)) => Some(queue.min(admission)),
+            (Some(queue), None) => Some(queue),
+            (None, admission) => admission,
+        })
     }
 }
 
