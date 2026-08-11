@@ -82,7 +82,8 @@ uv sync --group dev
 modal deploy -m 'cloudeck_modal_provider.deploy::APP'
 ```
 
-The adapter supports Modal Sandbox and VM Sandbox. The profile selects `sandbox` or `vm_sandbox`.
+The adapter uses Modal V2 Sandboxes so that exact named recovery and private IPv6 use the same
+provider identity. The profile selects `sandbox` or `vm_sandbox`.
 
 ## Create an immutable profile
 

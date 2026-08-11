@@ -34,14 +34,10 @@ def _controller(runtime: str) -> ModalWorkerController:
         f"cloudeck-managed-submissions-v1-{APP_NAME}",
         create_if_missing=True,
     )
-    if runtime == "vm_sandbox":
-        create = modal.Sandbox.create
-        from_name = modal.Sandbox.from_name
-    elif runtime == "sandbox":
-        create = modal.Sandbox.create
-        from_name = modal.Sandbox.from_name
-    else:
+    if runtime not in {"sandbox", "vm_sandbox"}:
         raise ProviderConflict("Modal runtime is not supported")
+    create = modal.Sandbox._experimental_create
+    from_name = modal.Sandbox._experimental_from_name
     return ModalWorkerController(
         ModalConstructors(
             create=create,

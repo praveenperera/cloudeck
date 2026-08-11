@@ -164,7 +164,7 @@ def test_uncertain_create_is_not_resubmitted_without_named_recovery() -> None:
         subject.ensure_worker(request(), image=object(), app=object(), secrets=[])
 
 
-def test_private_ipv6_and_vm_runtime_use_modal_experimental_options() -> None:
+def test_private_ipv6_and_vm_runtime_use_v2_modal_options() -> None:
     captured: dict[str, Any] = {}
     value = request()
     value["profile"]["network"] = "egress_private_ipv6"
@@ -183,11 +183,8 @@ def test_private_ipv6_and_vm_runtime_use_modal_experimental_options() -> None:
     result = subject.ensure_worker(value, image=object(), app=object(), secrets=[])
 
     assert result == {"provider_resource_id": "sb-created", "created": True}
-    assert captured["experimental_options"] == {
-        "i6pn": True,
-        "vm_runtime": True,
-    }
-    assert "i6pn" not in captured
+    assert captured["i6pn"] is True
+    assert captured["experimental_options"] == {"vm_runtime": True}
 
 
 def test_absence_requires_both_exact_id_and_deterministic_name_to_be_absent() -> None:
