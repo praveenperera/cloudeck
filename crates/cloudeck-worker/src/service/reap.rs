@@ -38,7 +38,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         }
         let reaped = self.expire_leases(queue, deadline_elapsed)?;
 
-        if deadline_elapsed && queue.state != QueueState::DeadlineExceeded {
+        if deadline_elapsed && !queue.state.is_terminal() {
             queue.state = QueueState::DeadlineExceeded;
             queue.updated_at = self.now;
             self.store.put_queue(queue)?;

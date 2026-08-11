@@ -1283,6 +1283,22 @@ fn the_queue_deadline_ends_every_remaining_unit() {
 }
 
 #[test]
+fn a_completed_queue_remains_completed_after_its_deadline() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(complete(&assignment, "worker-a", 2, "{}"))
+        .unwrap();
+    assert_eq!(harness.queue_state(), QueueState::Completed);
+
+    let reaped = harness.at(NOW + 3_601).service().reap_expired().unwrap();
+
+    assert_eq!(reaped, 0);
+    assert_eq!(harness.queue_state(), QueueState::Completed);
+    assert_eq!(harness.unit_state(0), WorkUnitState::Completed);
+}
+
+#[test]
 fn the_alarm_targets_the_earlier_of_lease_expiry_and_queue_deadline() {
     let mut harness = Harness::new(2);
     assert_eq!(
