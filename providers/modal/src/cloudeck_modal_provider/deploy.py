@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 from typing import Any
 
@@ -18,6 +19,7 @@ from cloudeck_modal_provider.controller import (
     SubmissionUncertain,
 )
 
+LOGGER = logging.getLogger(__name__)
 APP_NAME = os.environ.get("CLOUDECK_MODAL_APP_NAME", "cloudeck-managed-workers")
 ADAPTER_TOKEN_SECRET = os.environ.get(
     "CLOUDECK_MODAL_ADAPTER_TOKEN_SECRET",
@@ -179,6 +181,7 @@ def api() -> FastAPI:
         try:
             return await asyncio.to_thread(_prove_absence, value)
         except ProviderConflict as error:
+            LOGGER.warning("Modal absence proof rejected: %s", error)
             raise HTTPException(status_code=409, detail=str(error)) from error
 
     return web
