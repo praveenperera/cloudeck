@@ -123,14 +123,17 @@ class ModalWorkerController:
             "block_network": worker_profile["network"] == "isolated",
         }
         service = _service(request)
+        experimental_options: dict[str, bool] = {}
         if worker_profile["network"] == "egress_private_ipv6":
-            options["i6pn"] = True
+            experimental_options["i6pn"] = True
         if service is not None:
             if self._constructors.readiness_probe is None:
                 raise ProviderConflict("Modal service readiness probe is not configured")
             options["readiness_probe"] = self._constructors.readiness_probe(service["port"])
         if profile["runtime"] == "vm_sandbox":
-            options["experimental_options"] = {"vm_runtime": True}
+            experimental_options["vm_runtime"] = True
+        if experimental_options:
+            options["experimental_options"] = experimental_options
         try:
             sandbox = self._constructors.create(*command, **options)
         except Exception as source:

@@ -164,6 +164,32 @@ def test_uncertain_create_is_not_resubmitted_without_named_recovery() -> None:
         subject.ensure_worker(request(), image=object(), app=object(), secrets=[])
 
 
+def test_private_ipv6_and_vm_runtime_use_modal_experimental_options() -> None:
+    captured: dict[str, Any] = {}
+    value = request()
+    value["profile"]["network"] = "egress_private_ipv6"
+    value["profile"]["provider"]["runtime"] = "vm_sandbox"
+
+    def create(*args: str, **options: Any) -> Sandbox:
+        captured.update(options)
+        return Sandbox("sb-created")
+
+    subject = controller(
+        create=create,
+        from_name=lambda app, name: (_ for _ in ()).throw(Missing()),
+        from_id=lambda resource_id: Sandbox(resource_id),
+    )
+
+    result = subject.ensure_worker(value, image=object(), app=object(), secrets=[])
+
+    assert result == {"provider_resource_id": "sb-created", "created": True}
+    assert captured["experimental_options"] == {
+        "i6pn": True,
+        "vm_runtime": True,
+    }
+    assert "i6pn" not in captured
+
+
 def test_absence_requires_both_exact_id_and_deterministic_name_to_be_absent() -> None:
     existing = Sandbox("sb-existing")
     subject = controller(
