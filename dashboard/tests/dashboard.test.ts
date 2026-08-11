@@ -1,6 +1,7 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 
 const queueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e3f';
+const finishedQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e40';
 const now = 1_700_000_000;
 
 const status = {
@@ -119,6 +120,73 @@ test('shows registered queue health', async ({ page }) => {
   await expect(page.getByText('708 processed')).toBeVisible();
   await expect(page.getByText('Stale')).toBeVisible();
   await expect(page.getByText(/No progress update for/)).toBeVisible();
+});
+
+test('filters active queues and clears only finished registrations', async ({ page }) => {
+  const finishedEntry = {
+    ...catalogEntry,
+    queue_id: finishedQueueId,
+    label: 'Old export',
+    operations: { result_export: null, provider_cleanup: null }
+  };
+  const finishedStatus = {
+    max_active_leases: 12,
+    summary: {
+      ...status.summary,
+      queue_id: finishedQueueId,
+      state: 'completed',
+      pending_units: 0,
+      leased_units: 0,
+      completed_units: 100,
+      failed_units: 0,
+      active_workers: 0,
+      aggregate_rate: null,
+      eta_seconds: null
+    },
+    workers: []
+  };
+  let entries = [catalogEntry, finishedEntry];
+  let removedQueueId: string | null = null;
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
+      await route.fulfill({ json: { queues: entries, next_before_queue_id: null } });
+      return;
+    }
+    if (url.pathname === `/api/queues/${queueId}/status`) {
+      await route.fulfill({ json: status });
+      return;
+    }
+    if (url.pathname === `/api/queues/${finishedQueueId}/status`) {
+      await route.fulfill({ json: finishedStatus });
+      return;
+    }
+    if (
+      url.pathname === `/api/queues/${finishedQueueId}` &&
+      route.request().method() === 'DELETE'
+    ) {
+      removedQueueId = finishedQueueId;
+      entries = [catalogEntry];
+      await route.fulfill({ json: { queue_id: finishedQueueId, removed: true } });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
+  });
+  await page.goto('/');
+
+  await expect(page.getByText('Old export')).toBeVisible();
+  await page.getByText('Active only', { exact: true }).click();
+  await expect(page.getByText('Old export')).toBeHidden();
+  await expect(page.getByText('Nightly export')).toBeVisible();
+
+  await page.getByText('Active only', { exact: true }).click();
+  await page.getByRole('button', { name: 'Clear finished (1)' }).click();
+  await expect(page.getByText('Queue results remain in storage.')).toBeVisible();
+  await page.getByRole('button', { name: 'Clear 1 queue' }).click();
+
+  await expect.poll(() => removedQueueId).toBe(finishedQueueId);
+  await expect(page.getByText('Old export')).toBeHidden();
 });
 
 test('selects and requeues a failed unit', async ({ page }) => {

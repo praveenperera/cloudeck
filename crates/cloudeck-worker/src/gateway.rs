@@ -7,9 +7,9 @@
 //! worker sent, including whitespace and key order.
 
 use cloudeck_core::{
-    WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
-    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
-    WorkResult, WorkerCredential,
+    QueueSummary, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest,
+    WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest,
+    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerCredential,
 };
 use serde::Deserialize;
 use worker::{
@@ -25,7 +25,7 @@ use crate::{
     catalog_object::{
         CATALOG_NAMESPACE_BINDING, CATALOG_OBJECT_NAME, CatalogEnsureRequest, CatalogGetRequest,
         CatalogOperationKind, CatalogOperationPutRequest, CatalogOperationUpdate,
-        CatalogPutRequest,
+        CatalogPutRequest, CatalogRemoveRequest,
     },
     wire::{QueueInitializationRequest, Readiness, RouteError},
 };
@@ -54,6 +54,9 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
             }
             (Method::Put, CatalogRoute::Entry(queue_id)) => {
                 return put_catalog_entry(request, &env, queue_id).await;
+            }
+            (Method::Delete, CatalogRoute::Entry(queue_id)) => {
+                return remove_catalog_entry(request, &env, queue_id).await;
             }
             (Method::Put, CatalogRoute::Operation(queue_id, kind)) => {
                 return put_catalog_operation(request, &env, queue_id, kind).await;
@@ -176,6 +179,11 @@ struct CatalogLabelRequest {
     label: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CatalogRemovalStatus {
+    summary: QueueSummary,
+}
+
 enum CatalogRoute {
     Entry(WorkQueueId),
     Operation(WorkQueueId, CatalogOperationKind),
@@ -246,6 +254,70 @@ async fn put_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -
     .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let stub = catalog_stub(env)?;
     forward(&stub, "/put", GatewayAuthority::Operator, None, Some(body)).await
+}
+
+/// Removes one terminal queue from the deployment catalog
+async fn remove_catalog_entry(
+    request: Request,
+    env: &Env,
+    queue_id: WorkQueueId,
+) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue catalog needs the operator token",
+        );
+    }
+
+    let status_stub = queue_stub(env, &queue_id)?;
+    let mut response = forward(
+        &status_stub,
+        "/status",
+        GatewayAuthority::Operator,
+        None,
+        None,
+    )
+    .await?;
+    if response.status_code() >= 300 {
+        return Ok(response);
+    }
+    let status = match response.json::<CatalogRemovalStatus>().await {
+        Ok(status) => status,
+        Err(_) => {
+            return route_error(
+                503,
+                "state_unavailable",
+                "queue status could not be checked before catalog removal",
+            );
+        }
+    };
+    if !status.summary.state.is_terminal() {
+        return route_error(
+            409,
+            "queue_active",
+            "active or cancelling queues cannot be removed from the catalog",
+        );
+    }
+
+    let body = serde_json::to_string(&CatalogRemoveRequest { queue_id })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let stub = catalog_stub(env)?;
+    forward(
+        &stub,
+        "/remove",
+        GatewayAuthority::Operator,
+        None,
+        Some(body),
+    )
+    .await
 }
 
 /// Records export or provider-cleanup progress for one queue

@@ -165,11 +165,12 @@ loopback, so the local console needs no separate sign-in. Before you deploy the
 dashboard to a shared host, put it behind Cloudflare Access or an equivalent
 identity proxy.
 
-The dashboard shows all registered queues, queue health, workers, unit pages,
-and unit event details. It also supports the active lease limit, queue
-cancellation, and failed-unit requeue. Status polling pauses while the browser
-tab is hidden, and the last successful data stays visible when a later request
-fails.
+The dashboard shows registered queues, queue health, workers, unit pages, and
+unit event details. It can show only active queues and clear finished queue
+registrations without deleting their results. It also supports the active lease
+limit, queue cancellation, and failed-unit requeue. Status polling pauses while
+the browser tab is hidden, and the last successful data stays visible when a
+later request fails.
 
 The queue transitions are plain synchronous functions over a storage trait, so
 `just test` exercises them on the host without the Workers runtime.
@@ -183,6 +184,7 @@ The queue transitions are plain synchronous functions over a storage trait, so
 | `GET /v1/queues` | operator | list registered queues |
 | `GET /v1/queues/{queue_id}` | operator | read one queue catalog entry and its external operations |
 | `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
+| `DELETE /v1/queues/{queue_id}` | operator | remove a terminal queue registration without deleting queue data |
 | `PUT /v1/queues/{queue_id}/operations/{kind}` | operator | report result-export or provider-cleanup progress |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
 | `POST /v1/work` | worker or operator, per action | protocol v1 actions |

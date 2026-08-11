@@ -166,6 +166,13 @@ export const catalogPageSchema = z
   })
   .strict();
 
+export const catalogRemovalSchema = z
+  .object({
+    queue_id: uuidV7,
+    removed: z.boolean()
+  })
+  .strict();
+
 const failureSchema = z
   .object({ category: failureCategorySchema, reason: z.string().min(1).max(1024) })
   .strict();

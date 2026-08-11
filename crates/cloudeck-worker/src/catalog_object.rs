@@ -42,6 +42,18 @@ pub(crate) struct CatalogGetRequest {
     pub queue_id: WorkQueueId,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogRemoveRequest {
+    pub queue_id: WorkQueueId,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CatalogRemoveResponse {
+    pub queue_id: WorkQueueId,
+    pub removed: bool,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CatalogOperationKind {
@@ -138,11 +150,12 @@ impl DurableObject for QueueCatalogDurableObject {
             }
             "/put" if authority == GatewayAuthority::Operator => self.put(&mut request, now).await,
             "/get" if authority == GatewayAuthority::Operator => self.get(&mut request).await,
+            "/remove" if authority == GatewayAuthority::Operator => self.remove(&mut request).await,
             "/operation" if authority == GatewayAuthority::Operator => {
                 self.put_operation(&mut request, now).await
             }
             "/list" if authority == GatewayAuthority::Operator => self.list(&request),
-            "/ensure" | "/put" | "/get" | "/operation" | "/list" => route_error(
+            "/ensure" | "/put" | "/get" | "/remove" | "/operation" | "/list" => route_error(
                 401,
                 "unauthorized",
                 "queue catalog needs the correct authority",
@@ -178,6 +191,26 @@ impl QueueCatalogDurableObject {
         let sql = self.state.storage().sql();
         create_schema(&sql)?;
         respond_entry(&sql, &request.queue_id)
+    }
+
+    async fn remove(&self, request: &mut Request) -> Result<Response> {
+        let Some(request) = read_json::<CatalogRemoveRequest>(request).await else {
+            return route_error(400, "invalid_request", "queue catalog body is not valid");
+        };
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let deletion = sql.exec(
+            "DELETE FROM queues WHERE queue_id = ?",
+            Some(vec![request.queue_id.as_str().into()]),
+        )?;
+        sql.exec(
+            "DELETE FROM queue_operations WHERE queue_id = ?",
+            Some(vec![request.queue_id.as_str().into()]),
+        )?;
+        Response::from_json(&CatalogRemoveResponse {
+            queue_id: request.queue_id,
+            removed: deletion.rows_written() > 0,
+        })
     }
 
     async fn put_operation(&self, request: &mut Request, now: i64) -> Result<Response> {

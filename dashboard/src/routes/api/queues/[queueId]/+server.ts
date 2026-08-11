@@ -1,4 +1,4 @@
-import { catalogEntrySchema } from '$lib/domain';
+import { catalogEntrySchema, catalogRemovalSchema } from '$lib/domain';
 import { failure, response, upstream } from '$lib/server/cloudeck';
 import { z } from 'zod';
 import type { RequestHandler } from './$types';
@@ -22,6 +22,17 @@ export const PUT: RequestHandler = async (event) => {
       body: JSON.stringify(body)
     });
     return response(result.value, catalogEntrySchema);
+  } catch (error) {
+    return failure(error);
+  }
+};
+
+export const DELETE: RequestHandler = async (event) => {
+  try {
+    const result = await upstream(event, `/v1/queues/${encodeURIComponent(event.params.queueId)}`, {
+      method: 'DELETE'
+    });
+    return response(result.value, catalogRemovalSchema);
   } catch (error) {
     return failure(error);
   }

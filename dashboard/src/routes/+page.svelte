@@ -4,10 +4,12 @@
   import Plus from '@lucide/svelte/icons/plus';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import ServerCog from '@lucide/svelte/icons/server-cog';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import { apiRequest } from '$lib/api';
   import {
     catalogEntrySchema,
     catalogPageSchema,
+    catalogRemovalSchema,
     operatorStatusSchema,
     type CatalogPage,
     type OperatorStatus,
@@ -22,9 +24,11 @@
     titleCase
   } from '$lib/format';
   import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert';
+  import * as AlertDialog from '$lib/components/ui/alert-dialog';
   import { Badge, type BadgeVariant } from '$lib/components/ui/badge';
   import { Button } from '$lib/components/ui/button';
   import * as Card from '$lib/components/ui/card';
+  import { Checkbox } from '$lib/components/ui/checkbox';
   import * as Dialog from '$lib/components/ui/dialog';
   import { Input } from '$lib/components/ui/input';
   import { Progress } from '$lib/components/ui/progress';
@@ -43,6 +47,30 @@
   let registerLabel = $state('');
   let registerError = $state<string | null>(null);
   let registering = $state(false);
+  let activeOnly = $state(false);
+  let clearing = $state(false);
+  let clearError = $state<string | null>(null);
+
+  const finishedQueues = $derived(
+    (catalog?.queues ?? []).filter((queue) => {
+      const state = statuses[queue.queue_id]?.summary.state;
+      return (
+        state === 'completed' ||
+        state === 'failed' ||
+        state === 'cancelled' ||
+        state === 'deadline_exceeded'
+      );
+    })
+  );
+
+  const visibleQueues = $derived(
+    activeOnly
+      ? (catalog?.queues ?? []).filter((queue) => {
+          const state = statuses[queue.queue_id]?.summary.state;
+          return state === 'active' || state === 'cancelling';
+        })
+      : (catalog?.queues ?? [])
+  );
 
   function stateVariant(state: QueueState): BadgeVariant {
     if (state === 'active') return 'default';
@@ -115,6 +143,41 @@
     } finally {
       registering = false;
     }
+  }
+
+  async function clearFinished(): Promise<void> {
+    const queueIds = finishedQueues.map((queue) => queue.queue_id);
+    if (queueIds.length === 0) return;
+
+    clearing = true;
+    clearError = null;
+    const removed: string[] = [];
+    const failures: string[] = [];
+    for (const queueId of queueIds) {
+      try {
+        await apiRequest(`/api/queues/${encodeURIComponent(queueId)}`, catalogRemovalSchema, {
+          method: 'DELETE'
+        });
+        removed.push(queueId);
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : 'A queue could not be cleared.');
+      }
+    }
+
+    if (catalog && removed.length > 0) {
+      catalog = {
+        ...catalog,
+        queues: catalog.queues.filter((queue) => !removed.includes(queue.queue_id))
+      };
+      statuses = Object.fromEntries(
+        Object.entries(statuses).filter(([queueId]) => !removed.includes(queueId))
+      );
+    }
+    if (failures.length > 0) {
+      clearError = `${failures.length} finished ${failures.length === 1 ? 'queue was' : 'queues were'} not cleared. ${failures[0]}`;
+    }
+    clearing = false;
+    await load();
   }
 
   onMount(() => {
@@ -208,6 +271,51 @@
     </Alert>
   {/if}
 
+  {#if clearError}
+    <Alert variant="destructive" class="mb-6">
+      <AlertTitle>Some queues were not cleared</AlertTitle>
+      <AlertDescription>{clearError}</AlertDescription>
+    </Alert>
+  {/if}
+
+  {#if !loading && (catalog?.queues.length ?? 0) > 0}
+    <div
+      class="bg-muted/40 mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3"
+    >
+      <label class="flex cursor-pointer items-center gap-2 text-sm font-medium">
+        <Checkbox checked={activeOnly} onclick={() => (activeOnly = !activeOnly)} />
+        Active only
+      </label>
+      <AlertDialog.Root>
+        <AlertDialog.Trigger>
+          {#snippet child({ props })}
+            <Button {...props} variant="outline" disabled={clearing || finishedQueues.length === 0}>
+              <Trash2 />
+              {clearing ? 'Clearing…' : `Clear finished (${finishedQueues.length})`}
+            </Button>
+          {/snippet}
+        </AlertDialog.Trigger>
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>Clear finished queues?</AlertDialog.Title>
+            <AlertDialog.Description>
+              This removes {finishedQueues.length} finished queue
+              {finishedQueues.length === 1 ? ' registration' : ' registrations'} from this console. Queue
+              results remain in storage.
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel>Keep queues</AlertDialog.Cancel>
+            <AlertDialog.Action onclick={() => void clearFinished()}>
+              Clear {finishedQueues.length}
+              {finishedQueues.length === 1 ? 'queue' : 'queues'}
+            </AlertDialog.Action>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
+    </div>
+  {/if}
+
   {#if loading}
     <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3" aria-label="Loading queues">
       {#each [1, 2, 3] as item (item)}
@@ -225,9 +333,22 @@
         <Button class="mt-5" onclick={() => (registerOpen = true)}><Plus /> Add queue</Button>
       </Card.Content>
     </Card.Root>
+  {:else if visibleQueues.length === 0}
+    <Card.Root class="border-dashed">
+      <Card.Content class="flex min-h-72 flex-col items-center justify-center text-center">
+        <ServerCog class="text-muted-foreground mb-4 size-10" />
+        <Card.Title>No active queues</Card.Title>
+        <Card.Description class="mt-2"
+          >Finished queues are hidden by the active filter.</Card.Description
+        >
+        <Button class="mt-5" variant="outline" onclick={() => (activeOnly = false)}>
+          Show all queues
+        </Button>
+      </Card.Content>
+    </Card.Root>
   {:else}
     <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-      {#each catalog?.queues ?? [] as queue (queue.queue_id)}
+      {#each visibleQueues as queue (queue.queue_id)}
         {@const status = statuses[queue.queue_id]}
         <Card.Root class="flex min-h-64 flex-col">
           <Card.Header>
