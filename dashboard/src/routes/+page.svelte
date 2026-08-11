@@ -53,6 +53,7 @@
 
   const finishedQueues = $derived(
     (catalog?.queues ?? []).filter((queue) => {
+      if (statusErrors[queue.queue_id]) return false;
       const state = statuses[queue.queue_id]?.summary.state;
       return (
         state === 'completed' ||
@@ -66,6 +67,7 @@
   const visibleQueues = $derived(
     activeOnly
       ? (catalog?.queues ?? []).filter((queue) => {
+          if (statusErrors[queue.queue_id]) return false;
           const state = statuses[queue.queue_id]?.summary.state;
           return state === 'active' || state === 'cancelling';
         })
@@ -400,6 +402,12 @@
               <div class="mt-5">
                 <QueueOperations operations={queue.operations} />
               </div>
+              {#if statusErrors[queue.queue_id]}
+                <Alert variant="destructive" class="mt-5">
+                  <AlertTitle>Queue status is stale</AlertTitle>
+                  <AlertDescription>{statusErrors[queue.queue_id]}</AlertDescription>
+                </Alert>
+              {/if}
             {:else}
               <Alert variant="destructive">
                 <AlertTitle>Status is not available</AlertTitle>

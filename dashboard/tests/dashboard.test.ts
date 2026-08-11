@@ -189,6 +189,43 @@ test('filters active queues and clears only finished registrations', async ({ pa
   await expect(page.getByText('Old export')).toBeHidden();
 });
 
+test('does not classify a queue from a stale status', async ({ page }) => {
+  let statusRequests = 0;
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/queues') {
+      await route.fulfill({ json: { queues: [catalogEntry], next_before_queue_id: null } });
+      return;
+    }
+    if (url.pathname === `/api/queues/${queueId}/status`) {
+      statusRequests += 1;
+      if (statusRequests === 1) {
+        await route.fulfill({ json: status });
+      } else {
+        await route.fulfill({
+          status: 503,
+          json: {
+            error: 'upstream_unavailable',
+            message: 'Queue status is not available.',
+            retryable: true,
+            outcome_unknown: false
+          }
+        });
+      }
+      return;
+    }
+    await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
+  });
+  await page.goto('/');
+  await expect(page.getByText('48 completed')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Refresh' }).click();
+
+  await expect(page.getByText('Queue status is stale')).toBeVisible();
+  await page.getByText('Active only', { exact: true }).click();
+  await expect(page.getByText('Nightly export')).toBeHidden();
+});
+
 test('selects and requeues a failed unit', async ({ page }) => {
   let requestBody: unknown;
   await mockApi(page, async (route) => {
