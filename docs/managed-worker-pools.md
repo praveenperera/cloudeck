@@ -117,11 +117,16 @@ Example `worker-profile.json`:
   "memory_mib": 4096,
   "timeout_seconds": 21600,
   "network": "egress",
+  "registry_auth_secret": "worker-registry-credentials",
   "allowed_secrets": ["worker-r2-credentials"],
   "capacity_limit": 16,
   "capability_digest": "2222222222222222222222222222222222222222222222222222222222222222"
 }
 ```
+
+`registry_auth_secret` is optional. For Modal, the named secret must contain
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD`. CloudDeck gives this secret only to the image pull.
+It does not inject the registry credentials into the worker. Public images use `null`.
 
 Creating the same profile again is idempotent. Reusing its `profile_id` with other content returns
 `profile_conflict`. The response contains `profile_digest`; use that exact value in the pool

@@ -69,7 +69,16 @@ def _launch_dependencies(body: dict[str, Any]) -> tuple[Any, Any, list[Any]]:
     provider = profile["provider"]
     image = profile["image"]
     image_ref = f"{image['repository']}@sha256:{image['digest']}"
-    worker_image = modal.Image.from_registry(image_ref).entrypoint([])
+    registry_secret_name = profile.get("registry_auth_secret")
+    registry_secret = (
+        modal.Secret.from_name(registry_secret_name)
+        if isinstance(registry_secret_name, str)
+        else None
+    )
+    worker_image = modal.Image.from_registry(
+        image_ref,
+        secret=registry_secret,
+    ).entrypoint([])
     app = modal.App.lookup(provider["app_name"], create_if_missing=True)
     allowed_secrets = [
         modal.Secret.from_name(name) for name in profile["allowed_secrets"]

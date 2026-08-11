@@ -719,6 +719,9 @@ pub struct WorkerProfile {
     pub timeout_seconds: WorkerTimeoutSeconds,
     /// Worker network policy
     pub network: NetworkPolicy,
+    /// Provider secret used only to authenticate the image registry
+    #[serde(default)]
+    pub registry_auth_secret: Option<SecretBindingName>,
     /// Provider secret names that may be attached
     pub allowed_secrets: BTreeSet<SecretBindingName>,
     /// Maximum worker count for any pool using this profile
@@ -751,6 +754,13 @@ impl WorkerProfile {
             })
         {
             return Err(WorkerProfileValidationError::InvalidCommand);
+        }
+        if self
+            .registry_auth_secret
+            .as_ref()
+            .is_some_and(|secret| self.allowed_secrets.contains(secret))
+        {
+            return Err(WorkerProfileValidationError::RegistrySecretExposed);
         }
         ProfileDigest::for_profile(self).map_err(WorkerProfileValidationError::Serialization)
     }
@@ -1014,6 +1024,9 @@ pub enum WorkerProfileValidationError {
     /// Worker command is empty or outside its argument bounds
     #[error("worker command must contain 1..=64 nonempty bounded arguments")]
     InvalidCommand,
+    /// Registry credentials would be injected into the worker process
+    #[error("registry authentication secret must not be an allowed worker secret")]
+    RegistrySecretExposed,
     /// Worker timeout is above the seven-day safety bound
     #[error("worker timeout must not exceed seven days")]
     TimeoutTooLarge,
@@ -1065,6 +1078,7 @@ mod tests {
             memory_mib: MemoryMib::new(4096).unwrap(),
             timeout_seconds: WorkerTimeoutSeconds::new(3600).unwrap(),
             network: NetworkPolicy::Egress,
+            registry_auth_secret: None,
             allowed_secrets: BTreeSet::new(),
             capacity_limit: PoolCapacity::new(limit).unwrap(),
             capability_digest: CapabilityDigest::from_sha256([7; 32]),
@@ -1106,6 +1120,30 @@ mod tests {
             ProfileDigest::for_profile(&sandbox).unwrap(),
             ProfileDigest::for_profile(&vm).unwrap()
         );
+    }
+
+    #[test]
+    fn registry_authentication_is_digest_bound_and_not_worker_visible() {
+        let public = profile(4);
+        let mut private = public.clone();
+        private.registry_auth_secret = Some(super::SecretBindingName::new("registry").unwrap());
+
+        assert_ne!(
+            ProfileDigest::for_profile(&public).unwrap(),
+            ProfileDigest::for_profile(&private).unwrap()
+        );
+        assert!(private.validate().is_ok());
+
+        private.allowed_secrets.insert(
+            private
+                .registry_auth_secret
+                .clone()
+                .expect("private profile has registry authentication"),
+        );
+        assert!(matches!(
+            private.validate(),
+            Err(super::WorkerProfileValidationError::RegistrySecretExposed)
+        ));
     }
 
     #[test]
