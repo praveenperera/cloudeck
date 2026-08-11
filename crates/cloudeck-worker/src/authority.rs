@@ -132,11 +132,14 @@ pub const fn requires_operator(action: &WorkAction) -> bool {
         action,
         WorkAction::WorkerSummaries(_)
             | WorkAction::QueueControls(_)
+            | WorkAction::QueueClaimControl(_)
             | WorkAction::UnitSummaries(_)
+            | WorkAction::UnitResults(_)
             | WorkAction::UnitInspection(_)
             | WorkAction::Cancel(_)
             | WorkAction::Requeue(_)
             | WorkAction::SetMaxActiveLeases(_)
+            | WorkAction::SetQueueClaimMode(_)
     )
 }
 

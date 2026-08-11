@@ -16,13 +16,13 @@ use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
 
 use super::{
-    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow, QueueRow,
-    QueueStore, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow,
-    WorkerAdmissionRow, WorkerRow,
+    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus, MutationOperation,
+    MutationRow, NewUnitEvent, QueueControlRow, QueueRow, QueueStore, StoreError, UnitRow,
+    UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
 };
 use crate::service::{
-    failure_category_label, parse_failure_category, parse_queue_state, parse_unit_state,
-    queue_state_label, unit_state_label,
+    claim_mode_label, failure_category_label, parse_claim_mode, parse_failure_category,
+    parse_queue_state, parse_unit_state, queue_state_label, unit_state_label,
 };
 
 const UNIT_COLUMNS: &str = "unit_id, ordinal, payload, payload_digest, progress_total, state, \
@@ -76,7 +76,7 @@ impl SqliteQueueStore {
             self.execute(statement, None)?;
         }
         self.schema.set(Schema::Present);
-        Ok(())
+        self.apply_migrations()
     }
 
     /// Adds current tables to an initialized queue without materializing an unknown object
@@ -85,7 +85,42 @@ impl SqliteQueueStore {
             return Ok(());
         }
 
-        self.execute(QUEUE_CONTROLS_SCHEMA, None)?;
+        self.apply_migrations()
+    }
+
+    fn apply_migrations(&self) -> Result<(), StoreError> {
+        self.execute(SCHEMA_MIGRATIONS_SCHEMA, None)?;
+        let applied = self
+            .rows::<SchemaMigrationDto>("SELECT version FROM schema_migrations", None)?
+            .into_iter()
+            .map(|row| row.version)
+            .collect::<Vec<_>>();
+
+        if !applied.contains(&1) {
+            self.execute(QUEUE_CONTROLS_V1_SCHEMA, None)?;
+            self.record_migration(1)?;
+        }
+        if !applied.contains(&2) {
+            let has_claim_mode = self
+                .rows::<SchemaColumnDto>("PRAGMA table_info(queue_controls)", None)?
+                .iter()
+                .any(|column| column.name == "claim_mode");
+            if !has_claim_mode {
+                self.execute(
+                    "ALTER TABLE queue_controls ADD COLUMN claim_mode TEXT NOT NULL DEFAULT 'open'",
+                    None,
+                )?;
+            }
+            self.record_migration(2)?;
+        }
+        Ok(())
+    }
+
+    fn record_migration(&self, version: u32) -> Result<(), StoreError> {
+        self.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)",
+            Some(vec![i64::from(version).into()]),
+        )?;
         Ok(())
     }
 
@@ -164,7 +199,7 @@ impl QueueStore for SqliteQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
         self.query_one::<QueueDto>(
             "SELECT q.queue_id, q.request_digest, q.request, q.state, q.credential_hash, \
-             q.created_at, q.updated_at, c.max_active_leases \
+             q.created_at, q.updated_at, c.max_active_leases, c.claim_mode \
              FROM queue AS q LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
              WHERE q.singleton = 0",
             None,
@@ -190,9 +225,11 @@ impl QueueStore for SqliteQueueStore {
             ]),
         )?;
         self.write(
-            "INSERT OR REPLACE INTO queue_controls (singleton, max_active_leases) VALUES (0, ?)",
+            "INSERT OR REPLACE INTO queue_controls \
+             (singleton, max_active_leases, claim_mode) VALUES (0, ?, ?)",
             Some(vec![
                 i64::from(queue.controls.max_active_leases.get()).into(),
+                claim_mode_label(queue.controls.claim_mode).into(),
             ]),
         )
     }
@@ -264,6 +301,56 @@ impl QueueStore for SqliteQueueStore {
         )?
         .into_iter()
         .map(UnitSummaryDto::into_row)
+        .collect()
+    }
+
+    fn completed_unit_result_headers(
+        &self,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<CompletedUnitResultHeader>, StoreError> {
+        let (filter, mut bindings) = if let Some(after_ordinal) = after_ordinal {
+            ("AND ordinal > ?", vec![integer(after_ordinal)?])
+        } else {
+            ("", Vec::new())
+        };
+        bindings.push(integer(u64::from(limit) + 1)?);
+
+        self.query::<CompletedUnitResultHeaderDto>(
+            &format!(
+                "SELECT unit_id, ordinal, result_digest, \
+                 length(CAST(result AS BLOB)) AS result_length \
+                 FROM units WHERE state = 'completed' {filter} \
+                 ORDER BY ordinal ASC LIMIT ?"
+            ),
+            Some(bindings),
+        )?
+        .into_iter()
+        .map(CompletedUnitResultHeaderDto::into_row)
+        .collect()
+    }
+
+    fn completed_unit_results(
+        &self,
+        after_ordinal: Option<u64>,
+        through_ordinal: u64,
+    ) -> Result<Vec<CompletedUnitResultRow>, StoreError> {
+        let (filter, mut bindings) = if let Some(after_ordinal) = after_ordinal {
+            ("AND ordinal > ?", vec![integer(after_ordinal)?])
+        } else {
+            ("", Vec::new())
+        };
+        bindings.push(integer(through_ordinal)?);
+
+        self.query::<CompletedUnitResultDto>(
+            &format!(
+                "SELECT unit_id, ordinal, result_digest, result FROM units \
+                 WHERE state = 'completed' {filter} AND ordinal <= ? ORDER BY ordinal ASC"
+            ),
+            Some(bindings),
+        )?
+        .into_iter()
+        .map(CompletedUnitResultDto::into_row)
         .collect()
     }
 
@@ -587,7 +674,6 @@ const SCHEMA: &[&str] = &[
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )",
-    QUEUE_CONTROLS_SCHEMA,
     "CREATE TABLE IF NOT EXISTS units (
         unit_id TEXT PRIMARY KEY,
         ordinal INTEGER NOT NULL UNIQUE,
@@ -660,7 +746,11 @@ const SCHEMA: &[&str] = &[
         ON worker_admissions (expires_at)",
 ];
 
-const QUEUE_CONTROLS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS queue_controls (
+const SCHEMA_MIGRATIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY
+)";
+
+const QUEUE_CONTROLS_V1_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS queue_controls (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
     max_active_leases INTEGER NOT NULL
 )";
@@ -691,6 +781,7 @@ struct QueueDto {
     created_at: i64,
     updated_at: i64,
     max_active_leases: Option<u32>,
+    claim_mode: Option<String>,
 }
 
 impl QueueDto {
@@ -704,7 +795,15 @@ impl QueueDto {
             queue_id: parse(&self.queue_id, "queue id")?,
             request_digest: parse(&self.request_digest, "queue request digest")?,
             request,
-            controls: QueueControlRow { max_active_leases },
+            controls: QueueControlRow {
+                max_active_leases,
+                claim_mode: self
+                    .claim_mode
+                    .as_deref()
+                    .map(parse_claim_mode)
+                    .transpose()?
+                    .unwrap_or(cloudeck_core::QueueClaimMode::Open),
+            },
             state: parse_queue_state(&self.state)?,
             credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
                 .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
@@ -712,6 +811,64 @@ impl QueueDto {
             updated_at: self.updated_at,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct CompletedUnitResultHeaderDto {
+    unit_id: String,
+    ordinal: u64,
+    result_digest: Option<String>,
+    result_length: Option<u64>,
+}
+
+impl CompletedUnitResultHeaderDto {
+    fn into_row(self) -> Result<CompletedUnitResultHeader, StoreError> {
+        Ok(CompletedUnitResultHeader {
+            unit_id: parse(&self.unit_id, "unit id")?,
+            ordinal: self.ordinal,
+            result_digest: parse(
+                self.result_digest
+                    .as_deref()
+                    .ok_or(StoreError::Corrupt("completed unit has no result digest"))?,
+                "result digest",
+            )?,
+            result_length: self.result_length,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CompletedUnitResultDto {
+    unit_id: String,
+    ordinal: u64,
+    result_digest: Option<String>,
+    result: Option<String>,
+}
+
+impl CompletedUnitResultDto {
+    fn into_row(self) -> Result<CompletedUnitResultRow, StoreError> {
+        Ok(CompletedUnitResultRow {
+            unit_id: parse(&self.unit_id, "unit id")?,
+            ordinal: self.ordinal,
+            result_digest: parse(
+                self.result_digest
+                    .as_deref()
+                    .ok_or(StoreError::Corrupt("completed unit has no result digest"))?,
+                "result digest",
+            )?,
+            result: self.result,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct SchemaMigrationDto {
+    version: u32,
+}
+
+#[derive(Deserialize)]
+struct SchemaColumnDto {
+    name: String,
 }
 
 fn active_lease_limit(

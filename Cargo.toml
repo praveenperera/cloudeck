@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cloudeck-core", "crates/cloudeck-worker"]
+members = ["crates/cloudeck-core", "crates/cloudeck-worker", "crates/cloudeck-cli"]
 resolver = "3"
 
 [workspace.package]
@@ -26,4 +26,3 @@ worker = "0.8.5"
 codegen-units = 1
 lto = true
 opt-level = "s"
-

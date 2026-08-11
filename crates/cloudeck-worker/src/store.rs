@@ -13,9 +13,9 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueRequest, QueueState,
-    RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId,
-    WorkUnitState, WorkerCredentialHash, WorkerId,
+    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueClaimMode, QueueRequest,
+    QueueState, RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent,
+    WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
 };
 use thiserror::Error;
 
@@ -24,6 +24,8 @@ use thiserror::Error;
 pub struct QueueControlRow {
     /// Upper bound for simultaneous active leases
     pub max_active_leases: MaximumActiveLeases,
+    /// Whether new claims may create leases
+    pub claim_mode: QueueClaimMode,
 }
 
 /// Durable queue identity, immutable request, mutable controls, and lifecycle
@@ -135,6 +137,32 @@ pub struct UnitSummaryRow {
     pub active_lease: Option<UnitSummaryLeaseRow>,
 }
 
+/// Lean completed-result metadata used to enforce page budgets before loading bodies
+#[derive(Debug, Clone)]
+pub struct CompletedUnitResultHeader {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Manifest position
+    pub ordinal: u64,
+    /// Accepted exact-byte result identity
+    pub result_digest: WorkPayloadDigest,
+    /// Stored result byte length, or none when policy retained only the digest
+    pub result_length: Option<u64>,
+}
+
+/// Exact completed result loaded after the service selects a bounded page
+#[derive(Debug, Clone)]
+pub struct CompletedUnitResultRow {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Manifest position
+    pub ordinal: u64,
+    /// Accepted exact-byte result identity
+    pub result_digest: WorkPayloadDigest,
+    /// Exact retained JSON, or none when policy retained only the digest
+    pub result: Option<String>,
+}
+
 impl From<&UnitRow> for UnitStats {
     fn from(unit: &UnitRow) -> Self {
         Self {
@@ -243,6 +271,8 @@ pub enum MutationOperation {
     Requeue,
     /// Operator active-lease limit update
     SetMaxActiveLeases,
+    /// Operator claim-mode update
+    SetQueueClaimMode,
 }
 
 impl MutationOperation {
@@ -256,6 +286,7 @@ impl MutationOperation {
             Self::Cancel => "cancel",
             Self::Requeue => "requeue",
             Self::SetMaxActiveLeases => "set_max_active_leases",
+            Self::SetQueueClaimMode => "set_queue_claim_mode",
         }
     }
 
@@ -268,6 +299,7 @@ impl MutationOperation {
             "cancel" => Ok(Self::Cancel),
             "requeue" => Ok(Self::Requeue),
             "set_max_active_leases" => Ok(Self::SetMaxActiveLeases),
+            "set_queue_claim_mode" => Ok(Self::SetQueueClaimMode),
             _ => Err(StoreError::Corrupt("unknown mutation operation")),
         }
     }
@@ -399,6 +431,20 @@ pub trait QueueStore {
         after_ordinal: Option<u64>,
         limit: u16,
     ) -> Result<Vec<UnitSummaryRow>, StoreError>;
+
+    /// Returns at most `limit + 1` completed-result headers in manifest order
+    fn completed_unit_result_headers(
+        &self,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<CompletedUnitResultHeader>, StoreError>;
+
+    /// Returns exact completed results in the selected inclusive ordinal range
+    fn completed_unit_results(
+        &self,
+        after_ordinal: Option<u64>,
+        through_ordinal: u64,
+    ) -> Result<Vec<CompletedUnitResultRow>, StoreError>;
 
     /// Returns every unit in one state, in manifest order
     fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError>;

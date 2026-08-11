@@ -133,6 +133,10 @@ migration. Deploy this CloudDeck version before you create a capability-bound
 queue or start an ExecDeck typed worker that requires the handshake route.
 Existing queue requests have no capability binding and keep their old behavior.
 
+Queue claim pause state uses an ordered application SQL migration. Existing
+queues open claims by default. The Durable Object applies this migration when
+it next receives a request; it does not need a Wrangler class migration.
+
 ## Local development
 
 ```sh
@@ -165,15 +169,114 @@ loopback, so the local console needs no separate sign-in. Before you deploy the
 dashboard to a shared host, put it behind Cloudflare Access or an equivalent
 identity proxy.
 
-The dashboard shows registered queues, queue health, workers, unit pages, and
-unit event details. It can show only active queues and clear finished queue
-registrations without deleting their results. It also supports the active lease
-limit, queue cancellation, and failed-unit requeue. Status polling pauses while
-the browser tab is hidden, and the last successful data stays visible when a
-later request fails.
+The dashboard shows registered queues, queue health, workers, unit pages, unit
+event details, and whether claims are open or paused. It can show only active
+queues and clear finished queue registrations without deleting their results.
+It also supports the active lease limit, queue cancellation, and failed-unit
+requeue. Status polling pauses while the browser tab is hidden, and the last
+successful data stays visible when a later request fails.
 
 The queue transitions are plain synchronous functions over a storage trait, so
 `just test` exercises them on the host without the Workers runtime.
+
+## Operator CLI
+
+Install the native operator CLI from this workspace:
+
+```sh
+cargo install --path crates/cloudeck-cli
+```
+
+The CLI reads named profiles from `cloudeck/config.toml` in the operating
+system configuration directory. Use `--config` or `CLOUDECK_CONFIG` to select
+another file.
+
+```toml
+default_profile = "prod"
+
+[profiles.prod]
+api_base_url = "https://cloudeck.example.workers.dev"
+operator_token = "replace-with-the-operator-token"
+```
+
+On Unix, a configuration file that contains a token must not be readable by
+the group or other users. `CLOUDECK_PROFILE` selects a profile. The
+`CLOUDECK_API_BASE_URL` and `CLOUDECK_OPERATOR_TOKEN` environment variables
+override the selected profile fields. The CLI never prints the operator token.
+
+```sh
+cloudeck queue status <queue-id>
+cloudeck queue scale <queue-id> --leases 8
+cloudeck queue findings <queue-id>
+cloudeck queue export <queue-id> --output ./results --verify
+cloudeck worker list <queue-id>
+cloudeck unit inspect <unit-id>
+cloudeck queue pause <queue-id>
+cloudeck queue resume <queue-id>
+cloudeck queue cancel <queue-id> --yes
+```
+
+Use `--json` for one machine-readable JSON document. Mutating commands generate
+one UUIDv7 mutation identity and reuse it for safe retries. Use
+`--mutation-id <uuid>` to retry an earlier uncertain outcome.
+
+Unit identifiers are scoped to a queue. Without `--queue`, `unit inspect`
+searches the registered queue catalog and rejects an ambiguous identifier. Use
+`--queue <queue-id>` to select one queue directly.
+
+Pausing stops new lease creation. Active leases can still renew, complete, or
+fail. Resume opens new claims again. Cancellation always needs `--yes`.
+
+An export writes exact retained result bodies under `results/` and records unit
+identities, ordinals, digests, capture state, and verification status in
+`manifest.json`. The output path must not exist. An active or changing queue
+produces a partial capture. With `--verify`, a digest mismatch or a result body
+that was not retained produces a nonzero exit after the package is written. On
+Unix, export directories use mode `0700` and export files use mode `0600`.
+If the package is published but the catalog update fails, the command keeps the
+package, reports a warning, and returns the export result.
+
+CloudDeck controls queue leases. This CLI does not create Vast.ai or RunPod
+instances. Use the provider tools to create those worker instances.
+
+### Automatic provider cleanup
+
+Use the cleanup command for future campaigns. It waits for the queue, shuts down
+only the exact provider instance ids in the plan, confirms that each instance is
+absent, and then exports and verifies every retained result. A failed queue, a
+status error, or the configured wait limit also starts provider cleanup but does
+not export results. The local state file is private, written atomically, and
+keeps confirmed-absent ids so a rerun is idempotent after an interrupted
+request.
+
+```sh
+export CLOUDECK_OPERATOR_TOKEN='...'
+export VAST_API_KEY='...'
+cloudeck cleanup --plan ./campaign-cleanup.toml
+```
+
+The plan contains no credential:
+
+```toml
+queue_id = "01912345-6789-7abc-8def-0123456789ab"
+api_base_url = "https://cloudeck.example.workers.dev"
+results_path = "./campaign-results.jsonl"
+state_path = "./campaign-cleanup-state.json"
+poll_interval_seconds = 30
+maximum_wait_seconds = 21600
+
+[provider]
+kind = "vast_ai"
+instance_ids = [101, 102]
+```
+
+`VAST_API_KEY` is used only in the process environment and is never written to
+state or output. A provider DELETE response is not completion evidence. The CLI
+checks each exact instance until Vast.ai reports that it is absent. Other
+provider failures remain visible in the state and catalog operation status;
+rerun the same plan to retry only ids that are not confirmed absent. Do not use
+this command with a live campaign unless its exact queue, result path, state
+path, and provider ids are intentionally configured.
 
 ## Routes and authority
 
@@ -198,9 +301,10 @@ There are three separate authorities.
 read status and cannot run any work action.
 
 **Operator** (`CLOUDECK_OPERATOR_TOKEN`) reads full status for any queue in the
-deployment and runs the seven intervention and deep-inspection actions:
-`worker_summaries`, `queue_controls`, `unit_summaries`, `unit_inspection`,
-`cancel`, `requeue`, and `set_max_active_leases`. It cannot claim, renew,
+deployment and runs the intervention and deep-inspection actions:
+`worker_summaries`, `queue_controls`, `queue_claim_control`, `unit_summaries`,
+`unit_results`, `unit_inspection`, `cancel`, `requeue`,
+`set_max_active_leases`, and `set_queue_claim_mode`. It cannot claim, renew,
 complete, or fail work.
 
 **Worker token** is scoped to one queue and is chosen by the admin when the
@@ -520,6 +624,31 @@ Event kinds are `created`, `assigned`, `completed`, `failed_retryable`,
 `lease_expired_terminal`, and `operator_requeued`. Sequence numbers are
 queue-wide, so one unit's events are not consecutive.
 
+### Listing completed results
+
+`unit_results` returns completed units in manifest order. Each row contains the
+accepted digest and the exact retained JSON body when queue policy kept it. A
+digest-only completion has `result: null`. The service applies both a 256-row
+limit and a 4 MiB page budget.
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "unit_results",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "limit": 256
+    }
+  }'
+```
+
+Continue with `after_ordinal` set to the returned `next_after_ordinal`. A live
+queue can complete an earlier unit after a page has passed its ordinal, so a
+multi-page read of a live queue is a partial traversal rather than a snapshot.
+
 ### Changing the active lease limit
 
 `queue_controls` reads the current `max_active_leases` value.
@@ -542,6 +671,32 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
     }
   }'
 ```
+
+### Pausing and resuming new claims
+
+`queue_claim_control` reads whether new claims are `open` or `paused`.
+`set_queue_claim_mode` changes that control with a UUIDv7 mutation id.
+Pausing does not revoke an active lease. Lease renewal, completion, failure,
+expiry, and the queue deadline continue normally.
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "set_queue_claim_mode",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "mutation_id": "01912345-6789-7abc-8def-0123456789b4",
+      "claim_mode": "paused"
+    }
+  }'
+```
+
+An existing claim replay still returns its active lease while the queue is
+paused. A failed queue can be paused before units are requeued, and the pause
+remains in force after the queue becomes active again.
 
 ### Cancelling a queue
 

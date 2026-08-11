@@ -737,11 +737,14 @@ pub const fn action_queue_id(action: &WorkAction) -> &WorkQueueId {
         WorkAction::QueueSummary(request) => &request.queue_id,
         WorkAction::WorkerSummaries(request) => &request.queue_id,
         WorkAction::QueueControls(request) => &request.queue_id,
+        WorkAction::QueueClaimControl(request) => &request.queue_id,
         WorkAction::UnitSummaries(request) => &request.queue_id,
+        WorkAction::UnitResults(request) => &request.queue_id,
         WorkAction::UnitInspection(request) => &request.queue_id,
         WorkAction::Cancel(request) => &request.queue_id,
         WorkAction::Requeue(request) => &request.queue_id,
         WorkAction::SetMaxActiveLeases(request) => &request.queue_id,
+        WorkAction::SetQueueClaimMode(request) => &request.queue_id,
     }
 }
 

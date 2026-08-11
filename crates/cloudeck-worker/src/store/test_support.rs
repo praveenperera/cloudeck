@@ -9,9 +9,9 @@ use std::{cmp::Reverse, collections::BTreeMap};
 use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerId};
 
 use super::{
-    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow,
-    WorkerRow,
+    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus, MutationOperation,
+    MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow, UnitStats,
+    UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -112,6 +112,52 @@ impl QueueStore for MemoryQueueStore {
                     failure_reason: unit.failure_reason,
                     updated_at: unit.updated_at,
                     active_lease,
+                })
+            })
+            .collect()
+    }
+
+    fn completed_unit_result_headers(
+        &self,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<CompletedUnitResultHeader>, StoreError> {
+        self.ordered_units()
+            .into_iter()
+            .filter(|unit| unit.state == WorkUnitState::Completed)
+            .filter(|unit| after_ordinal.is_none_or(|after| unit.ordinal > after))
+            .take(usize::from(limit) + 1)
+            .map(|unit| {
+                Ok(CompletedUnitResultHeader {
+                    unit_id: unit.unit_id,
+                    ordinal: unit.ordinal,
+                    result_digest: unit
+                        .result_digest
+                        .ok_or(StoreError::Corrupt("completed unit has no result digest"))?,
+                    result_length: unit.result.as_ref().map(|result| result.len() as u64),
+                })
+            })
+            .collect()
+    }
+
+    fn completed_unit_results(
+        &self,
+        after_ordinal: Option<u64>,
+        through_ordinal: u64,
+    ) -> Result<Vec<CompletedUnitResultRow>, StoreError> {
+        self.ordered_units()
+            .into_iter()
+            .filter(|unit| unit.state == WorkUnitState::Completed)
+            .filter(|unit| after_ordinal.is_none_or(|after| unit.ordinal > after))
+            .filter(|unit| unit.ordinal <= through_ordinal)
+            .map(|unit| {
+                Ok(CompletedUnitResultRow {
+                    unit_id: unit.unit_id,
+                    ordinal: unit.ordinal,
+                    result_digest: unit
+                        .result_digest
+                        .ok_or(StoreError::Corrupt("completed unit has no result digest"))?,
+                    result: unit.result,
                 })
             })
             .collect()

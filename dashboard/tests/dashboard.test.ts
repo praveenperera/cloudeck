@@ -5,6 +5,7 @@ const finishedQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e40';
 const now = 1_700_000_000;
 
 const status = {
+  claim_mode: 'open',
   max_active_leases: 12,
   summary: {
     queue_id: queueId,
@@ -114,6 +115,7 @@ test('shows registered queue health', async ({ page }) => {
 
   await expect(page.getByRole('heading', { name: 'CloudDeck queues' })).toBeVisible();
   await expect(page.getByText('Nightly export')).toBeVisible();
+  await expect(page.getByText('Claims open')).toBeVisible();
   await expect(page.getByText('48 completed')).toBeVisible();
   await expect(page.getByText('4.5/s')).toBeVisible();
   await expect(page.getByText('Result export')).toBeVisible();
@@ -130,6 +132,7 @@ test('filters active queues and clears only finished registrations', async ({ pa
     operations: { result_export: null, provider_cleanup: null }
   };
   const finishedStatus = {
+    claim_mode: 'open',
     max_active_leases: 12,
     summary: {
       ...status.summary,
@@ -224,6 +227,13 @@ test('does not classify a queue from a stale status', async ({ page }) => {
   await expect(page.getByText('Queue status is stale')).toBeVisible();
   await page.getByText('Active only', { exact: true }).click();
   await expect(page.getByText('Nightly export')).toBeHidden();
+});
+
+test('shows when new claims are paused', async ({ page }) => {
+  await mockApi(page, undefined, undefined, { ...status, claim_mode: 'paused' });
+  await page.goto(`/queues/${queueId}`);
+
+  await expect(page.getByText('Claims paused')).toBeVisible();
 });
 
 test('selects and requeues a failed unit', async ({ page }) => {

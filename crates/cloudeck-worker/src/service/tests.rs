@@ -6,14 +6,15 @@ use cloudeck_core::{
     ActiveLeaseIdentity, CancelQueueRequest, CancellationSupport, ClaimWorkRequest,
     CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LeaseDurationSeconds,
     MaximumActiveLeases, MutationId, PayloadCapacity, PayloadSchemaId, PayloadSizeLimit,
-    ProgressUnitLabel, ProtocolVersions, QueueRequest, QueueState, RegisterWorkerRequest,
-    RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy,
-    ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions,
-    SetMaxActiveLeasesRequest, UnitInspectionRequest, UnitSummariesRequest, WorkAction,
-    WorkAssignment, WorkFailureCategory, WorkFailureReason, WorkHandshakeRequest,
-    WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult, WorkResultBody, WorkUnitId,
-    WorkUnitSpec, WorkUnitState, WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerState,
-    WorkloadCapabilities, WorkloadFamily, WorkloadRevision, capability_digest,
+    ProgressUnitLabel, ProtocolVersions, QueueClaimMode, QueueRequest, QueueState,
+    RegisterWorkerRequest, RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability,
+    ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion,
+    SchemaVersions, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest,
+    UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkAssignment, WorkFailureCategory,
+    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId,
+    WorkRate, WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState,
+    WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerState, WorkloadCapabilities,
+    WorkloadFamily, WorkloadRevision, capability_digest,
 };
 use serde_json::json;
 
@@ -252,6 +253,14 @@ fn set_max_active_leases(seed: u8, value: u32) -> WorkAction {
         queue_id: queue_id(),
         mutation_id: mutation(seed),
         max_active_leases: MaximumActiveLeases::new(value).unwrap(),
+    })
+}
+
+fn set_queue_claim_mode(seed: u8, claim_mode: QueueClaimMode) -> WorkAction {
+    WorkAction::SetQueueClaimMode(SetQueueClaimModeRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(seed),
+        claim_mode,
     })
 }
 
@@ -747,6 +756,65 @@ fn active_lease_limit_scales_up_and_drains_down_without_revocation() {
 }
 
 #[test]
+fn pause_stops_new_claims_without_revoking_active_leases() {
+    let mut harness = Harness::new(2);
+    let first = harness.claim("worker-a", 1).unwrap();
+
+    let paused = harness
+        .execute(set_queue_claim_mode(10, QueueClaimMode::Paused))
+        .unwrap();
+    assert!(matches!(
+        paused,
+        WorkResult::QueueClaimModeSet(outcome)
+            if outcome.claim_mode == QueueClaimMode::Paused
+    ));
+    assert!(harness.claim("worker-b", 2).is_none());
+
+    harness
+        .execute(complete(&first, "worker-a", 3, "done"))
+        .unwrap();
+    assert_eq!(harness.unit_state(0), WorkUnitState::Completed);
+    assert!(harness.claim("worker-b", 4).is_none());
+
+    harness
+        .execute(set_queue_claim_mode(11, QueueClaimMode::Open))
+        .unwrap();
+    assert!(harness.claim("worker-b", 5).is_some());
+}
+
+#[test]
+fn pause_keeps_active_claim_replay_and_mutation_history() {
+    let mut harness = Harness::new(2);
+    let first = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(set_queue_claim_mode(10, QueueClaimMode::Paused))
+        .unwrap();
+
+    let replayed = harness.claim("worker-a", 1).unwrap();
+    assert_eq!(replayed.lease_id, first.lease_id);
+
+    harness
+        .execute(set_queue_claim_mode(11, QueueClaimMode::Open))
+        .unwrap();
+    let replay = harness
+        .execute(set_queue_claim_mode(10, QueueClaimMode::Paused))
+        .unwrap();
+    assert!(matches!(
+        replay,
+        WorkResult::QueueClaimModeSet(outcome)
+            if outcome.claim_mode == QueueClaimMode::Paused
+    ));
+    assert_eq!(
+        harness.service().queue_claim_control().unwrap().claim_mode,
+        QueueClaimMode::Open
+    );
+    assert!(matches!(
+        harness.execute(set_queue_claim_mode(10, QueueClaimMode::Open)),
+        Err(ServiceError::MutationConflict)
+    ));
+}
+
+#[test]
 fn lease_limit_updates_replay_without_overwriting_a_later_value() {
     let mut harness = Harness::new(2);
     harness.execute(set_max_active_leases(10, 4)).unwrap();
@@ -801,6 +869,39 @@ fn lease_limit_updates_accept_failed_queues_and_reject_closed_queues() {
         Err(ServiceError::QueueClosed)
     ));
     assert!(completed.execute(set_max_active_leases(20, 4)).is_ok());
+}
+
+#[test]
+fn a_failed_queue_keeps_its_pause_control_when_work_is_requeued() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.retry_policy = RetryPolicy::new(1, true, true).unwrap();
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+    harness
+        .execute(set_queue_claim_mode(10, QueueClaimMode::Paused))
+        .unwrap();
+    harness
+        .execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+            queue_id: queue_id(),
+            mutation_id: mutation(11),
+            unit_ids: vec![unit_id(0)],
+        }))
+        .unwrap();
+
+    assert_eq!(harness.queue_state(), QueueState::Active);
+    assert!(harness.claim("worker-b", 3).is_none());
+    assert_eq!(
+        harness.service().queue_claim_control().unwrap().claim_mode,
+        QueueClaimMode::Paused
+    );
 }
 
 #[test]
@@ -1319,6 +1420,65 @@ fn unit_inspection_preserves_the_exact_retained_result_bytes() {
 
     let encoded = serde_json::to_string(&inspection).unwrap();
     assert!(encoded.contains(r#""result":{ "z": 1, "a": [ true, false ] }"#));
+}
+
+#[test]
+fn completed_results_page_preserves_bodies_and_reports_digest_only_gaps() {
+    let mut harness = Harness::with_request(units(3), |request| {
+        request.result_policy = ResultPolicy::RetainJson {
+            max_bytes: ResultSizeLimit::new(1024).unwrap(),
+        };
+    });
+    let bodies = [Some(r#"{ "finding": 1 }"#), None, Some(r#"[ 3, 2, 1 ]"#)];
+    for (ordinal, body) in bodies.into_iter().enumerate() {
+        let assignment = harness
+            .claim(&format!("worker-{ordinal}"), ordinal as u8 + 1)
+            .unwrap();
+        let result = body.map(|body| serde_json::from_str::<WorkResultBody>(body).unwrap());
+        let digest = result.as_ref().map_or_else(
+            || WorkPayloadDigest::digest("not-retained"),
+            |body| body.digest().unwrap(),
+        );
+        harness
+            .execute(WorkAction::Complete(CompleteLeaseRequest {
+                lease: lease_identity(&assignment, &format!("worker-{ordinal}")),
+                mutation_id: mutation(ordinal as u8 + 10),
+                result_digest: digest,
+                result,
+            }))
+            .unwrap();
+    }
+
+    let first = harness
+        .service()
+        .unit_results(&UnitResultsRequest {
+            queue_id: queue_id(),
+            after_ordinal: None,
+            limit: 2,
+        })
+        .unwrap();
+    assert_eq!(first.units.len(), 2);
+    assert_eq!(first.next_after_ordinal, Some(1));
+    assert_eq!(
+        first.units[0].result.as_ref().unwrap().raw_json(),
+        r#"{ "finding": 1 }"#
+    );
+    assert!(first.units[1].result.is_none());
+
+    let next = harness
+        .service()
+        .unit_results(&UnitResultsRequest {
+            queue_id: queue_id(),
+            after_ordinal: first.next_after_ordinal,
+            limit: 2,
+        })
+        .unwrap();
+    assert_eq!(next.units.len(), 1);
+    assert_eq!(next.next_after_ordinal, None);
+    assert_eq!(
+        next.units[0].result.as_ref().unwrap().raw_json(),
+        r#"[ 3, 2, 1 ]"#
+    );
 }
 
 #[test]

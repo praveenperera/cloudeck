@@ -21,6 +21,7 @@
     unitInspectionSchema,
     unitSummaryPageSchema,
     type CatalogEntry,
+    type ClaimMode,
     type OperatorStatus,
     type QueueState,
     type UnitInspection,
@@ -92,6 +93,10 @@
     if (state === 'completed') return 'secondary';
     if (state === 'failed' || state === 'deadline_exceeded') return 'destructive';
     return 'outline';
+  }
+
+  function claimModeVariant(mode: ClaimMode): BadgeVariant {
+    return mode === 'paused' ? 'secondary' : 'default';
   }
 
   function unitVariant(state: UnitState): BadgeVariant {
@@ -351,9 +356,16 @@
       <div class="min-w-0">
         <div class="flex items-center gap-3">
           <h1 class="truncate text-3xl font-semibold tracking-tight">Queue</h1>
-          {#if status}<Badge variant={queueVariant(status.summary.state)}
-              >{titleCase(status.summary.state)}</Badge
-            >{/if}
+          {#if status}
+            <div class="flex flex-wrap gap-2">
+              <Badge variant={queueVariant(status.summary.state)}>
+                {titleCase(status.summary.state)}
+              </Badge>
+              <Badge variant={claimModeVariant(status.claim_mode)}>
+                Claims {status.claim_mode}
+              </Badge>
+            </div>
+          {/if}
         </div>
         <p class="text-muted-foreground mt-2 font-mono text-xs break-all">{queueId}</p>
         <p class="text-muted-foreground mt-2 text-xs">

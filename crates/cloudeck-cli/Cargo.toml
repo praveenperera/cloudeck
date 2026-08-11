@@ -1,0 +1,28 @@
+[package]
+name = "cloudeck-cli"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cloudeck"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5.45", features = ["derive", "env"] }
+cloudeck-core.workspace = true
+directories = "6.0.0"
+reqwest = { version = "0.12.23", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml = "0.9.5"
+url = "2.5.7"
+uuid.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "redox"))'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3.23.0"

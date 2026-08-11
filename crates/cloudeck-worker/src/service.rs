@@ -18,9 +18,9 @@ mod tests;
 use std::num::NonZeroU16;
 
 use cloudeck_core::{
-    CapabilityError, LeaseId, MutationId, QueueRequest, QueueState, RandomError, RequestDigest,
-    WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId,
-    WorkResult, WorkUnitId, WorkUnitState, WorkerId,
+    CapabilityError, LeaseId, MutationId, QueueClaimMode, QueueRequest, QueueState, RandomError,
+    RequestDigest, WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory,
+    WorkPayloadDigest, WorkQueueId, WorkResult, WorkUnitId, WorkUnitState, WorkerId,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -104,8 +104,14 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
                 Ok(WorkResult::WorkerSummaries(self.worker_summaries()?))
             }
             WorkAction::QueueControls(_) => Ok(WorkResult::QueueControls(self.queue_controls()?)),
+            WorkAction::QueueClaimControl(_) => {
+                Ok(WorkResult::QueueClaimControl(self.queue_claim_control()?))
+            }
             WorkAction::UnitSummaries(request) => {
                 Ok(WorkResult::UnitSummaries(self.unit_summaries(&request)?))
+            }
+            WorkAction::UnitResults(request) => {
+                Ok(WorkResult::UnitResults(self.unit_results(&request)?))
             }
             WorkAction::UnitInspection(request) => {
                 Ok(WorkResult::UnitInspection(self.inspect_unit(&request)?))
@@ -113,6 +119,7 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             WorkAction::Cancel(request) => self.cancel(&request),
             WorkAction::Requeue(request) => self.requeue(&request),
             WorkAction::SetMaxActiveLeases(request) => self.set_max_active_leases(&request),
+            WorkAction::SetQueueClaimMode(request) => self.set_queue_claim_mode(&request),
         }
     }
 
@@ -401,6 +408,24 @@ pub fn parse_queue_state(value: &str) -> Result<QueueState, StoreError> {
     }
 }
 
+/// Returns the stable stored label for queue claim admission
+#[must_use]
+pub const fn claim_mode_label(mode: QueueClaimMode) -> &'static str {
+    match mode {
+        QueueClaimMode::Open => "open",
+        QueueClaimMode::Paused => "paused",
+    }
+}
+
+/// Parses a stored queue claim-mode label
+pub fn parse_claim_mode(value: &str) -> Result<QueueClaimMode, StoreError> {
+    match value {
+        "open" => Ok(QueueClaimMode::Open),
+        "paused" => Ok(QueueClaimMode::Paused),
+        _ => Err(StoreError::Corrupt("unknown queue claim mode")),
+    }
+}
+
 /// Returns the stable stored label for a failure category
 #[must_use]
 pub const fn failure_category_label(category: WorkFailureCategory) -> &'static str {
@@ -498,9 +523,8 @@ impl ServiceError {
             Self::Forbidden => (403, WorkErrorCode::Forbidden, false),
             Self::QueueNotFound => (404, WorkErrorCode::QueueNotFound, false),
             Self::QueueClosed => (409, WorkErrorCode::QueueClosed, false),
-            Self::UnknownUnit | Self::InvalidRequest(_) => {
-                (400, WorkErrorCode::InvalidRequest, false)
-            }
+            Self::UnknownUnit => (404, WorkErrorCode::UnknownUnit, false),
+            Self::InvalidRequest(_) => (400, WorkErrorCode::InvalidRequest, false),
             Self::LeaseMismatch => (409, WorkErrorCode::LeaseMismatch, false),
             Self::LeaseExpired => (409, WorkErrorCode::LeaseExpired, false),
             Self::ProgressConflict => (409, WorkErrorCode::ProgressConflict, false),
@@ -546,11 +570,14 @@ fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
         WorkAction::QueueSummary(_)
         | WorkAction::WorkerSummaries(_)
         | WorkAction::QueueControls(_)
+        | WorkAction::QueueClaimControl(_)
         | WorkAction::UnitSummaries(_)
+        | WorkAction::UnitResults(_)
         | WorkAction::UnitInspection(_)
         | WorkAction::Cancel(_)
-        | WorkAction::Requeue(_) => None,
-        WorkAction::SetMaxActiveLeases(_) => None,
+        | WorkAction::Requeue(_)
+        | WorkAction::SetMaxActiveLeases(_)
+        | WorkAction::SetQueueClaimMode(_) => None,
     }
 }
 

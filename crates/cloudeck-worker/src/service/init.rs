@@ -90,6 +90,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             request: request.clone(),
             controls: QueueControlRow {
                 max_active_leases: request.max_active_leases,
+                claim_mode: cloudeck_core::QueueClaimMode::Open,
             },
             state: QueueState::Active,
             credential_hash: *credential_hash,

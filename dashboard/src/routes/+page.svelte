@@ -12,6 +12,7 @@
     catalogRemovalSchema,
     operatorStatusSchema,
     type CatalogPage,
+    type ClaimMode,
     type OperatorStatus,
     type QueueState
   } from '$lib/domain';
@@ -79,6 +80,10 @@
     if (state === 'completed') return 'secondary';
     if (state === 'failed' || state === 'deadline_exceeded') return 'destructive';
     return 'outline';
+  }
+
+  function claimModeVariant(mode: ClaimMode): BadgeVariant {
+    return mode === 'paused' ? 'secondary' : 'default';
   }
 
   function completion(status: OperatorStatus): number {
@@ -362,9 +367,14 @@
                 </Card.Description>
               </div>
               {#if status}
-                <Badge variant={stateVariant(status.summary.state)}>
-                  {titleCase(status.summary.state)}
-                </Badge>
+                <div class="flex flex-wrap justify-end gap-2">
+                  <Badge variant={stateVariant(status.summary.state)}>
+                    {titleCase(status.summary.state)}
+                  </Badge>
+                  <Badge variant={claimModeVariant(status.claim_mode)}>
+                    Claims {status.claim_mode}
+                  </Badge>
+                </div>
               {/if}
             </div>
           </Card.Header>

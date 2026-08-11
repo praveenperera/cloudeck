@@ -1,6 +1,8 @@
 //! Deterministic claim selection and claim replay
 
-use cloudeck_core::{ClaimOutcome, MutationId, QueueState, WorkResult, WorkUnitState, WorkerId};
+use cloudeck_core::{
+    ClaimOutcome, MutationId, QueueClaimMode, QueueState, WorkResult, WorkUnitState, WorkerId,
+};
 
 use super::{QueueService, ServiceError};
 use crate::store::{LeaseRow, LeaseStatus, NewUnitEvent, QueueStore, UnitEventKind};
@@ -24,6 +26,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return self.replay_claim(&queue.queue_id, &lease, mutation_id);
         }
         if queue.state != QueueState::Active
+            || queue.controls.claim_mode == QueueClaimMode::Paused
             || queue.request.deadline_unix_seconds <= self.now
             || self.store.active_lease_count()? >= u64::from(queue.controls.max_active_leases.get())
         {

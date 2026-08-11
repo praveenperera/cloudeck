@@ -1,16 +1,18 @@
 //! Operator cancellation, requeue, and the read-only queue views
 
 use cloudeck_core::{
-    CancelQueueRequest, MaxActiveLeasesSetOutcome, MaximumActiveLeases, MutationReceipt,
-    QueueControls, QueueState, QueueSummary, RequeueOutcome, RequeueWorkUnitsRequest,
-    SetMaxActiveLeasesRequest, UnitInspectionRequest, UnitSummariesRequest, UnitSummaryPage,
-    WorkProgress, WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection, WorkUnitState,
-    WorkUnitSummary, WorkUnitSummaryStatus, WorkerState, WorkerSummary,
+    CancelQueueRequest, CompletedUnitResult, MAX_UNIT_RESULT_PAGE_BYTES, MaxActiveLeasesSetOutcome,
+    MaximumActiveLeases, MutationReceipt, QueueClaimControl, QueueClaimMode,
+    QueueClaimModeSetOutcome, QueueControls, QueueState, QueueSummary, RequeueOutcome,
+    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
+    UnitInspectionRequest, UnitResultPage, UnitResultsRequest, UnitSummariesRequest,
+    UnitSummaryPage, WorkProgress, WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection,
+    WorkUnitState, WorkUnitSummary, WorkUnitSummaryStatus, WorkerState, WorkerSummary,
 };
 
 use super::{
-    MAX_SAFE_COUNT, MutationOperation, QueueService, ServiceError, decode_outcome,
-    mutation_request_digest, queue_state_label,
+    MAX_SAFE_COUNT, MutationOperation, QueueService, ServiceError, claim_mode_label,
+    decode_outcome, mutation_request_digest, parse_claim_mode, queue_state_label,
 };
 use crate::store::{NewUnitEvent, QueueStore, UnitEventKind};
 
@@ -23,6 +25,50 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             queue_id: queue.queue_id,
             max_active_leases: queue.controls.max_active_leases,
         })
+    }
+
+    /// Returns whether new claims may create leases for one queue
+    pub fn queue_claim_control(&self) -> Result<QueueClaimControl, ServiceError> {
+        let queue = self.require_queue()?;
+
+        Ok(QueueClaimControl {
+            queue_id: queue.queue_id,
+            claim_mode: queue.controls.claim_mode,
+        })
+    }
+
+    /// Sets whether new claims may create leases without changing active leases
+    pub(super) fn set_queue_claim_mode(
+        &mut self,
+        request: &SetQueueClaimModeRequest,
+    ) -> Result<WorkResult, ServiceError> {
+        let mut queue = self.require_queue()?;
+        let digest =
+            mutation_request_digest(MutationOperation::SetQueueClaimMode, &request.claim_mode)?;
+        if let Some(outcome) = self.replay(
+            &request.mutation_id,
+            MutationOperation::SetQueueClaimMode,
+            &digest,
+        )? {
+            let claim_mode = parse_claim_mode(&outcome).map_err(ServiceError::Store)?;
+
+            return Ok(claim_mode_outcome(request, claim_mode));
+        }
+        if !matches!(queue.state, QueueState::Active | QueueState::Failed) {
+            return Err(ServiceError::QueueClosed);
+        }
+
+        queue.controls.claim_mode = request.claim_mode;
+        queue.updated_at = self.now;
+        self.store.put_queue(&queue)?;
+        self.record_mutation(
+            &request.mutation_id,
+            MutationOperation::SetQueueClaimMode,
+            digest,
+            claim_mode_label(request.claim_mode),
+        )?;
+
+        Ok(claim_mode_outcome(request, request.claim_mode))
     }
 
     /// Sets the active-lease limit without changing leases already in progress
@@ -368,6 +414,87 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         })
     }
 
+    /// Returns a count- and byte-bounded page of completed unit results
+    pub fn unit_results(
+        &self,
+        request: &UnitResultsRequest,
+    ) -> Result<UnitResultPage, ServiceError> {
+        request.validate().map_err(|_| {
+            ServiceError::InvalidRequest("unit result page limit is outside its bounds")
+        })?;
+        if request
+            .after_ordinal
+            .is_some_and(|value| value > MAX_SAFE_COUNT)
+        {
+            return Err(ServiceError::InvalidRequest(
+                "unit result cursor exceeds the safe integer range",
+            ));
+        }
+        let queue = self.require_queue()?;
+        let headers = self
+            .store
+            .completed_unit_result_headers(request.after_ordinal, request.limit)?;
+        let mut selected = 0_usize;
+        let mut encoded_bytes = 0_usize;
+        for header in &headers {
+            let result_bytes = usize::try_from(header.result_length.unwrap_or(0))
+                .map_err(|_| ServiceError::Corrupt("stored result length is out of range"))?;
+            let row_bytes = result_bytes
+                .saturating_add(header.unit_id.as_str().len())
+                .saturating_add(512);
+            if selected > 0 && encoded_bytes.saturating_add(row_bytes) > MAX_UNIT_RESULT_PAGE_BYTES
+            {
+                break;
+            }
+            encoded_bytes = encoded_bytes.saturating_add(row_bytes);
+            selected += 1;
+            if selected == usize::from(request.limit) {
+                break;
+            }
+        }
+        let Some(through_ordinal) = headers
+            .get(selected.saturating_sub(1))
+            .map(|header| header.ordinal)
+        else {
+            return Ok(UnitResultPage {
+                queue_id: queue.queue_id,
+                units: Vec::new(),
+                next_after_ordinal: None,
+            });
+        };
+        let has_more = selected < headers.len();
+        let rows = self
+            .store
+            .completed_unit_results(request.after_ordinal, through_ordinal)?;
+        if rows.len() != selected {
+            return Err(ServiceError::Corrupt(
+                "completed result page changed during one transition",
+            ));
+        }
+        let units = rows
+            .into_iter()
+            .map(|row| -> Result<CompletedUnitResult, ServiceError> {
+                Ok(CompletedUnitResult {
+                    unit_id: row.unit_id,
+                    ordinal: row.ordinal,
+                    result_digest: row.result_digest,
+                    result: row
+                        .result
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|_| ServiceError::Corrupt("retained result is not JSON"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(UnitResultPage {
+            queue_id: queue.queue_id,
+            units,
+            next_after_ordinal: has_more.then_some(through_ordinal),
+        })
+    }
+
     /// Returns one unit, its retained result, and a bounded page of its events
     pub fn inspect_unit(
         &self,
@@ -427,6 +554,16 @@ fn lease_limit_outcome(
     WorkResult::MaxActiveLeasesSet(MaxActiveLeasesSetOutcome {
         mutation_id: request.mutation_id.clone(),
         max_active_leases,
+    })
+}
+
+fn claim_mode_outcome(
+    request: &SetQueueClaimModeRequest,
+    claim_mode: QueueClaimMode,
+) -> WorkResult {
+    WorkResult::QueueClaimModeSet(QueueClaimModeSetOutcome {
+        mutation_id: request.mutation_id.clone(),
+        claim_mode,
     })
 }
 

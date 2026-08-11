@@ -22,6 +22,10 @@ pub const MAX_REQUEUE_UNITS: usize = 10_000;
 pub const MAX_UNIT_INSPECTION_EVENTS: u16 = 256;
 /// Maximum unit summaries returned by one operator request
 pub const MAX_UNIT_SUMMARIES: u16 = 256;
+/// Maximum completed result records returned by one operator request
+pub const MAX_UNIT_RESULTS: u16 = 256;
+/// Maximum estimated serialized bytes in one completed result page
+pub const MAX_UNIT_RESULT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A versioned leased-work request envelope
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -62,12 +66,19 @@ impl<'de> Deserialize<'de> for WorkProtocolRequest {
             WorkActionName::QueueSummary => decode_action(payload, WorkAction::QueueSummary),
             WorkActionName::WorkerSummaries => decode_action(payload, WorkAction::WorkerSummaries),
             WorkActionName::QueueControls => decode_action(payload, WorkAction::QueueControls),
+            WorkActionName::QueueClaimControl => {
+                decode_action(payload, WorkAction::QueueClaimControl)
+            }
             WorkActionName::UnitSummaries => decode_action(payload, WorkAction::UnitSummaries),
+            WorkActionName::UnitResults => decode_action(payload, WorkAction::UnitResults),
             WorkActionName::UnitInspection => decode_action(payload, WorkAction::UnitInspection),
             WorkActionName::Cancel => decode_action(payload, WorkAction::Cancel),
             WorkActionName::Requeue => decode_action(payload, WorkAction::Requeue),
             WorkActionName::SetMaxActiveLeases => {
                 decode_action(payload, WorkAction::SetMaxActiveLeases)
+            }
+            WorkActionName::SetQueueClaimMode => {
+                decode_action(payload, WorkAction::SetQueueClaimMode)
             }
         }
         .map_err(de::Error::custom)?;
@@ -109,11 +120,14 @@ enum WorkActionName {
     QueueSummary,
     WorkerSummaries,
     QueueControls,
+    QueueClaimControl,
     UnitSummaries,
+    UnitResults,
     UnitInspection,
     Cancel,
     Requeue,
     SetMaxActiveLeases,
+    SetQueueClaimMode,
 }
 
 /// Operations supported by a version-1 leased-work service
@@ -138,8 +152,12 @@ pub enum WorkAction {
     WorkerSummaries(WorkerSummariesRequest),
     /// Inspect mutable operator controls for one queue
     QueueControls(QueueControlsRequest),
+    /// Inspect whether new claims are open or paused for one queue
+    QueueClaimControl(QueueClaimControlRequest),
     /// Inspect a bounded filtered page of work units
     UnitSummaries(UnitSummariesRequest),
+    /// Inspect a bounded page of completed unit results
+    UnitResults(UnitResultsRequest),
     /// Inspect one unit, its retained result, and a bounded event page
     UnitInspection(UnitInspectionRequest),
     /// Record monotonic operator cancellation intent
@@ -148,6 +166,8 @@ pub enum WorkAction {
     Requeue(RequeueWorkUnitsRequest),
     /// Set the queue-level active lease limit through operator authority
     SetMaxActiveLeases(SetMaxActiveLeasesRequest),
+    /// Set whether new claims are open or paused through operator authority
+    SetQueueClaimMode(SetQueueClaimModeRequest),
 }
 
 impl WorkAction {
@@ -159,7 +179,9 @@ impl WorkAction {
             Self::QueueSummary(_)
                 | Self::WorkerSummaries(_)
                 | Self::QueueControls(_)
+                | Self::QueueClaimControl(_)
                 | Self::UnitSummaries(_)
+                | Self::UnitResults(_)
                 | Self::UnitInspection(_)
         )
     }
@@ -177,11 +199,14 @@ impl WorkAction {
             Self::QueueSummary(_) => "queue_summary",
             Self::WorkerSummaries(_) => "worker_summaries",
             Self::QueueControls(_) => "queue_controls",
+            Self::QueueClaimControl(_) => "queue_claim_control",
             Self::UnitSummaries(_) => "unit_summaries",
+            Self::UnitResults(_) => "unit_results",
             Self::UnitInspection(_) => "unit_inspection",
             Self::Cancel(_) => "cancel",
             Self::Requeue(_) => "requeue",
             Self::SetMaxActiveLeases(_) => "set_max_active_leases",
+            Self::SetQueueClaimMode(_) => "set_queue_claim_mode",
         }
     }
 }
@@ -484,6 +509,34 @@ pub struct QueueControls {
     pub max_active_leases: MaximumActiveLeases,
 }
 
+/// Whether a queue may create new claims
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueClaimMode {
+    /// New claims may create leases
+    Open,
+    /// New claims are refused while active leases continue normally
+    Paused,
+}
+
+/// Read-only request for the queue claim admission control
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueClaimControlRequest {
+    /// Queue whose claim admission is inspected
+    pub queue_id: WorkQueueId,
+}
+
+/// Current queue claim admission control
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueClaimControl {
+    /// Queue that owns this control
+    pub queue_id: WorkQueueId,
+    /// Whether new claims may create leases
+    pub claim_mode: QueueClaimMode,
+}
+
 /// Bounded operator-only work-unit list request
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -516,6 +569,29 @@ impl UnitSummariesRequest {
         states.sort_by_key(|state| *state as u8);
         if states.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(WorkProtocolValueError::DuplicateUnitStateFilter);
+        }
+        Ok(())
+    }
+}
+
+/// Bounded operator-only completed-result page request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitResultsRequest {
+    /// Queue whose completed results are inspected
+    pub queue_id: WorkQueueId,
+    /// Return results whose manifest ordinal is larger than this cursor
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ordinal: Option<u64>,
+    /// Maximum records to return before the page byte budget is applied
+    pub limit: u16,
+}
+
+impl UnitResultsRequest {
+    /// Validates the nonzero completed-result page size
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.limit == 0 || self.limit > MAX_UNIT_RESULTS {
+            return Err(WorkProtocolValueError::InvalidUnitResultLimit { actual: self.limit });
         }
         Ok(())
     }
@@ -590,6 +666,32 @@ pub struct UnitSummaryPage {
     pub queue_id: WorkQueueId,
     /// Unit rows in manifest order
     pub units: Vec<WorkUnitSummary>,
+    /// Cursor for a later page, when more rows exist
+    pub next_after_ordinal: Option<u64>,
+}
+
+/// One completed unit and its exact retained result, when available
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedUnitResult {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Zero-based manifest position
+    pub ordinal: u64,
+    /// Digest of the exact accepted result bytes
+    pub result_digest: WorkPayloadDigest,
+    /// Exact retained JSON result, or none for a digest-only queue
+    pub result: Option<WorkResultBody>,
+}
+
+/// One bounded ascending page of completed unit results
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitResultPage {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Completed result rows in manifest order
+    pub units: Vec<CompletedUnitResult>,
     /// Cursor for a later page, when more rows exist
     pub next_after_ordinal: Option<u64>,
 }
@@ -714,6 +816,18 @@ pub struct SetMaxActiveLeasesRequest {
     pub max_active_leases: MaximumActiveLeases,
 }
 
+/// Idempotent operator request for a new queue claim admission mode
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetQueueClaimModeRequest {
+    /// Queue whose claim admission changes
+    pub queue_id: WorkQueueId,
+    /// Idempotency identity for this exact mode update
+    pub mutation_id: MutationId,
+    /// Whether new claims may create leases
+    pub claim_mode: QueueClaimMode,
+}
+
 /// A versioned leased-work response envelope
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -743,12 +857,19 @@ impl<'de> Deserialize<'de> for WorkProtocolResponse {
             WorkResultName::QueueSummary => decode_result(payload, WorkResult::QueueSummary),
             WorkResultName::WorkerSummaries => decode_result(payload, WorkResult::WorkerSummaries),
             WorkResultName::QueueControls => decode_result(payload, WorkResult::QueueControls),
+            WorkResultName::QueueClaimControl => {
+                decode_result(payload, WorkResult::QueueClaimControl)
+            }
             WorkResultName::UnitSummaries => decode_result(payload, WorkResult::UnitSummaries),
+            WorkResultName::UnitResults => decode_result(payload, WorkResult::UnitResults),
             WorkResultName::UnitInspection => decode_result(payload, WorkResult::UnitInspection),
             WorkResultName::Cancelled => decode_result(payload, WorkResult::Cancelled),
             WorkResultName::Requeued => decode_result(payload, WorkResult::Requeued),
             WorkResultName::MaxActiveLeasesSet => {
                 decode_result(payload, WorkResult::MaxActiveLeasesSet)
+            }
+            WorkResultName::QueueClaimModeSet => {
+                decode_result(payload, WorkResult::QueueClaimModeSet)
             }
             WorkResultName::Error => decode_result(payload, WorkResult::Error),
         }
@@ -791,11 +912,14 @@ enum WorkResultName {
     QueueSummary,
     WorkerSummaries,
     QueueControls,
+    QueueClaimControl,
     UnitSummaries,
+    UnitResults,
     UnitInspection,
     Cancelled,
     Requeued,
     MaxActiveLeasesSet,
+    QueueClaimModeSet,
     Error,
 }
 
@@ -832,8 +956,12 @@ pub enum WorkResult {
     WorkerSummaries(Vec<WorkerSummary>),
     /// Current mutable queue controls
     QueueControls(QueueControls),
+    /// Current queue claim admission control
+    QueueClaimControl(QueueClaimControl),
     /// Bounded filtered page of unit summaries
     UnitSummaries(UnitSummaryPage),
+    /// Bounded page of completed unit results
+    UnitResults(UnitResultPage),
     /// One bounded operator-only unit inspection
     UnitInspection(WorkUnitInspection),
     /// Queue cancellation intent was accepted
@@ -842,6 +970,8 @@ pub enum WorkResult {
     Requeued(RequeueOutcome),
     /// Queue-level active-lease limit was accepted
     MaxActiveLeasesSet(MaxActiveLeasesSetOutcome),
+    /// Queue claim admission mode was accepted
+    QueueClaimModeSet(QueueClaimModeSetOutcome),
     /// Stable structured service rejection
     Error(WorkProtocolError),
 }
@@ -918,6 +1048,16 @@ pub struct MaxActiveLeasesSetOutcome {
     pub max_active_leases: MaximumActiveLeases,
 }
 
+/// Accepted queue claim admission mode update
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueClaimModeSetOutcome {
+    /// Update mutation identity
+    pub mutation_id: MutationId,
+    /// Claim admission mode accepted by this mutation
+    pub claim_mode: QueueClaimMode,
+}
+
 /// Structured leased-work service error safe to log
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -945,6 +1085,8 @@ pub enum WorkErrorCode {
     Forbidden,
     /// Queue does not exist
     QueueNotFound,
+    /// Work unit does not exist in the addressed queue
+    UnknownUnit,
     /// Worker does not exist or is not registered
     WorkerNotRegistered,
     /// Queue is no longer accepting claims
@@ -988,6 +1130,7 @@ impl WorkErrorCode {
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::QueueNotFound => "queue_not_found",
+            Self::UnknownUnit => "unknown_unit",
             Self::WorkerNotRegistered => "worker_not_registered",
             Self::QueueClosed => "queue_closed",
             Self::NoWorkAvailable => "no_work_available",
@@ -1016,6 +1159,7 @@ impl From<String> for WorkErrorCode {
             "unauthorized" => Self::Unauthorized,
             "forbidden" => Self::Forbidden,
             "queue_not_found" => Self::QueueNotFound,
+            "unknown_unit" => Self::UnknownUnit,
             "worker_not_registered" => Self::WorkerNotRegistered,
             "queue_closed" => Self::QueueClosed,
             "no_work_available" => Self::NoWorkAvailable,
@@ -1105,6 +1249,12 @@ pub enum WorkProtocolValueError {
         /// Requested row count
         actual: u16,
     },
+    /// A completed-result request asks for zero or too many records
+    #[error("unit result limit is {actual}; expected 1 to {MAX_UNIT_RESULTS}")]
+    InvalidUnitResultLimit {
+        /// Requested record count
+        actual: u16,
+    },
     /// A supplied unit-state filter contains no states
     #[error("unit summary state filter cannot be empty")]
     EmptyUnitStateFilter,
@@ -1118,9 +1268,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, MutationReceipt, WorkAction,
-        WorkErrorCode, WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse,
-        WorkProtocolValueError, WorkResult, WorkResultBody,
+        ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, CompletedUnitResult,
+        MutationReceipt, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
+        QueueClaimModeSetOutcome, UnitResultPage, UnitResultsRequest, WorkAction, WorkErrorCode,
+        WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
+        WorkResult, WorkResultBody,
     };
     use crate::domain::{
         LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId,
@@ -1268,5 +1420,106 @@ mod tests {
         let unknown: WorkErrorCode = serde_json::from_str(r#""future_code""#).unwrap();
         assert_eq!(unknown.as_str(), "future_code");
         assert_eq!(serde_json::to_string(&unknown).unwrap(), r#""future_code""#);
+    }
+
+    #[test]
+    fn queue_claim_controls_have_distinct_read_and_mutation_names() {
+        let read = WorkAction::QueueClaimControl(QueueClaimControlRequest {
+            queue_id: queue_id(),
+        });
+        assert!(!read.is_mutating());
+        assert_eq!(read.name(), "queue_claim_control");
+
+        let mode = QueueClaimModeSetOutcome {
+            mutation_id: mutation_id(),
+            claim_mode: QueueClaimMode::Paused,
+        };
+        let response = WorkProtocolResponse::new(WorkResult::QueueClaimModeSet(mode));
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(encoded.starts_with(r#"{"version":1,"result":"queue_claim_mode_set""#));
+        assert!(serde_json::from_str::<WorkProtocolResponse>(&encoded).is_ok());
+
+        let control = WorkProtocolResponse::new(WorkResult::QueueClaimControl(QueueClaimControl {
+            queue_id: queue_id(),
+            claim_mode: QueueClaimMode::Open,
+        }));
+        assert_eq!(
+            serde_json::to_string(&control).unwrap(),
+            format!(
+                r#"{{"version":1,"result":"queue_claim_control","payload":{{"queue_id":"{}","claim_mode":"open"}}}}"#,
+                queue_id()
+            )
+        );
+    }
+
+    #[test]
+    fn unit_result_pages_preserve_exact_retained_result_bytes() {
+        let body: WorkResultBody = serde_json::from_str(r#"{"z":1, "a":[ 2 ]}"#).unwrap();
+        let response = WorkProtocolResponse::new(WorkResult::UnitResults(UnitResultPage {
+            queue_id: queue_id(),
+            units: vec![
+                CompletedUnitResult {
+                    unit_id: WorkUnitId::new("unit-a").unwrap(),
+                    ordinal: 4,
+                    result_digest: body.digest().unwrap(),
+                    result: Some(body.clone()),
+                },
+                CompletedUnitResult {
+                    unit_id: WorkUnitId::new("unit-b").unwrap(),
+                    ordinal: 8,
+                    result_digest: WorkPayloadDigest::digest("digest-only"),
+                    result: None,
+                },
+            ],
+            next_after_ordinal: Some(8),
+        }));
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(encoded.contains(r#"{"z":1, "a":[ 2 ]}"#));
+
+        let decoded: WorkProtocolResponse = serde_json::from_str(&encoded).unwrap();
+        let WorkResult::UnitResults(page) = decoded.result else {
+            panic!("response must decode as a unit result page");
+        };
+        assert_eq!(
+            page.units[0].result.as_ref().unwrap().raw_json(),
+            body.raw_json()
+        );
+        assert!(page.units[1].result.is_none());
+    }
+
+    #[test]
+    fn unit_result_request_enforces_the_record_bound() {
+        let request = UnitResultsRequest {
+            queue_id: queue_id(),
+            after_ordinal: None,
+            limit: 0,
+        };
+        assert!(matches!(
+            request.validate(),
+            Err(WorkProtocolValueError::InvalidUnitResultLimit { actual: 0 })
+        ));
+
+        let request = UnitResultsRequest {
+            limit: super::MAX_UNIT_RESULTS + 1,
+            ..request
+        };
+        assert!(matches!(
+            request.validate(),
+            Err(WorkProtocolValueError::InvalidUnitResultLimit { actual: 257 })
+        ));
+
+        let request = UnitResultsRequest {
+            limit: super::MAX_UNIT_RESULTS,
+            ..request
+        };
+        assert!(request.validate().is_ok());
+        assert_eq!(super::MAX_UNIT_RESULT_PAGE_BYTES, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn unknown_unit_has_a_stable_error_code() {
+        let code: WorkErrorCode = serde_json::from_str(r#""unknown_unit""#).unwrap();
+        assert_eq!(code, WorkErrorCode::UnknownUnit);
+        assert_eq!(serde_json::to_string(&code).unwrap(), r#""unknown_unit""#);
     }
 }

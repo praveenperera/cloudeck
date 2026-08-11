@@ -1,8 +1,39 @@
 import { describe, expect, it } from 'vitest';
-import { queueOperationSchema, unitSummaryPageSchema, unitState } from './domain';
+import {
+  queueClaimControlSchema,
+  queueOperationSchema,
+  unitSummaryPageSchema,
+  unitState
+} from './domain';
 import { formatDuration, shortId } from './format';
 
 const queueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e3f';
+
+describe('queue claim control', () => {
+  it('accepts the strict open and paused modes', () => {
+    expect(queueClaimControlSchema.parse({ queue_id: queueId, claim_mode: 'open' })).toEqual({
+      queue_id: queueId,
+      claim_mode: 'open'
+    });
+    expect(queueClaimControlSchema.parse({ queue_id: queueId, claim_mode: 'paused' })).toEqual({
+      queue_id: queueId,
+      claim_mode: 'paused'
+    });
+  });
+
+  it('rejects unknown claim-control fields and modes', () => {
+    expect(
+      queueClaimControlSchema.safeParse({
+        queue_id: queueId,
+        claim_mode: 'open',
+        extra: true
+      }).success
+    ).toBe(false);
+    expect(
+      queueClaimControlSchema.safeParse({ queue_id: queueId, claim_mode: 'closed' }).success
+    ).toBe(false);
+  });
+});
 
 describe('queue operations', () => {
   it('rejects progress above the declared total', () => {

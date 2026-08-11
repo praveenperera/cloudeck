@@ -19,6 +19,7 @@ export const queueStateSchema = z.enum([
 ]);
 export const unitStateSchema = z.enum(['pending', 'leased', 'completed', 'failed', 'cancelled']);
 export const workerStateSchema = z.enum(['active', 'stale']);
+export const claimModeSchema = z.enum(['open', 'paused']);
 export const failureCategorySchema = z.enum([
   'worker_unavailable',
   'handler_failed',
@@ -80,8 +81,18 @@ export const queueControlsSchema = z
   })
   .strict();
 
+export const queueClaimControlSchema = z
+  .object({
+    queue_id: uuidV7,
+    claim_mode: claimModeSchema
+  })
+  .strict();
+
 export const operatorStatusSchema = upstreamOperatorStatusSchema
-  .extend({ max_active_leases: maximumActiveLeasesSchema })
+  .extend({
+    max_active_leases: maximumActiveLeasesSchema,
+    claim_mode: claimModeSchema
+  })
   .strict();
 
 export const queueOperationSchema = z
@@ -256,8 +267,10 @@ export type QueueState = z.infer<typeof queueStateSchema>;
 export type UnitState = z.infer<typeof unitStateSchema>;
 export type QueueSummary = z.infer<typeof queueSummarySchema>;
 export type WorkerSummary = z.infer<typeof workerSummarySchema>;
+export type ClaimMode = z.infer<typeof claimModeSchema>;
 export type OperatorStatus = z.infer<typeof operatorStatusSchema>;
 export type QueueControls = z.infer<typeof queueControlsSchema>;
+export type QueueClaimControl = z.infer<typeof queueClaimControlSchema>;
 export type QueueOperation = z.infer<typeof queueOperationSchema>;
 export type CatalogOperations = z.infer<typeof catalogOperationsSchema>;
 export type CatalogEntry = z.infer<typeof catalogEntrySchema>;

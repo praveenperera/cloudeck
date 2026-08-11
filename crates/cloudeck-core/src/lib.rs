@@ -48,14 +48,17 @@ pub use domain::{
 };
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
-    CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
-    MAX_FAILURE_REASON_BYTES, MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS, MAX_UNIT_SUMMARIES,
-    MaxActiveLeasesSetOutcome, MutationReceipt, QueueControls, QueueControlsRequest,
-    QueueSummaryRequest, RegisterWorkerRequest, RenewLeaseRequest, RenewalOutcome, RequeueOutcome,
-    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, UnitInspectionRequest,
-    UnitSummariesRequest, UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode,
-    WorkFailureReason, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse,
-    WorkProtocolValueError, WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure,
-    WorkUnitInspection, WorkUnitSummary, WorkUnitSummaryStatus, WorkerSummariesRequest,
+    CompletedUnitResult, CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
+    MAX_FAILURE_REASON_BYTES, MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS,
+    MAX_UNIT_RESULT_PAGE_BYTES, MAX_UNIT_RESULTS, MAX_UNIT_SUMMARIES, MaxActiveLeasesSetOutcome,
+    MutationReceipt, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
+    QueueClaimModeSetOutcome, QueueControls, QueueControlsRequest, QueueSummaryRequest,
+    RegisterWorkerRequest, RenewLeaseRequest, RenewalOutcome, RequeueOutcome,
+    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
+    UnitInspectionRequest, UnitResultPage, UnitResultsRequest, UnitSummariesRequest,
+    UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkFailureReason,
+    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
+    WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure, WorkUnitInspection,
+    WorkUnitSummary, WorkUnitSummaryStatus, WorkerSummariesRequest,
 };
 pub use random::RandomError;
