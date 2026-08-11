@@ -21,6 +21,7 @@ pub(crate) const CATALOG_OBJECT_NAME: &str = "deployment";
 const DEFAULT_CATALOG_PAGE_LIMIT: u16 = 50;
 const MAX_CATALOG_PAGE_LIMIT: u16 = 100;
 const MAX_QUEUE_LABEL_BYTES: usize = 80;
+const MAX_OPERATION_MESSAGE_BYTES: usize = 256;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,71 @@ pub(crate) struct CatalogPutRequest {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogGetRequest {
+    pub queue_id: WorkQueueId,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatalogOperationKind {
+    ResultExport,
+    ProviderCleanup,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum CatalogOperationUpdate {
+    Running {
+        completed_items: u32,
+        total_items: u32,
+    },
+    Completed {
+        total_items: u32,
+    },
+    Failed {
+        completed_items: u32,
+        total_items: u32,
+        message: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogOperationPutRequest {
+    pub queue_id: WorkQueueId,
+    pub kind: CatalogOperationKind,
+    pub operation: CatalogOperationUpdate,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum CatalogOperation {
+    Running {
+        completed_items: u32,
+        total_items: u32,
+        updated_at_unix_seconds: i64,
+    },
+    Completed {
+        total_items: u32,
+        updated_at_unix_seconds: i64,
+    },
+    Failed {
+        completed_items: u32,
+        total_items: u32,
+        message: String,
+        updated_at_unix_seconds: i64,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogOperations {
+    result_export: Option<CatalogOperation>,
+    provider_cleanup: Option<CatalogOperation>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogEntry {
@@ -42,6 +108,7 @@ struct CatalogEntry {
     pub label: Option<String>,
     pub registered_at_unix_seconds: i64,
     pub updated_at_unix_seconds: i64,
+    pub operations: CatalogOperations,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,8 +137,12 @@ impl DurableObject for QueueCatalogDurableObject {
                 self.ensure(&mut request, now).await
             }
             "/put" if authority == GatewayAuthority::Operator => self.put(&mut request, now).await,
+            "/get" if authority == GatewayAuthority::Operator => self.get(&mut request).await,
+            "/operation" if authority == GatewayAuthority::Operator => {
+                self.put_operation(&mut request, now).await
+            }
             "/list" if authority == GatewayAuthority::Operator => self.list(&request),
-            "/ensure" | "/put" | "/list" => route_error(
+            "/ensure" | "/put" | "/get" | "/operation" | "/list" => route_error(
                 401,
                 "unauthorized",
                 "queue catalog needs the correct authority",
@@ -96,6 +167,44 @@ impl QueueCatalogDurableObject {
                 now.into(),
                 now.into(),
             ]),
+        )?;
+        respond_entry(&sql, &request.queue_id)
+    }
+
+    async fn get(&self, request: &mut Request) -> Result<Response> {
+        let Some(request) = read_json::<CatalogGetRequest>(request).await else {
+            return route_error(400, "invalid_request", "queue catalog body is not valid");
+        };
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        respond_entry(&sql, &request.queue_id)
+    }
+
+    async fn put_operation(&self, request: &mut Request, now: i64) -> Result<Response> {
+        let Some(request) = read_json::<CatalogOperationPutRequest>(request).await else {
+            return route_error(400, "invalid_request", "queue operation body is not valid");
+        };
+        let operation = match CatalogOperation::from_update(request.operation, now) {
+            Ok(operation) => operation,
+            Err(message) => return route_error(400, "invalid_request", message),
+        };
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let mut operations = operations_for_queue(&sql, &request.queue_id)?;
+        match request.kind {
+            CatalogOperationKind::ResultExport => operations.result_export = Some(operation),
+            CatalogOperationKind::ProviderCleanup => operations.provider_cleanup = Some(operation),
+        }
+        let operations = serde_json::to_string(&operations)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        sql.exec(
+            "INSERT INTO queue_operations (queue_id, operations) VALUES (?, ?) \
+             ON CONFLICT(queue_id) DO UPDATE SET operations = excluded.operations",
+            Some(vec![request.queue_id.as_str().into(), operations.into()]),
+        )?;
+        sql.exec(
+            "UPDATE queues SET updated_at = ? WHERE queue_id = ?",
+            Some(vec![now.into(), request.queue_id.as_str().into()]),
         )?;
         respond_entry(&sql, &request.queue_id)
     }
@@ -132,16 +241,11 @@ impl QueueCatalogDurableObject {
             Err(message) => return route_error(400, "invalid_request", message),
         };
         let sql = self.state.storage().sql();
-        if !schema_present(&sql)? {
-            return Response::from_json(&CatalogPage {
-                queues: Vec::new(),
-                next_before_queue_id: None,
-            });
-        }
+        create_schema(&sql)?;
         let mut bindings = Vec::new();
         let filter = if let Some(before) = before {
             bindings.push(before.as_str().into());
-            "WHERE queue_id < ?"
+            "WHERE q.queue_id < ?"
         } else {
             ""
         };
@@ -149,8 +253,10 @@ impl QueueCatalogDurableObject {
         let rows = sql
             .exec(
                 &format!(
-                    "SELECT queue_id, label, registered_at, updated_at FROM queues \
-                     {filter} ORDER BY queue_id DESC LIMIT ?"
+                    "SELECT q.queue_id, q.label, q.registered_at, q.updated_at, \
+                     COALESCE(o.operations, '{{}}') AS operations FROM queues q \
+                     LEFT JOIN queue_operations o ON o.queue_id = q.queue_id \
+                     {filter} ORDER BY q.queue_id DESC LIMIT ?"
                 ),
                 Some(bindings),
             )?
@@ -180,24 +286,20 @@ fn create_schema(sql: &SqlStorage) -> Result<()> {
          updated_at INTEGER NOT NULL)",
         None,
     )?;
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS queue_operations (\
+         queue_id TEXT PRIMARY KEY, operations TEXT NOT NULL)",
+        None,
+    )?;
     Ok(())
-}
-
-fn schema_present(sql: &SqlStorage) -> Result<bool> {
-    let rows = sql
-        .exec(
-            "SELECT COUNT(*) AS count FROM sqlite_master \
-             WHERE type = 'table' AND name = 'queues'",
-            None,
-        )?
-        .to_array::<CountDto>()?;
-    Ok(rows.first().is_some_and(|row| row.count > 0))
 }
 
 fn respond_entry(sql: &SqlStorage, queue_id: &WorkQueueId) -> Result<Response> {
     let entry = sql
         .exec(
-            "SELECT queue_id, label, registered_at, updated_at FROM queues WHERE queue_id = ?",
+            "SELECT q.queue_id, q.label, q.registered_at, q.updated_at, \
+             COALESCE(o.operations, '{}') AS operations FROM queues q \
+             LEFT JOIN queue_operations o ON o.queue_id = q.queue_id WHERE q.queue_id = ?",
             Some(vec![queue_id.as_str().into()]),
         )?
         .to_array::<CatalogEntryDto>()?
@@ -206,6 +308,78 @@ fn respond_entry(sql: &SqlStorage, queue_id: &WorkQueueId) -> Result<Response> {
         .ok_or_else(|| worker::Error::RustError("queue catalog write disappeared".to_owned()))?
         .into_entry()?;
     Response::from_json(&entry)
+}
+
+fn operations_for_queue(sql: &SqlStorage, queue_id: &WorkQueueId) -> Result<CatalogOperations> {
+    let operations = sql
+        .exec(
+            "SELECT COALESCE(o.operations, '{}') AS operations FROM queues q \
+             LEFT JOIN queue_operations o ON o.queue_id = q.queue_id WHERE q.queue_id = ?",
+            Some(vec![queue_id.as_str().into()]),
+        )?
+        .to_array::<CatalogOperationsDto>()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| worker::Error::RustError("queue catalog entry is missing".to_owned()))?;
+    serde_json::from_str(&operations.operations)
+        .map_err(|_| worker::Error::RustError("stored queue operations are invalid".to_owned()))
+}
+
+impl CatalogOperation {
+    fn from_update(
+        update: CatalogOperationUpdate,
+        now: i64,
+    ) -> std::result::Result<Self, &'static str> {
+        match update {
+            CatalogOperationUpdate::Running {
+                completed_items,
+                total_items,
+            } if valid_progress(completed_items, total_items) => Ok(Self::Running {
+                completed_items,
+                total_items,
+                updated_at_unix_seconds: now,
+            }),
+            CatalogOperationUpdate::Completed { total_items } if total_items > 0 => {
+                Ok(Self::Completed {
+                    total_items,
+                    updated_at_unix_seconds: now,
+                })
+            }
+            CatalogOperationUpdate::Failed {
+                completed_items,
+                total_items,
+                message,
+            } if valid_progress(completed_items, total_items) => {
+                let message = normalize_operation_message(message)?;
+                Ok(Self::Failed {
+                    completed_items,
+                    total_items,
+                    message,
+                    updated_at_unix_seconds: now,
+                })
+            }
+            _ => Err(
+                "operation progress must have a positive total and completed items at or below the total",
+            ),
+        }
+    }
+}
+
+fn valid_progress(completed_items: u32, total_items: u32) -> bool {
+    total_items > 0 && completed_items <= total_items
+}
+
+fn normalize_operation_message(message: String) -> std::result::Result<String, &'static str> {
+    let message = message.trim().to_owned();
+    if message.is_empty()
+        || message.len() > MAX_OPERATION_MESSAGE_BYTES
+        || message.chars().any(char::is_control)
+    {
+        return Err(
+            "operation failure message must contain 1 to 256 UTF-8 bytes without control characters",
+        );
+    }
+    Ok(message)
 }
 
 async fn read_json<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Option<T> {
@@ -270,6 +444,7 @@ struct CatalogEntryDto {
     label: Option<String>,
     registered_at: i64,
     updated_at: i64,
+    operations: String,
 }
 
 impl CatalogEntryDto {
@@ -281,18 +456,24 @@ impl CatalogEntryDto {
             label: self.label,
             registered_at_unix_seconds: self.registered_at,
             updated_at_unix_seconds: self.updated_at,
+            operations: serde_json::from_str(&self.operations).map_err(|_| {
+                worker::Error::RustError("stored queue operations are invalid".into())
+            })?,
         })
     }
 }
 
 #[derive(Deserialize)]
-struct CountDto {
-    count: u64,
+struct CatalogOperationsDto {
+    operations: String,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_QUEUE_LABEL_BYTES, normalize_label};
+    use super::{
+        CatalogOperation, CatalogOperationUpdate, MAX_OPERATION_MESSAGE_BYTES,
+        MAX_QUEUE_LABEL_BYTES, normalize_label,
+    };
 
     #[test]
     fn queue_labels_are_trimmed_and_bounded() {
@@ -304,5 +485,34 @@ mod tests {
         assert!(normalize_label(Some("x".repeat(MAX_QUEUE_LABEL_BYTES + 1))).is_err());
         assert!(normalize_label(Some("bad\nlabel".into())).is_err());
         assert_eq!(normalize_label(None).unwrap(), None);
+    }
+
+    #[test]
+    fn operation_progress_rejects_impossible_counts_and_messages() {
+        assert!(
+            CatalogOperation::from_update(
+                CatalogOperationUpdate::Running {
+                    completed_items: 5,
+                    total_items: 4
+                },
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            CatalogOperation::from_update(CatalogOperationUpdate::Completed { total_items: 0 }, 10)
+                .is_err()
+        );
+        assert!(
+            CatalogOperation::from_update(
+                CatalogOperationUpdate::Failed {
+                    completed_items: 1,
+                    total_items: 2,
+                    message: "x".repeat(MAX_OPERATION_MESSAGE_BYTES + 1),
+                },
+                10
+            )
+            .is_err()
+        );
     }
 }

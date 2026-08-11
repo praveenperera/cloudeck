@@ -13,12 +13,14 @@
   import { v7 as uuidv7 } from 'uuid';
   import { ApiFailure, apiRequest } from '$lib/api';
   import {
+    catalogEntrySchema,
     maxActiveLeasesSetOutcomeSchema,
     mutationReceiptSchema,
     operatorStatusSchema,
     requeueOutcomeSchema,
     unitInspectionSchema,
     unitSummaryPageSchema,
+    type CatalogEntry,
     type OperatorStatus,
     type QueueState,
     type UnitInspection,
@@ -55,6 +57,7 @@
   import { Separator } from '$lib/components/ui/separator';
   import * as Sheet from '$lib/components/ui/sheet';
   import { Skeleton } from '$lib/components/ui/skeleton';
+  import QueueOperations from '$lib/components/queue-operations.svelte';
   import * as Table from '$lib/components/ui/table';
 
   const queueId = page.params.queueId as string;
@@ -63,6 +66,7 @@
   const pendingKey = `cloudeck:pending-mutation:${queueId}`;
 
   let status = $state<OperatorStatus | null>(null);
+  let catalogEntry = $state<CatalogEntry | null>(null);
   let units = $state<UnitSummaryPage | null>(null);
   let selected = $state<string[]>([]);
   let filters = $state<UnitState[]>([]);
@@ -156,6 +160,14 @@
     }
   }
 
+  async function loadCatalogEntry(): Promise<void> {
+    try {
+      catalogEntry = await apiRequest(`/api/queues/${queueId}`, catalogEntrySchema);
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Queue operation status is not available.';
+    }
+  }
+
   async function loadUnits(): Promise<void> {
     unitsLoading = true;
     const query = new SvelteURLSearchParams({ limit: String(pageSize) });
@@ -175,7 +187,7 @@
 
   async function refresh(): Promise<void> {
     refreshing = true;
-    await Promise.all([loadStatus(), loadUnits()]);
+    await Promise.all([loadStatus(), loadCatalogEntry(), loadUnits()]);
     refreshing = false;
   }
 
@@ -319,7 +331,9 @@
       sessionStorage.removeItem(pendingKey);
     }
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void loadStatus();
+      if (document.visibilityState === 'visible') {
+        void Promise.all([loadStatus(), loadCatalogEntry()]);
+      }
     }, 2_000);
     return () => window.clearInterval(timer);
   });
@@ -508,6 +522,24 @@
         </Table.Root>
       </Card.Content>
     </Card.Root>
+
+    {#if catalogEntry}
+      <Card.Root class="mb-6">
+        <Card.Header>
+          <Card.Title>Post-processing</Card.Title>
+          <Card.Description
+            >Result export and GPU cleanup reported by the controller</Card.Description
+          >
+        </Card.Header>
+        <Card.Content>
+          {#if catalogEntry.operations.result_export || catalogEntry.operations.provider_cleanup}
+            <QueueOperations operations={catalogEntry.operations} />
+          {:else}
+            <p class="text-muted-foreground text-sm">No post-processing operation was reported.</p>
+          {/if}
+        </Card.Content>
+      </Card.Root>
+    {/if}
   {/if}
 
   <Card.Root>

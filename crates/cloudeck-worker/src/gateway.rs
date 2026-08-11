@@ -23,7 +23,9 @@ use crate::{
         GatewayAuthority, OPERATOR_TOKEN_BINDING, bearer_credential, requires_operator,
     },
     catalog_object::{
-        CATALOG_NAMESPACE_BINDING, CATALOG_OBJECT_NAME, CatalogEnsureRequest, CatalogPutRequest,
+        CATALOG_NAMESPACE_BINDING, CATALOG_OBJECT_NAME, CatalogEnsureRequest, CatalogGetRequest,
+        CatalogOperationKind, CatalogOperationPutRequest, CatalogOperationUpdate,
+        CatalogPutRequest,
     },
     wire::{QueueInitializationRequest, Readiness, RouteError},
 };
@@ -45,10 +47,19 @@ const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
 
 /// Routes one inbound request
 pub async fn route(request: Request, env: Env) -> Result<Response> {
-    if request.method() == Method::Put
-        && let Some(queue_id) = catalog_queue_id(&request)
-    {
-        return put_catalog_entry(request, &env, queue_id).await;
+    if let Some(route) = catalog_route(&request) {
+        match (request.method(), route) {
+            (Method::Get, CatalogRoute::Entry(queue_id)) => {
+                return get_catalog_entry(request, &env, queue_id).await;
+            }
+            (Method::Put, CatalogRoute::Entry(queue_id)) => {
+                return put_catalog_entry(request, &env, queue_id).await;
+            }
+            (Method::Put, CatalogRoute::Operation(queue_id, kind)) => {
+                return put_catalog_operation(request, &env, queue_id, kind).await;
+            }
+            _ => return route_error(404, "not_found", "unknown route"),
+        }
     }
     match (request.method(), request.path().as_str()) {
         (Method::Get, "/v1/ready") => readiness(&env),
@@ -165,6 +176,33 @@ struct CatalogLabelRequest {
     label: Option<String>,
 }
 
+enum CatalogRoute {
+    Entry(WorkQueueId),
+    Operation(WorkQueueId, CatalogOperationKind),
+}
+
+/// Returns one registered queue and its external operation state
+async fn get_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue catalog needs the operator token",
+        );
+    }
+    let body = serde_json::to_string(&CatalogGetRequest { queue_id })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let stub = catalog_stub(env)?;
+    forward(&stub, "/get", GatewayAuthority::Operator, None, Some(body)).await
+}
+
 /// Registers an existing queue and writes its optional dashboard label
 async fn put_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -> Result<Response> {
     let authorities = match authorities(env) {
@@ -208,6 +246,64 @@ async fn put_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -
     .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let stub = catalog_stub(env)?;
     forward(&stub, "/put", GatewayAuthority::Operator, None, Some(body)).await
+}
+
+/// Records export or provider-cleanup progress for one queue
+async fn put_catalog_operation(
+    request: Request,
+    env: &Env,
+    queue_id: WorkQueueId,
+    kind: CatalogOperationKind,
+) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue operation updates need the operator token",
+        );
+    }
+    let status_stub = queue_stub(env, &queue_id)?;
+    let status = forward(
+        &status_stub,
+        "/status",
+        GatewayAuthority::Operator,
+        None,
+        None,
+    )
+    .await?;
+    if status.status_code() >= 300 {
+        return Ok(status);
+    }
+    let mut request = request;
+    let body = match read_body(&mut request, RequestBodyLimit::Catalog).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(operation) = serde_json::from_str::<CatalogOperationUpdate>(&body) else {
+        return route_error(400, "invalid_request", "queue operation body is not valid");
+    };
+    let body = serde_json::to_string(&CatalogOperationPutRequest {
+        queue_id,
+        kind,
+        operation,
+    })
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let stub = catalog_stub(env)?;
+    forward(
+        &stub,
+        "/operation",
+        GatewayAuthority::Operator,
+        None,
+        Some(body),
+    )
+    .await
 }
 
 async fn ensure_catalog_entry(env: &Env, queue_id: &WorkQueueId) -> Result<()> {
@@ -450,8 +546,22 @@ fn query_queue_id(request: &Request) -> Option<WorkQueueId> {
         .ok()
 }
 
-fn catalog_queue_id(request: &Request) -> Option<WorkQueueId> {
-    request.path().strip_prefix("/v1/queues/")?.parse().ok()
+fn catalog_route(request: &Request) -> Option<CatalogRoute> {
+    let path = request.path();
+    let mut segments = path.strip_prefix("/v1/queues/")?.split('/');
+    let queue_id = segments.next()?.parse().ok()?;
+    match (segments.next(), segments.next(), segments.next()) {
+        (None, None, None) => Some(CatalogRoute::Entry(queue_id)),
+        (Some("operations"), Some("result_export"), None) => Some(CatalogRoute::Operation(
+            queue_id,
+            CatalogOperationKind::ResultExport,
+        )),
+        (Some("operations"), Some("provider_cleanup"), None) => Some(CatalogRoute::Operation(
+            queue_id,
+            CatalogOperationKind::ProviderCleanup,
+        )),
+        _ => None,
+    }
 }
 
 /// Reads a bounded request body, answering oversized bodies as a route failure

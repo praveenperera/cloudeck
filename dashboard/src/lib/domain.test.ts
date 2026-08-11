@@ -1,8 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { unitSummaryPageSchema, unitState } from './domain';
+import { queueOperationSchema, unitSummaryPageSchema, unitState } from './domain';
 import { formatDuration, shortId } from './format';
 
 const queueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e3f';
+
+describe('queue operations', () => {
+  it('rejects progress above the declared total', () => {
+    const parsed = queueOperationSchema.safeParse({
+      state: 'running',
+      completed_items: 9,
+      total_items: 8,
+      updated_at_unix_seconds: 1_700_000_000
+    });
+
+    expect(parsed.success).toBe(false);
+  });
+});
 
 describe('work unit summaries', () => {
   it('keeps state-specific failure data', () => {

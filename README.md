@@ -181,7 +181,9 @@ The queue transitions are plain synchronous functions over a storage trait, so
 | `GET /v1/ready` | none | deployment configuration check |
 | `POST /v1/queues` | admin | create one queue |
 | `GET /v1/queues` | operator | list registered queues |
+| `GET /v1/queues/{queue_id}` | operator | read one queue catalog entry and its external operations |
 | `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
+| `PUT /v1/queues/{queue_id}/operations/{kind}` | operator | report result-export or provider-cleanup progress |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
 | `POST /v1/work` | worker or operator, per action | protocol v1 actions |
 | `POST /v1/work/handshake` | worker | capability negotiation |

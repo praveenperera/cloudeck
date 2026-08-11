@@ -84,12 +84,78 @@ export const operatorStatusSchema = upstreamOperatorStatusSchema
   .extend({ max_active_leases: maximumActiveLeasesSchema })
   .strict();
 
+export const queueOperationSchema = z
+  .discriminatedUnion('state', [
+    z
+      .object({
+        state: z.literal('running'),
+        completed_items: count,
+        total_items: count.positive(),
+        updated_at_unix_seconds: unixSeconds
+      })
+      .strict(),
+    z
+      .object({
+        state: z.literal('completed'),
+        total_items: count.positive(),
+        updated_at_unix_seconds: unixSeconds
+      })
+      .strict(),
+    z
+      .object({
+        state: z.literal('failed'),
+        completed_items: count,
+        total_items: count.positive(),
+        message: z.string().min(1).max(256),
+        updated_at_unix_seconds: unixSeconds
+      })
+      .strict()
+  ])
+  .superRefine((operation, context) => {
+    if (operation.state !== 'completed' && operation.completed_items > operation.total_items) {
+      context.addIssue({ code: 'custom', message: 'Completed items cannot exceed total items.' });
+    }
+  });
+
+export const queueOperationUpdateSchema = z
+  .discriminatedUnion('state', [
+    z
+      .object({
+        state: z.literal('running'),
+        completed_items: count,
+        total_items: count.positive()
+      })
+      .strict(),
+    z.object({ state: z.literal('completed'), total_items: count.positive() }).strict(),
+    z
+      .object({
+        state: z.literal('failed'),
+        completed_items: count,
+        total_items: count.positive(),
+        message: z.string().min(1).max(256)
+      })
+      .strict()
+  ])
+  .superRefine((operation, context) => {
+    if (operation.state !== 'completed' && operation.completed_items > operation.total_items) {
+      context.addIssue({ code: 'custom', message: 'Completed items cannot exceed total items.' });
+    }
+  });
+
+export const catalogOperationsSchema = z
+  .object({
+    result_export: queueOperationSchema.nullable(),
+    provider_cleanup: queueOperationSchema.nullable()
+  })
+  .strict();
+
 export const catalogEntrySchema = z
   .object({
     queue_id: uuidV7,
     label: z.string().min(1).max(80).nullable(),
     registered_at_unix_seconds: unixSeconds,
-    updated_at_unix_seconds: unixSeconds
+    updated_at_unix_seconds: unixSeconds,
+    operations: catalogOperationsSchema
   })
   .strict();
 
@@ -185,6 +251,8 @@ export type QueueSummary = z.infer<typeof queueSummarySchema>;
 export type WorkerSummary = z.infer<typeof workerSummarySchema>;
 export type OperatorStatus = z.infer<typeof operatorStatusSchema>;
 export type QueueControls = z.infer<typeof queueControlsSchema>;
+export type QueueOperation = z.infer<typeof queueOperationSchema>;
+export type CatalogOperations = z.infer<typeof catalogOperationsSchema>;
 export type CatalogEntry = z.infer<typeof catalogEntrySchema>;
 export type CatalogPage = z.infer<typeof catalogPageSchema>;
 export type UnitSummary = z.infer<typeof unitSummarySchema>;

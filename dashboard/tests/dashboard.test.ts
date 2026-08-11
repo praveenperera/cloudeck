@@ -50,6 +50,22 @@ const units = {
   next_after_ordinal: null
 };
 
+const catalogEntry = {
+  queue_id: queueId,
+  label: 'Nightly export',
+  registered_at_unix_seconds: now,
+  updated_at_unix_seconds: now,
+  operations: {
+    result_export: {
+      state: 'running',
+      completed_items: 708,
+      total_items: 2_250,
+      updated_at_unix_seconds: now
+    },
+    provider_cleanup: null
+  }
+};
+
 async function mockApi(
   page: Page,
   mutation?: (route: Route) => Promise<void>,
@@ -61,17 +77,14 @@ async function mockApi(
     if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
       await route.fulfill({
         json: {
-          queues: [
-            {
-              queue_id: queueId,
-              label: 'Nightly export',
-              registered_at_unix_seconds: now,
-              updated_at_unix_seconds: now
-            }
-          ],
+          queues: [catalogEntry],
           next_before_queue_id: null
         }
       });
+      return;
+    }
+    if (url.pathname === `/api/queues/${queueId}` && route.request().method() === 'GET') {
+      await route.fulfill({ json: catalogEntry });
       return;
     }
     if (url.pathname.endsWith('/status')) {
@@ -102,6 +115,8 @@ test('shows registered queue health', async ({ page }) => {
   await expect(page.getByText('Nightly export')).toBeVisible();
   await expect(page.getByText('48 completed')).toBeVisible();
   await expect(page.getByText('4.5/s')).toBeVisible();
+  await expect(page.getByText('Result export')).toBeVisible();
+  await expect(page.getByText('708 processed')).toBeVisible();
 });
 
 test('selects and requeues a failed unit', async ({ page }) => {

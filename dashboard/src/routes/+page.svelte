@@ -29,6 +29,7 @@
   import { Input } from '$lib/components/ui/input';
   import { Progress } from '$lib/components/ui/progress';
   import { Skeleton } from '$lib/components/ui/skeleton';
+  import QueueOperations from '$lib/components/queue-operations.svelte';
 
   let catalog = $state<CatalogPage | null>(null);
   let statuses = $state<Record<string, OperatorStatus>>({});
@@ -275,6 +276,9 @@
                   <dd class="mt-0.5 font-medium">{formatDuration(status.summary.eta_seconds)}</dd>
                 </div>
               </dl>
+              <div class="mt-5">
+                <QueueOperations operations={queue.operations} />
+              </div>
             {:else}
               <Alert variant="destructive">
                 <AlertTitle>Status is not available</AlertTitle>
