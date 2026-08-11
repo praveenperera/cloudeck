@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from typing import Any
@@ -90,6 +91,28 @@ def _launch_dependencies(body: dict[str, Any]) -> tuple[Any, Any, list[Any]]:
     return worker_image, app, [*allowed_secrets, bootstrap_secret]
 
 
+def _ensure_worker(value: dict[str, Any]) -> dict[str, Any]:
+    image, app, secrets = _launch_dependencies(value)
+    return _controller(_runtime(value)).ensure_worker(
+        value,
+        image=image,
+        app=app,
+        secrets=secrets,
+    )
+
+
+def _inspect_worker(value: dict[str, Any]) -> dict[str, Any]:
+    return _controller(_runtime(value)).inspect_worker(value)
+
+
+def _terminate_worker(value: dict[str, Any]) -> dict[str, Any]:
+    return _controller("sandbox").terminate_worker(value)
+
+
+def _prove_absence(value: dict[str, Any]) -> dict[str, Any]:
+    return _controller(_runtime(value)).prove_absence(value)
+
+
 @APP.function(
     image=ADAPTER_IMAGE,
     secrets=[modal.Secret.from_name(ADAPTER_TOKEN_SECRET)],
@@ -119,13 +142,7 @@ def api() -> FastAPI:
     ) -> dict[str, Any]:
         value = await body(request, authorization)
         try:
-            image, app, secrets = _launch_dependencies(value)
-            return _controller(_runtime(value)).ensure_worker(
-                value,
-                image=image,
-                app=app,
-                secrets=secrets,
-            )
+            return await asyncio.to_thread(_ensure_worker, value)
         except SubmissionUncertain as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         except ProviderConflict as error:
@@ -138,7 +155,7 @@ def api() -> FastAPI:
     ) -> dict[str, Any]:
         value = await body(request, authorization)
         try:
-            return _controller(_runtime(value)).inspect_worker(value)
+            return await asyncio.to_thread(_inspect_worker, value)
         except ProviderConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -149,7 +166,7 @@ def api() -> FastAPI:
     ) -> dict[str, Any]:
         value = await body(request, authorization)
         try:
-            return _controller("sandbox").terminate_worker(value)
+            return await asyncio.to_thread(_terminate_worker, value)
         except ProviderConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -160,7 +177,7 @@ def api() -> FastAPI:
     ) -> dict[str, Any]:
         value = await body(request, authorization)
         try:
-            return _controller(_runtime(value)).prove_absence(value)
+            return await asyncio.to_thread(_prove_absence, value)
         except ProviderConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
