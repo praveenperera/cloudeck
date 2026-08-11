@@ -608,7 +608,7 @@ pub struct QueueRequest {
     pub result_policy: ResultPolicy,
     /// Absolute queue deadline as Unix time in whole seconds
     pub deadline_unix_seconds: i64,
-    /// Authoritative queue-level active lease limit
+    /// Initial queue-level active lease limit
     pub max_active_leases: MaximumActiveLeases,
     /// Capability identity a worker must present before it claims work
     ///

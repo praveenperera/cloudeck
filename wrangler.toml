@@ -8,9 +8,13 @@ command = "worker-build crates/cloudeck-worker --release --out-dir ../../build"
 [durable_objects]
 bindings = [
   { name = "QUEUES", class_name = "QueueDurableObject" },
+  { name = "QUEUE_CATALOG", class_name = "QueueCatalogDurableObject" },
 ]
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["QueueDurableObject"]
 
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["QueueCatalogDurableObject"]

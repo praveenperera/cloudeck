@@ -131,9 +131,12 @@ pub const fn requires_operator(action: &WorkAction) -> bool {
     matches!(
         action,
         WorkAction::WorkerSummaries(_)
+            | WorkAction::QueueControls(_)
+            | WorkAction::UnitSummaries(_)
             | WorkAction::UnitInspection(_)
             | WorkAction::Cancel(_)
             | WorkAction::Requeue(_)
+            | WorkAction::SetMaxActiveLeases(_)
     )
 }
 

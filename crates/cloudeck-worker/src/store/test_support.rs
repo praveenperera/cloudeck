@@ -10,7 +10,8 @@ use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitStat
 
 use super::{
     LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, WorkerAdmissionRow, WorkerRow,
+    StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow,
+    WorkerRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -75,6 +76,45 @@ impl QueueStore for MemoryQueueStore {
 
     fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError> {
         Ok(self.ordered_units().iter().map(UnitStats::from).collect())
+    }
+
+    fn unit_summary_page(
+        &self,
+        states: Option<&[WorkUnitState]>,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<UnitSummaryRow>, StoreError> {
+        self.ordered_units()
+            .into_iter()
+            .filter(|unit| after_ordinal.is_none_or(|after| unit.ordinal > after))
+            .filter(|unit| states.is_none_or(|states| states.contains(&unit.state)))
+            .take(usize::from(limit) + 1)
+            .map(|unit| {
+                let active_lease = unit
+                    .active_lease_id
+                    .and_then(|lease_id| self.leases.get(&lease_id))
+                    .filter(|lease| lease.status == LeaseStatus::Active)
+                    .map(|lease| UnitSummaryLeaseRow {
+                        lease_id: lease.lease_id,
+                        worker_id: lease.worker_id.clone(),
+                        progress_completed: lease.progress_completed,
+                        rate_per_second: lease.rate_per_second,
+                    });
+
+                Ok(UnitSummaryRow {
+                    unit_id: unit.unit_id,
+                    ordinal: unit.ordinal,
+                    state: unit.state,
+                    attempt_count: unit.attempt_count,
+                    progress_total: unit.progress_total,
+                    result_digest: unit.result_digest,
+                    failure_category: unit.failure_category,
+                    failure_reason: unit.failure_reason,
+                    updated_at: unit.updated_at,
+                    active_lease,
+                })
+            })
+            .collect()
     }
 
     fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError> {

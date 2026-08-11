@@ -22,15 +22,22 @@ use crate::{
         ADMIN_TOKEN_BINDING, AUTHORITY_HEADER, AuthorityError, DeploymentAuthorities,
         GatewayAuthority, OPERATOR_TOKEN_BINDING, bearer_credential, requires_operator,
     },
+    catalog_object::{
+        CATALOG_NAMESPACE_BINDING, CATALOG_OBJECT_NAME, CatalogEnsureRequest, CatalogPutRequest,
+    },
     wire::{QueueInitializationRequest, Readiness, RouteError},
 };
 
 /// Durable Object namespace binding that holds one object for each queue
 pub const QUEUE_NAMESPACE_BINDING: &str = "QUEUES";
-/// Maximum bytes accepted in one HTTP request body
+/// Maximum bytes accepted in one general HTTP request body
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes accepted in one queue-creation request body
+pub const MAX_QUEUE_CREATION_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bytes accepted in one capability handshake body
 pub const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+/// Maximum bytes accepted when an operator labels a catalog entry
+pub const MAX_CATALOG_REQUEST_BYTES: usize = 1024;
 
 const AUTHORIZATION_HEADER: &str = "authorization";
 /// Internal origin for requests the gateway sends to a Durable Object
@@ -38,8 +45,14 @@ const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
 
 /// Routes one inbound request
 pub async fn route(request: Request, env: Env) -> Result<Response> {
+    if request.method() == Method::Put
+        && let Some(queue_id) = catalog_queue_id(&request)
+    {
+        return put_catalog_entry(request, &env, queue_id).await;
+    }
     match (request.method(), request.path().as_str()) {
         (Method::Get, "/v1/ready") => readiness(&env),
+        (Method::Get, "/v1/queues") => list_catalog(request, &env).await,
         (Method::Post, "/v1/queues") => initialize_queue(request, &env).await,
         (Method::Get, "/v1/status") => queue_status(request, &env).await,
         (Method::Post, "/v1/work") => work(request, &env).await,
@@ -81,7 +94,7 @@ async fn initialize_queue(request: Request, env: &Env) -> Result<Response> {
             "queue initialization needs the admin token",
         );
     }
-    let body = match read_body(&mut request).await {
+    let body = match read_body(&mut request, RequestBodyLimit::QueueCreation).await {
         Ok(body) => body,
         Err(response) => return response,
     };
@@ -105,8 +118,111 @@ async fn initialize_queue(request: Request, env: &Env) -> Result<Response> {
         );
     }
 
-    let stub = queue_stub(env, &initialization.request.queue_id)?;
-    forward(&stub, "/init", GatewayAuthority::Admin, None, Some(body)).await
+    let queue_id = initialization.request.queue_id.clone();
+    let stub = queue_stub(env, &queue_id)?;
+    let response = forward(&stub, "/init", GatewayAuthority::Admin, None, Some(body)).await?;
+    if response.status_code() >= 300 {
+        return Ok(response);
+    }
+    if ensure_catalog_entry(env, &queue_id).await.is_err() {
+        return route_error(
+            503,
+            "state_unavailable",
+            "queue was initialized but its catalog entry is not yet available; retry safely",
+        );
+    }
+    Ok(response)
+}
+
+/// Returns a bounded page of deployment queue catalog entries
+async fn list_catalog(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue catalog needs the operator token",
+        );
+    }
+    let query = request
+        .url()
+        .ok()
+        .and_then(|url| url.query().map(ToOwned::to_owned));
+    let path = query.map_or_else(|| "/list".to_owned(), |query| format!("/list?{query}"));
+    let stub = catalog_stub(env)?;
+    forward(&stub, &path, GatewayAuthority::Operator, None, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogLabelRequest {
+    label: Option<String>,
+}
+
+/// Registers an existing queue and writes its optional dashboard label
+async fn put_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue catalog needs the operator token",
+        );
+    }
+    let status_stub = queue_stub(env, &queue_id)?;
+    let status = forward(
+        &status_stub,
+        "/status",
+        GatewayAuthority::Operator,
+        None,
+        None,
+    )
+    .await?;
+    if status.status_code() >= 300 {
+        return Ok(status);
+    }
+    let mut request = request;
+    let body = match read_body(&mut request, RequestBodyLimit::Catalog).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(label) = serde_json::from_str::<CatalogLabelRequest>(&body) else {
+        return route_error(400, "invalid_request", "queue catalog body is not valid");
+    };
+    let body = serde_json::to_string(&CatalogPutRequest {
+        queue_id,
+        label: label.label,
+    })
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let stub = catalog_stub(env)?;
+    forward(&stub, "/put", GatewayAuthority::Operator, None, Some(body)).await
+}
+
+async fn ensure_catalog_entry(env: &Env, queue_id: &WorkQueueId) -> Result<()> {
+    let body = serde_json::to_string(&CatalogEnsureRequest {
+        queue_id: queue_id.clone(),
+    })
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let stub = catalog_stub(env)?;
+    let response = forward(&stub, "/ensure", GatewayAuthority::Admin, None, Some(body)).await?;
+    if response.status_code() >= 300 {
+        return Err(worker::Error::RustError(
+            "queue catalog rejected registration".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns queue status, in operator or worker detail
@@ -293,6 +409,11 @@ fn queue_stub(env: &Env, queue_id: &WorkQueueId) -> Result<Stub> {
         .get_by_name(queue_id.as_str())
 }
 
+fn catalog_stub(env: &Env) -> Result<Stub> {
+    env.durable_object(CATALOG_NAMESPACE_BINDING)?
+        .get_by_name(CATALOG_OBJECT_NAME)
+}
+
 /// Loads the two deployment authorities from their secret bindings
 fn authorities(env: &Env) -> std::result::Result<DeploymentAuthorities, AuthorityError> {
     let admin = secret(env, ADMIN_TOKEN_BINDING)?;
@@ -329,9 +450,16 @@ fn query_queue_id(request: &Request) -> Option<WorkQueueId> {
         .ok()
 }
 
+fn catalog_queue_id(request: &Request) -> Option<WorkQueueId> {
+    request.path().strip_prefix("/v1/queues/")?.parse().ok()
+}
+
 /// Reads a bounded request body, answering oversized bodies as a route failure
-async fn read_body(request: &mut Request) -> std::result::Result<String, Result<Response>> {
-    if declared_length(request).is_some_and(|length| length > MAX_REQUEST_BYTES) {
+async fn read_body(
+    request: &mut Request,
+    limit: RequestBodyLimit,
+) -> std::result::Result<String, Result<Response>> {
+    if exceeds_body_limit(declared_length(request), limit.maximum()) {
         return Err(route_error(
             413,
             "request_too_large",
@@ -342,7 +470,7 @@ async fn read_body(request: &mut Request) -> std::result::Result<String, Result<
         .text()
         .await
         .map_err(|_| route_error(400, "invalid_request", "request body is not UTF-8"))?;
-    if body.len() > MAX_REQUEST_BYTES {
+    if exceeds_body_limit(Some(body.len()), limit.maximum()) {
         return Err(route_error(
             413,
             "request_too_large",
@@ -395,6 +523,25 @@ fn declared_length(request: &Request) -> Option<usize> {
         .ok()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestBodyLimit {
+    QueueCreation,
+    Catalog,
+}
+
+impl RequestBodyLimit {
+    const fn maximum(self) -> usize {
+        match self {
+            Self::QueueCreation => MAX_QUEUE_CREATION_REQUEST_BYTES,
+            Self::Catalog => MAX_CATALOG_REQUEST_BYTES,
+        }
+    }
+}
+
+const fn exceeds_body_limit(length: Option<usize>, maximum: usize) -> bool {
+    matches!(length, Some(length) if length > maximum)
+}
+
 /// Returns the queue an action addresses
 #[must_use]
 pub const fn action_queue_id(action: &WorkAction) -> &WorkQueueId {
@@ -407,9 +554,12 @@ pub const fn action_queue_id(action: &WorkAction) -> &WorkQueueId {
         WorkAction::Heartbeat(request) => &request.queue_id,
         WorkAction::QueueSummary(request) => &request.queue_id,
         WorkAction::WorkerSummaries(request) => &request.queue_id,
+        WorkAction::QueueControls(request) => &request.queue_id,
+        WorkAction::UnitSummaries(request) => &request.queue_id,
         WorkAction::UnitInspection(request) => &request.queue_id,
         WorkAction::Cancel(request) => &request.queue_id,
         WorkAction::Requeue(request) => &request.queue_id,
+        WorkAction::SetMaxActiveLeases(request) => &request.queue_id,
     }
 }
 
@@ -463,4 +613,32 @@ pub fn handshake_error_with_message(
         retryable,
     }));
     Response::from_json(&response).map(|response| response.with_status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, RequestBodyLimit, exceeds_body_limit,
+    };
+
+    #[test]
+    fn queue_creation_accepts_the_exact_eight_mib_boundary() {
+        let maximum = RequestBodyLimit::QueueCreation.maximum();
+
+        assert_eq!(maximum, MAX_QUEUE_CREATION_REQUEST_BYTES);
+        assert!(!exceeds_body_limit(Some(maximum), maximum));
+        assert!(exceeds_body_limit(Some(maximum + 1), maximum));
+    }
+
+    #[test]
+    fn general_requests_keep_the_two_mib_boundary() {
+        assert!(!exceeds_body_limit(
+            Some(MAX_REQUEST_BYTES),
+            MAX_REQUEST_BYTES
+        ));
+        assert!(exceeds_body_limit(
+            Some(MAX_REQUEST_BYTES + 1),
+            MAX_REQUEST_BYTES
+        ));
+    }
 }

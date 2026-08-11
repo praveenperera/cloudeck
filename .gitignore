@@ -2,4 +2,10 @@
 /target/
 /.wrangler/
 .dev.vars
-
+/dashboard/.svelte-kit/
+/dashboard/.wrangler/
+/dashboard/build/
+/dashboard/node_modules/
+/dashboard/playwright-report/
+/dashboard/test-results/
+/dashboard/worker-configuration.d.ts

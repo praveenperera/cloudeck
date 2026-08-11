@@ -141,7 +141,10 @@ impl QueueDurableObject {
         authority: GatewayAuthority,
         now: i64,
     ) -> Result<Response> {
-        let mut store = self.open();
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
             Err(error) => return route_failure(&error),
@@ -174,7 +177,10 @@ impl QueueDurableObject {
             return protocol_error(400, WorkErrorCode::InvalidRequest, false);
         };
 
-        let mut store = self.open();
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return protocol_failure(&error),
+        };
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
             Err(error) => return protocol_failure(&error),
@@ -221,7 +227,10 @@ impl QueueDurableObject {
             return handshake_error(400, WorkErrorCode::UnsupportedVersion, false);
         }
 
-        let mut store = self.open();
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return handshake_failure(&error),
+        };
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
             Err(error) => return handshake_failure(&error),
@@ -245,7 +254,7 @@ impl QueueDurableObject {
 
     /// Applies expiry and deadline policy, returning the next alarm instant
     fn reap(&self, now: i64) -> std::result::Result<Option<i64>, ServiceError> {
-        let mut store = self.open();
+        let mut store = self.open_existing()?;
         // an object whose schema was never created holds no queue and no lease,
         // so the alarm has nothing to reap and nothing to reschedule
         if store.queue()?.is_none() {
@@ -259,6 +268,13 @@ impl QueueDurableObject {
     /// Binds this object's storage without creating anything in it
     fn open(&self) -> SqliteQueueStore {
         SqliteQueueStore::open(self.state.storage().sql())
+    }
+
+    /// Opens storage and adds current tables only when the object already owns a queue
+    fn open_existing(&self) -> std::result::Result<SqliteQueueStore, ServiceError> {
+        let mut store = self.open();
+        store.migrate_existing_schema()?;
+        Ok(store)
     }
 
     /// Keeps the object's single alarm aligned with the next durable deadline

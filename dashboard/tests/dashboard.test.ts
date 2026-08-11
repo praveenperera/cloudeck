@@ -1,0 +1,159 @@
+import { expect, test, type Page, type Route } from '@playwright/test';
+
+const queueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e3f';
+const now = 1_700_000_000;
+
+const status = {
+  max_active_leases: 12,
+  summary: {
+    queue_id: queueId,
+    state: 'active',
+    total_units: 100,
+    pending_units: 44,
+    leased_units: 6,
+    completed_units: 48,
+    failed_units: 2,
+    cancelled_units: 0,
+    reschedule_count: 1,
+    attempt_count: 57,
+    active_workers: 1,
+    stale_workers: 0,
+    aggregate_rate: 4.5,
+    eta_seconds: 12
+  },
+  workers: [
+    {
+      worker_id: 'worker-1',
+      state: 'active',
+      last_seen_unix_seconds: now,
+      active_unit_id: 'unit-running',
+      active_lease_id: 'a'.repeat(32),
+      progress: { completed_units: 4, total_units: 10, rate: 1.25 }
+    }
+  ]
+};
+
+const units = {
+  queue_id: queueId,
+  units: [
+    {
+      unit_id: 'unit-failed',
+      ordinal: 1,
+      attempt_count: 2,
+      updated_at_unix_seconds: now,
+      status: {
+        state: 'failed',
+        failure: { category: 'handler_failed', reason: 'process exited' }
+      }
+    }
+  ],
+  next_after_ordinal: null
+};
+
+async function mockApi(
+  page: Page,
+  mutation?: (route: Route) => Promise<void>,
+  leaseLimitMutation?: (route: Route) => Promise<void>,
+  statusValue = status
+): Promise<void> {
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
+      await route.fulfill({
+        json: {
+          queues: [
+            {
+              queue_id: queueId,
+              label: 'Nightly export',
+              registered_at_unix_seconds: now,
+              updated_at_unix_seconds: now
+            }
+          ],
+          next_before_queue_id: null
+        }
+      });
+      return;
+    }
+    if (url.pathname.endsWith('/status')) {
+      await route.fulfill({ json: statusValue });
+      return;
+    }
+    if (url.pathname.endsWith('/units')) {
+      await route.fulfill({ json: units });
+      return;
+    }
+    if (url.pathname.endsWith('/requeue') && mutation) {
+      await mutation(route);
+      return;
+    }
+    if (url.pathname.endsWith('/max-active-leases') && leaseLimitMutation) {
+      await leaseLimitMutation(route);
+      return;
+    }
+    await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
+  });
+}
+
+test('shows registered queue health', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/');
+
+  await expect(page.getByRole('heading', { name: 'CloudDeck queues' })).toBeVisible();
+  await expect(page.getByText('Nightly export')).toBeVisible();
+  await expect(page.getByText('48 completed')).toBeVisible();
+  await expect(page.getByText('4.5/s')).toBeVisible();
+});
+
+test('selects and requeues a failed unit', async ({ page }) => {
+  let requestBody: unknown;
+  await mockApi(page, async (route) => {
+    requestBody = route.request().postDataJSON();
+    await route.fulfill({
+      json: { mutation_id: (requestBody as { mutation_id: string }).mutation_id, requeued_units: 1 }
+    });
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await expect(page.getByText('Work units', { exact: true })).toBeVisible();
+  await page.getByRole('checkbox', { name: 'Select unit-failed' }).click();
+  await page.getByRole('button', { name: 'Requeue selected' }).click();
+
+  await expect.poll(() => requestBody).not.toBeUndefined();
+  expect(requestBody).toMatchObject({ unit_ids: ['unit-failed'] });
+  expect((requestBody as { mutation_id: string }).mutation_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  );
+});
+
+test('changes the active lease limit for a running queue', async ({ page }) => {
+  const currentStatus = { ...status, max_active_leases: 4 };
+  let requestBody: unknown;
+  await mockApi(
+    page,
+    undefined,
+    async (route) => {
+      requestBody = route.request().postDataJSON();
+      currentStatus.max_active_leases = 8;
+      await route.fulfill({
+        json: {
+          mutation_id: (requestBody as { mutation_id: string }).mutation_id,
+          max_active_leases: 8
+        }
+      });
+    },
+    currentStatus
+  );
+  await page.goto(`/queues/${queueId}`);
+
+  await page.getByRole('button', { name: 'Lease limit: 4' }).click();
+  await expect(page.getByText('A lower limit does not stop current leases.')).toBeVisible();
+  await page.getByLabel('Maximum active leases').fill('8');
+  await page.getByRole('button', { name: 'Save limit' }).click();
+
+  await expect.poll(() => requestBody).not.toBeUndefined();
+  expect(requestBody).toMatchObject({ max_active_leases: 8 });
+  expect((requestBody as { mutation_id: string }).mutation_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  );
+  await expect(page.getByRole('button', { name: 'Lease limit: 8' })).toBeVisible();
+});

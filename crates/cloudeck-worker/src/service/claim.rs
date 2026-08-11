@@ -25,7 +25,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         }
         if queue.state != QueueState::Active
             || queue.request.deadline_unix_seconds <= self.now
-            || self.store.active_lease_count()? >= u64::from(queue.request.max_active_leases.get())
+            || self.store.active_lease_count()? >= u64::from(queue.controls.max_active_leases.get())
         {
             return Ok(empty_claim(mutation_id));
         }

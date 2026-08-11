@@ -10,11 +10,28 @@ test:
 wasm:
     worker-build crates/cloudeck-worker --release --out-dir ../../build
 
-check: fmt clippy test wasm
+dashboard-install:
+    pnpm --dir dashboard install
+
+dashboard-check:
+    pnpm --dir dashboard check
+    pnpm --dir dashboard lint
+    pnpm --dir dashboard test:unit
+    pnpm --dir dashboard build
+
+dashboard-test:
+    pnpm --dir dashboard test:e2e
+
+dashboard:
+    pnpm --dir dashboard dev
+
+check: fmt clippy test wasm dashboard-check
 
 dev:
-    npx wrangler dev
+    npx wrangler@4.120.1 dev
+
+dev-all:
+    cd dashboard && pnpm exec concurrently --kill-others-on-fail --names api,ui "cd .. && npx wrangler@4.120.1 dev" "pnpm dev"
 
 deploy:
-    npx wrangler deploy
-
+    npx wrangler@4.120.1 deploy

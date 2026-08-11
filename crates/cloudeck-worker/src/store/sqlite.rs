@@ -9,15 +9,16 @@
 use std::{cell::Cell, num::NonZeroU64};
 
 use cloudeck_core::{
-    CapabilityDigest, LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId,
+    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueRequest, WorkUnitEvent,
+    WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
 
 use super::{
-    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, WorkerAdmissionRow, WorkerRow,
+    LeaseRow, LeaseStatus, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow, QueueRow,
+    QueueStore, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow,
+    WorkerAdmissionRow, WorkerRow,
 };
 use crate::service::{
     failure_category_label, parse_failure_category, parse_queue_state, parse_unit_state,
@@ -75,6 +76,16 @@ impl SqliteQueueStore {
             self.execute(statement, None)?;
         }
         self.schema.set(Schema::Present);
+        Ok(())
+    }
+
+    /// Adds current tables to an initialized queue without materializing an unknown object
+    pub fn migrate_existing_schema(&mut self) -> Result<(), StoreError> {
+        if !self.schema_present()? {
+            return Ok(());
+        }
+
+        self.execute(QUEUE_CONTROLS_SCHEMA, None)?;
         Ok(())
     }
 
@@ -152,8 +163,10 @@ impl SqliteQueueStore {
 impl QueueStore for SqliteQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
         self.query_one::<QueueDto>(
-            "SELECT queue_id, request_digest, request, state, credential_hash, created_at, \
-             updated_at FROM queue WHERE singleton = 0",
+            "SELECT q.queue_id, q.request_digest, q.request, q.state, q.credential_hash, \
+             q.created_at, q.updated_at, c.max_active_leases \
+             FROM queue AS q LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
+             WHERE q.singleton = 0",
             None,
         )?
         .map(QueueDto::into_row)
@@ -174,6 +187,12 @@ impl QueueStore for SqliteQueueStore {
                 queue.credential_hash.to_hex().into(),
                 queue.created_at.into(),
                 queue.updated_at.into(),
+            ]),
+        )?;
+        self.write(
+            "INSERT OR REPLACE INTO queue_controls (singleton, max_active_leases) VALUES (0, ?)",
+            Some(vec![
+                i64::from(queue.controls.max_active_leases.get()).into(),
             ]),
         )
     }
@@ -204,6 +223,47 @@ impl QueueStore for SqliteQueueStore {
         )?
         .into_iter()
         .map(UnitStatsDto::into_stats)
+        .collect()
+    }
+
+    fn unit_summary_page(
+        &self,
+        states: Option<&[WorkUnitState]>,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<UnitSummaryRow>, StoreError> {
+        let mut predicates = Vec::new();
+        let mut bindings = Vec::new();
+        if let Some(after_ordinal) = after_ordinal {
+            predicates.push("u.ordinal > ?".to_owned());
+            bindings.push(integer(after_ordinal)?);
+        }
+        if let Some(states) = states {
+            predicates.push(format!(
+                "u.state IN ({})",
+                vec!["?"; states.len()].join(", ")
+            ));
+            bindings.extend(states.iter().map(|state| unit_state_label(*state).into()));
+        }
+        let filter = if predicates.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", predicates.join(" AND "))
+        };
+        bindings.push(integer(u64::from(limit) + 1)?);
+        self.query::<UnitSummaryDto>(
+            &format!(
+                "SELECT u.unit_id, u.ordinal, u.state, u.attempt_count, u.progress_total, \
+                 u.result_digest, u.failure_category, u.failure_reason, u.updated_at, \
+                 l.lease_id, l.worker_id, l.progress_completed, l.rate_per_second \
+                 FROM units AS u LEFT JOIN leases AS l \
+                 ON l.lease_id = u.active_lease_id AND l.status = 'active' \
+                 {filter} ORDER BY u.ordinal ASC LIMIT ?"
+            ),
+            Some(bindings),
+        )?
+        .into_iter()
+        .map(UnitSummaryDto::into_row)
         .collect()
     }
 
@@ -527,6 +587,7 @@ const SCHEMA: &[&str] = &[
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )",
+    QUEUE_CONTROLS_SCHEMA,
     "CREATE TABLE IF NOT EXISTS units (
         unit_id TEXT PRIMARY KEY,
         ordinal INTEGER NOT NULL UNIQUE,
@@ -599,6 +660,11 @@ const SCHEMA: &[&str] = &[
         ON worker_admissions (expires_at)",
 ];
 
+const QUEUE_CONTROLS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS queue_controls (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    max_active_leases INTEGER NOT NULL
+)";
+
 fn text(value: Option<String>) -> SqlStorageValue {
     value.map_or(SqlStorageValue::Null, SqlStorageValue::String)
 }
@@ -624,15 +690,21 @@ struct QueueDto {
     credential_hash: String,
     created_at: i64,
     updated_at: i64,
+    max_active_leases: Option<u32>,
 }
 
 impl QueueDto {
     fn into_row(self) -> Result<QueueRow, StoreError> {
+        let request: QueueRequest = serde_json::from_str(&self.request)
+            .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?;
+        let max_active_leases =
+            active_lease_limit(request.max_active_leases, self.max_active_leases)?;
+
         Ok(QueueRow {
             queue_id: parse(&self.queue_id, "queue id")?,
             request_digest: parse(&self.request_digest, "queue request digest")?,
-            request: serde_json::from_str(&self.request)
-                .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?,
+            request,
+            controls: QueueControlRow { max_active_leases },
             state: parse_queue_state(&self.state)?,
             credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
                 .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
@@ -640,6 +712,16 @@ impl QueueDto {
             updated_at: self.updated_at,
         })
     }
+}
+
+fn active_lease_limit(
+    initial: MaximumActiveLeases,
+    stored: Option<u32>,
+) -> Result<MaximumActiveLeases, StoreError> {
+    stored.map_or(Ok(initial), |value| {
+        MaximumActiveLeases::new(value)
+            .map_err(|_| StoreError::Corrupt("stored active lease limit is not valid"))
+    })
 }
 
 #[derive(Deserialize)]
@@ -691,6 +773,65 @@ struct UnitStatsDto {
     attempt_count: u64,
     progress_total: Option<u64>,
     active_lease_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UnitSummaryDto {
+    unit_id: String,
+    ordinal: u64,
+    state: String,
+    attempt_count: u64,
+    progress_total: Option<u64>,
+    result_digest: Option<String>,
+    failure_category: Option<String>,
+    failure_reason: Option<String>,
+    updated_at: i64,
+    lease_id: Option<String>,
+    worker_id: Option<String>,
+    progress_completed: Option<u64>,
+    rate_per_second: Option<f64>,
+}
+
+impl UnitSummaryDto {
+    fn into_row(self) -> Result<UnitSummaryRow, StoreError> {
+        let active_lease = match (
+            self.lease_id.as_deref(),
+            self.worker_id.as_deref(),
+            self.progress_completed,
+        ) {
+            (Some(lease_id), Some(worker_id), Some(progress_completed)) => {
+                Some(UnitSummaryLeaseRow {
+                    lease_id: parse(lease_id, "active lease id")?,
+                    worker_id: parse(worker_id, "active worker id")?,
+                    progress_completed,
+                    rate_per_second: self.rate_per_second,
+                })
+            }
+            (None, None, None) => None,
+            _ => {
+                return Err(StoreError::Corrupt(
+                    "active unit summary lease is incomplete",
+                ));
+            }
+        };
+
+        Ok(UnitSummaryRow {
+            unit_id: parse(&self.unit_id, "unit id")?,
+            ordinal: self.ordinal,
+            state: parse_unit_state(&self.state)?,
+            attempt_count: self.attempt_count,
+            progress_total: self.progress_total.and_then(NonZeroU64::new),
+            result_digest: parse_optional(self.result_digest.as_deref(), "result digest")?,
+            failure_category: self
+                .failure_category
+                .as_deref()
+                .map(parse_failure_category)
+                .transpose()?,
+            failure_reason: self.failure_reason,
+            updated_at: self.updated_at,
+            active_lease,
+        })
+    }
 }
 
 impl UnitStatsDto {
@@ -859,4 +1000,20 @@ fn parse_optional<T: std::str::FromStr>(
     field: &'static str,
 ) -> Result<Option<T>, StoreError> {
     value.map(|value| parse(value, field)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use cloudeck_core::MaximumActiveLeases;
+
+    use super::active_lease_limit;
+
+    #[test]
+    fn a_legacy_queue_without_controls_uses_its_creation_limit() {
+        let initial = MaximumActiveLeases::new(4).unwrap();
+
+        assert_eq!(active_lease_limit(initial, None).unwrap(), initial);
+        assert_eq!(active_lease_limit(initial, Some(8)).unwrap().get(), 8);
+        assert!(active_lease_limit(initial, Some(0)).is_err());
+    }
 }

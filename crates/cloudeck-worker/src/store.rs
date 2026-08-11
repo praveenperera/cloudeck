@@ -13,13 +13,20 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    CapabilityDigest, LeaseId, MutationId, QueueRequest, QueueState, RequestDigest,
-    WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId,
+    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueRequest, QueueState,
+    RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId,
+    WorkUnitState, WorkerCredentialHash, WorkerId,
 };
 use thiserror::Error;
 
-/// Durable queue identity, immutable request, and current lifecycle
+/// Mutable controls that govern new queue work
+#[derive(Debug, Clone, Copy)]
+pub struct QueueControlRow {
+    /// Upper bound for simultaneous active leases
+    pub max_active_leases: MaximumActiveLeases,
+}
+
+/// Durable queue identity, immutable request, mutable controls, and lifecycle
 #[derive(Debug, Clone)]
 pub struct QueueRow {
     /// Canonical queue identity that also names the Durable Object
@@ -28,6 +35,8 @@ pub struct QueueRow {
     pub request_digest: RequestDigest,
     /// Immutable queue policy
     pub request: QueueRequest,
+    /// Current operator-controlled queue settings
+    pub controls: QueueControlRow,
     /// Current aggregate lifecycle
     pub state: QueueState,
     /// SHA-256 verifier for the queue-scoped worker credential
@@ -86,6 +95,44 @@ pub struct UnitStats {
     pub progress_total: Option<NonZeroU64>,
     /// Lease that currently owns the unit
     pub active_lease_id: Option<LeaseId>,
+}
+
+/// Active lease data joined into one unit-summary row
+#[derive(Debug, Clone)]
+pub struct UnitSummaryLeaseRow {
+    /// Active lease identity
+    pub lease_id: LeaseId,
+    /// Worker holding the lease
+    pub worker_id: WorkerId,
+    /// Latest completed progress units
+    pub progress_completed: u64,
+    /// Latest observed progress rate
+    pub rate_per_second: Option<f64>,
+}
+
+/// Lean unit projection used by the paginated operator view
+#[derive(Debug, Clone)]
+pub struct UnitSummaryRow {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Zero-based manifest position
+    pub ordinal: u64,
+    /// Current durable lifecycle
+    pub state: WorkUnitState,
+    /// Number of issued leases
+    pub attempt_count: u64,
+    /// Declared progress total
+    pub progress_total: Option<NonZeroU64>,
+    /// Accepted result identity
+    pub result_digest: Option<WorkPayloadDigest>,
+    /// Latest failure category
+    pub failure_category: Option<WorkFailureCategory>,
+    /// Latest sanitized failure reason
+    pub failure_reason: Option<String>,
+    /// Latest durable change time
+    pub updated_at: i64,
+    /// Active lease data, only for a leased unit
+    pub active_lease: Option<UnitSummaryLeaseRow>,
 }
 
 impl From<&UnitRow> for UnitStats {
@@ -194,6 +241,8 @@ pub enum MutationOperation {
     Cancel,
     /// Operator requeue
     Requeue,
+    /// Operator active-lease limit update
+    SetMaxActiveLeases,
 }
 
 impl MutationOperation {
@@ -206,6 +255,7 @@ impl MutationOperation {
             Self::Fail => "fail",
             Self::Cancel => "cancel",
             Self::Requeue => "requeue",
+            Self::SetMaxActiveLeases => "set_max_active_leases",
         }
     }
 
@@ -217,6 +267,7 @@ impl MutationOperation {
             "fail" => Ok(Self::Fail),
             "cancel" => Ok(Self::Cancel),
             "requeue" => Ok(Self::Requeue),
+            "set_max_active_leases" => Ok(Self::SetMaxActiveLeases),
             _ => Err(StoreError::Corrupt("unknown mutation operation")),
         }
     }
@@ -340,6 +391,14 @@ pub trait QueueStore {
 
     /// Returns the aggregate projection of every unit, in manifest order
     fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError>;
+
+    /// Returns at most `limit + 1` filtered unit-summary rows in manifest order
+    fn unit_summary_page(
+        &self,
+        states: Option<&[WorkUnitState]>,
+        after_ordinal: Option<u64>,
+        limit: u16,
+    ) -> Result<Vec<UnitSummaryRow>, StoreError>;
 
     /// Returns every unit in one state, in manifest order
     fn units_in_state(&self, state: WorkUnitState) -> Result<Vec<UnitRow>, StoreError>;

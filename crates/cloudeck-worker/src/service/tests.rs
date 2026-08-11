@@ -9,10 +9,11 @@ use cloudeck_core::{
     ProgressUnitLabel, ProtocolVersions, QueueRequest, QueueState, RegisterWorkerRequest,
     RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy,
     ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions,
-    UnitInspectionRequest, WorkAction, WorkAssignment, WorkFailureCategory, WorkFailureReason,
-    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult,
-    WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerId,
-    WorkerState, WorkloadCapabilities, WorkloadFamily, WorkloadRevision, capability_digest,
+    SetMaxActiveLeasesRequest, UnitInspectionRequest, UnitSummariesRequest, WorkAction,
+    WorkAssignment, WorkFailureCategory, WorkFailureReason, WorkHandshakeRequest,
+    WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult, WorkResultBody, WorkUnitId,
+    WorkUnitSpec, WorkUnitState, WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerState,
+    WorkloadCapabilities, WorkloadFamily, WorkloadRevision, capability_digest,
 };
 use serde_json::json;
 
@@ -246,6 +247,14 @@ fn fail(
     })
 }
 
+fn set_max_active_leases(seed: u8, value: u32) -> WorkAction {
+    WorkAction::SetMaxActiveLeases(SetMaxActiveLeasesRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(seed),
+        max_active_leases: MaximumActiveLeases::new(value).unwrap(),
+    })
+}
+
 #[test]
 fn initialization_is_idempotent_and_binds_the_credential_verifier() {
     let units = units(2);
@@ -261,12 +270,25 @@ fn initialization_is_idempotent_and_binds_the_credential_verifier() {
     let created = QueueService::new(&mut store, NOW)
         .initialize(&initialization)
         .unwrap();
+    QueueService::new(&mut store, NOW + 1)
+        .execute(set_max_active_leases(10, 4), QueueAuthority::Operator)
+        .unwrap();
     let repeated = QueueService::new(&mut store, NOW)
         .initialize(&initialization)
         .unwrap();
 
     assert_eq!(created, QueueReservation::Created);
     assert_eq!(repeated, QueueReservation::Existing);
+    assert_eq!(
+        store
+            .queue()
+            .unwrap()
+            .unwrap()
+            .controls
+            .max_active_leases
+            .get(),
+        4
+    );
     assert!(
         QueueService::new(&mut store, NOW)
             .verify_worker_credential(&credential)
@@ -688,6 +710,97 @@ fn claims_stop_at_the_active_lease_ceiling_and_when_the_queue_ends() {
 
     let assignment = harness.store.active_leases().unwrap();
     assert_eq!(assignment.len(), 1);
+}
+
+#[test]
+fn active_lease_limit_scales_up_and_drains_down_without_revocation() {
+    let mut harness = Harness::with_request(units(5), |request| {
+        request.max_active_leases = MaximumActiveLeases::new(2).unwrap();
+    });
+    let first = harness.claim("worker-a", 1).unwrap();
+    let second = harness.claim("worker-b", 2).unwrap();
+    assert!(harness.claim("worker-c", 3).is_none());
+
+    let raised = harness.execute(set_max_active_leases(10, 3)).unwrap();
+    assert!(matches!(
+        raised,
+        WorkResult::MaxActiveLeasesSet(outcome) if outcome.max_active_leases.get() == 3
+    ));
+    let third = harness.claim("worker-c", 4).unwrap();
+
+    harness.execute(set_max_active_leases(11, 1)).unwrap();
+    assert_eq!(harness.store.active_lease_count().unwrap(), 3);
+    assert!(harness.claim("worker-d", 5).is_none());
+
+    harness
+        .execute(complete(&first, "worker-a", 12, "first"))
+        .unwrap();
+    harness
+        .execute(complete(&second, "worker-b", 13, "second"))
+        .unwrap();
+    assert!(harness.claim("worker-d", 6).is_none());
+
+    harness
+        .execute(complete(&third, "worker-c", 14, "third"))
+        .unwrap();
+    assert!(harness.claim("worker-d", 7).is_some());
+}
+
+#[test]
+fn lease_limit_updates_replay_without_overwriting_a_later_value() {
+    let mut harness = Harness::new(2);
+    harness.execute(set_max_active_leases(10, 4)).unwrap();
+    harness.execute(set_max_active_leases(11, 5)).unwrap();
+
+    let replay = harness.execute(set_max_active_leases(10, 4)).unwrap();
+    assert!(matches!(
+        replay,
+        WorkResult::MaxActiveLeasesSet(outcome) if outcome.max_active_leases.get() == 4
+    ));
+    assert_eq!(
+        harness
+            .service()
+            .queue_controls()
+            .unwrap()
+            .max_active_leases
+            .get(),
+        5
+    );
+    assert!(matches!(
+        harness.execute(set_max_active_leases(10, 6)),
+        Err(ServiceError::MutationConflict)
+    ));
+}
+
+#[test]
+fn lease_limit_updates_accept_failed_queues_and_reject_closed_queues() {
+    let mut failed = Harness::with_request(units(1), |request| {
+        request.retry_policy = RetryPolicy::new(1, true, true).unwrap();
+    });
+    let assignment = failed.claim("worker-a", 1).unwrap();
+    failed
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+    assert_eq!(failed.queue_state(), QueueState::Failed);
+    assert!(failed.execute(set_max_active_leases(10, 4)).is_ok());
+
+    let mut completed = Harness::new(1);
+    completed.execute(set_max_active_leases(20, 4)).unwrap();
+    let assignment = completed.claim("worker-a", 21).unwrap();
+    completed
+        .execute(complete(&assignment, "worker-a", 22, "done"))
+        .unwrap();
+    assert_eq!(completed.queue_state(), QueueState::Completed);
+    assert!(matches!(
+        completed.execute(set_max_active_leases(23, 5)),
+        Err(ServiceError::QueueClosed)
+    ));
+    assert!(completed.execute(set_max_active_leases(20, 4)).is_ok());
 }
 
 #[test]
@@ -1172,6 +1285,43 @@ fn unit_inspection_pages_the_append_only_event_history() {
 }
 
 #[test]
+fn unit_inspection_preserves_the_exact_retained_result_bytes() {
+    let body = r#"{ "z": 1, "a": [ true, false ] }"#;
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.result_policy = ResultPolicy::RetainJson {
+            max_bytes: ResultSizeLimit::new(1024).unwrap(),
+        };
+    });
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    let retained: WorkResultBody = serde_json::from_str(body).unwrap();
+    harness
+        .execute(WorkAction::Complete(CompleteLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(2),
+            result_digest: retained.digest().unwrap(),
+            result: Some(retained),
+        }))
+        .unwrap();
+
+    let inspection = harness
+        .service()
+        .inspect_unit(&UnitInspectionRequest {
+            queue_id: queue_id(),
+            unit_id: unit_id(0),
+            after_event_sequence: 0,
+            event_limit: 10,
+        })
+        .unwrap();
+    let result = inspection.result.as_ref().expect("result is retained");
+
+    assert_eq!(result.raw_json(), body);
+    assert_eq!(Some(result.digest().unwrap()), inspection.result_digest);
+
+    let encoded = serde_json::to_string(&inspection).unwrap();
+    assert!(encoded.contains(r#""result":{ "z": 1, "a": [ true, false ] }"#));
+}
+
+#[test]
 fn unit_inspection_rejects_an_out_of_range_event_page() {
     let mut harness = Harness::new(1);
     let inspect = |harness: &mut Harness, after, limit| {
@@ -1256,6 +1406,81 @@ fn worker_summaries_report_freshness_and_the_lease_each_worker_holds() {
     assert_eq!(summaries[0].active_lease_id, Some(assignment.lease_id));
     assert_eq!(summaries[1].worker_id, worker("worker-b"));
     assert_eq!(summaries[1].active_lease_id, None);
+}
+
+#[test]
+fn unit_summaries_filter_and_page_state_specific_rows() {
+    let mut harness = Harness::with_request(units(3), |request| {
+        request.retry_policy = RetryPolicy::new(1, true, true).unwrap();
+    });
+    let failed = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(WorkAction::Fail(FailLeaseRequest {
+            lease: lease_identity(&failed, "worker-a"),
+            mutation_id: mutation(2),
+            category: WorkFailureCategory::HandlerFailed,
+            reason: WorkFailureReason::new("handler exited").unwrap(),
+        }))
+        .unwrap();
+    let leased = harness.claim("worker-a", 3).unwrap();
+    let first = harness
+        .service()
+        .unit_summaries(&UnitSummariesRequest {
+            queue_id: queue_id(),
+            states: Some(vec![WorkUnitState::Failed, WorkUnitState::Pending]),
+            after_ordinal: None,
+            limit: 1,
+        })
+        .unwrap();
+
+    assert_eq!(first.units.len(), 1);
+    assert_eq!(first.units[0].unit_id, failed.unit_id);
+    assert!(matches!(
+        &first.units[0].status,
+        WorkUnitSummaryStatus::Failed { failure }
+            if failure.category == WorkFailureCategory::HandlerFailed
+    ));
+    assert_eq!(first.next_after_ordinal, Some(0));
+
+    let leased_page = harness
+        .service()
+        .unit_summaries(&UnitSummariesRequest {
+            queue_id: queue_id(),
+            states: Some(vec![WorkUnitState::Leased]),
+            after_ordinal: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(matches!(
+        &leased_page.units[0].status,
+        WorkUnitSummaryStatus::Leased { lease_id, .. } if *lease_id == leased.lease_id
+    ));
+}
+
+#[test]
+fn unit_summaries_reject_invalid_limits_filters_and_cursors() {
+    let mut harness = Harness::new(1);
+    let summarize = |harness: &mut Harness, states, after_ordinal, limit| {
+        harness.service().unit_summaries(&UnitSummariesRequest {
+            queue_id: queue_id(),
+            states,
+            after_ordinal,
+            limit,
+        })
+    };
+
+    assert!(summarize(&mut harness, None, None, 0).is_err());
+    assert!(summarize(&mut harness, Some(Vec::new()), None, 10).is_err());
+    assert!(
+        summarize(
+            &mut harness,
+            Some(vec![WorkUnitState::Pending, WorkUnitState::Pending]),
+            None,
+            10
+        )
+        .is_err()
+    );
+    assert!(summarize(&mut harness, None, Some(MAX_SAFE_COUNT + 1), 10).is_err());
 }
 
 #[test]

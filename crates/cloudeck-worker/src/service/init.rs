@@ -3,7 +3,7 @@
 use cloudeck_core::{QueueRequest, QueueState, WorkUnitSpec, WorkUnitState, WorkerCredentialHash};
 
 use super::{MAX_SAFE_COUNT, QueueService, ServiceError};
-use crate::store::{NewUnitEvent, QueueRow, QueueStore, UnitEventKind, UnitRow};
+use crate::store::{NewUnitEvent, QueueControlRow, QueueRow, QueueStore, UnitEventKind, UnitRow};
 
 /// Longest accepted distance between the observation time and a queue deadline
 ///
@@ -88,6 +88,9 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             queue_id: request.queue_id.clone(),
             request_digest,
             request: request.clone(),
+            controls: QueueControlRow {
+                max_active_leases: request.max_active_leases,
+            },
             state: QueueState::Active,
             credential_hash: *credential_hash,
             created_at: self.now,

@@ -13,7 +13,7 @@ replay, the event audit, and lease expiry.
 ```
                     ┌──────────────────────────────────────┐
                     │  Worker gateway (stateless)          │
-  HTTP request ────▶│  routes, 2 MiB body limit,           │
+  HTTP request ────▶│  routes, route-specific body limits │
                     │  admin + operator secret checks      │
                     └──────────────┬───────────────────────┘
                                    │ forwards the exact request bytes
@@ -26,6 +26,11 @@ replay, the event audit, and lease expiry.
                     │    unit events                       │
                     │  worker credential verifier          │
                     │  one alarm for the next deadline     │
+                    └──────────────────────────────────────┘
+
+                    ┌──────────────────────────────────────┐
+                    │ QueueCatalogDurableObject            │
+                    │ initialized queue ids + labels       │
                     └──────────────────────────────────────┘
 ```
 
@@ -51,12 +56,12 @@ reaps as well, so an expired lease is recovered even if an alarm is late. If an
 alarm handler fails, it schedules a retry 30 seconds later.
 
 **Mutation replay.** Every mutating action carries a caller-supplied UUIDv7
-`mutation_id`. For `renew`, `complete`, `fail`, `cancel`, and `requeue` the
-object stores the operation, a digest of the exact request content, and the
-outcome, so a repeated delivery returns the stored outcome instead of applying
-the change twice. The same id with different content is rejected with
-`mutation_conflict`. `claim` replays through its issued lease instead of a
-stored record.
+`mutation_id`. For `renew`, `complete`, `fail`, `cancel`, `requeue`, and
+`set_max_active_leases`, the object stores the operation, a digest of the exact
+request content, and the outcome. A repeated delivery returns the stored
+outcome instead of applying the change twice. The same id with different
+content is rejected with `mutation_conflict`. `claim` replays through its issued
+lease instead of a stored record.
 
 ## Deployment
 
@@ -101,11 +106,16 @@ uploading.
 [durable_objects]
 bindings = [
   { name = "QUEUES", class_name = "QueueDurableObject" },
+  { name = "QUEUE_CATALOG", class_name = "QueueCatalogDurableObject" },
 ]
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["QueueDurableObject"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["QueueCatalogDurableObject"]
 ```
 
 The `v1` migration creates `QueueDurableObject` as a SQLite-backed class on the
@@ -113,6 +123,10 @@ first deploy. Keep the entry in place for every later deploy and do not change
 its tag or move the class name to `new_classes`; the storage backend of an
 existing class cannot be changed. Add a new `[[migrations]]` entry with a new
 tag only when a future change needs one.
+
+The `v2` migration adds the deployment-wide queue catalog. New queue creation
+registers the queue automatically. Use `PUT /v1/queues/{queue_id}` once for an
+existing queue that was created before this migration.
 
 Capability admission adds an application SQL table, not a Durable Object class
 migration. Deploy this CloudDeck version before you create a capability-bound
@@ -127,7 +141,10 @@ just fmt         # cargo fmt --all -- --check
 just clippy      # cargo clippy --workspace --all-targets --all-features -- -D warnings
 just test        # cargo test --workspace --all-targets --all-features
 just wasm        # worker-build only
-just dev         # npx wrangler dev
+just dev         # npx wrangler@4.120.1 dev
+just dashboard-install # install dashboard packages
+just dashboard   # dashboard only on http://127.0.0.1:5173
+just dev-all     # API and dashboard together
 ```
 
 `wrangler dev` reads secrets from `.dev.vars` in the repository root. The file
@@ -136,7 +153,20 @@ is git-ignored. Create it with two lines:
 ```
 CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
 CLOUDECK_OPERATOR_TOKEN=<a different value>
+CLOUDECK_API_BASE_URL=http://127.0.0.1:8787
 ```
+
+Copy `.dev.vars.example` to `.dev.vars` and replace both token values. The
+SvelteKit dashboard reads the operator token only on its server. It does not
+send the token to the browser. The development server binds to loopback, so the
+local console needs no separate sign-in. Before you deploy the dashboard to a
+shared host, put it behind Cloudflare Access or an equivalent identity proxy.
+
+The dashboard shows all registered queues, queue health, workers, unit pages,
+and unit event details. It also supports the active lease limit, queue
+cancellation, and failed-unit requeue. Status polling pauses while the browser
+tab is hidden, and the last successful data stays visible when a later request
+fails.
 
 The queue transitions are plain synchronous functions over a storage trait, so
 `just test` exercises them on the host without the Workers runtime.
@@ -147,6 +177,8 @@ The queue transitions are plain synchronous functions over a storage trait, so
 | --- | --- | --- |
 | `GET /v1/ready` | none | deployment configuration check |
 | `POST /v1/queues` | admin | create one queue |
+| `GET /v1/queues` | operator | list registered queues |
+| `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
 | `POST /v1/work` | worker or operator, per action | protocol v1 actions |
 | `POST /v1/work/handshake` | worker | capability negotiation |
@@ -159,9 +191,10 @@ There are three separate authorities.
 read status and cannot run any work action.
 
 **Operator** (`CLOUDECK_OPERATOR_TOKEN`) reads full status for any queue in the
-deployment and runs the four intervention and deep-inspection actions:
-`worker_summaries`, `unit_inspection`, `cancel`, and `requeue`. It cannot claim,
-renew, complete, or fail work.
+deployment and runs the seven intervention and deep-inspection actions:
+`worker_summaries`, `queue_controls`, `unit_summaries`, `unit_inspection`,
+`cancel`, `requeue`, and `set_max_active_leases`. It cannot claim, renew,
+complete, or fail work.
 
 **Worker token** is scoped to one queue and is chosen by the admin when the
 queue is created. Only its SHA-256 verifier is stored, inside that queue's
@@ -330,6 +363,8 @@ Field notes:
 - `deadline_unix_seconds` is an absolute Unix time in whole seconds. It must be
   in the future at creation time and no more than 100 years away, which catches
   a millisecond timestamp sent where seconds were meant.
+- `max_active_leases` sets the initial active-lease limit. An operator can
+  change the current limit after queue creation.
 - `retry_policy.retry_worker_failures` covers the `worker_unavailable` and
   `handler_failed` categories. `retry_deadline_exceeded` covers
   `deadline_exceeded`. The three invalid-work categories are never retried.
@@ -395,10 +430,34 @@ Queue states are `active`, `cancelling`, `completed`, `failed`, `cancelled`, and
 `deadline_exceeded`. Unit states are `pending`, `leased`, `completed`, `failed`,
 and `cancelled`.
 
+### Listing work units
+
+`unit_summaries` returns a bounded page in manifest order. The optional
+`states` array filters the page, and `after_ordinal` continues from the prior
+response. Summary rows contain state-specific lease, result, or failure data,
+but do not contain unit payloads or retained result bodies.
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "unit_summaries",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "states": ["failed"],
+      "limit": 50
+    }
+  }'
+```
+
 ### Inspecting one unit
 
 `unit_inspection` returns one unit, its retained result, and a bounded ascending
-page of its events. It needs the operator token.
+page of its events. It needs the operator token. The result stays in its exact
+stored JSON representation, including whitespace and key order, so an audit
+client can verify `result_digest` against the response bytes.
 
 ```sh
 curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
@@ -453,6 +512,29 @@ Event kinds are `created`, `assigned`, `completed`, `failed_retryable`,
 `failed_terminal`, `cancelled`, `deadline_failed`, `lease_expired_requeued`,
 `lease_expired_terminal`, and `operator_requeued`. Sequence numbers are
 queue-wide, so one unit's events are not consecutive.
+
+### Changing the active lease limit
+
+`queue_controls` reads the current `max_active_leases` value.
+`set_max_active_leases` changes it with a UUIDv7 mutation id. Increasing the
+limit permits more claims. Decreasing it does not revoke active leases; new
+claims wait until the active count is below the new limit. The update is
+accepted while a queue is `active` or `failed`.
+
+```sh
+curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "version": 1,
+    "action": "set_max_active_leases",
+    "payload": {
+      "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+      "mutation_id": "01912345-6789-7abc-8def-0123456789b1",
+      "max_active_leases": 16
+    }
+  }'
+```
 
 ### Cancelling a queue
 
@@ -844,9 +926,10 @@ When the queue deadline passes, every pending unit fails with
   retry a delivery you are unsure about.
 - A stored id is bound to its exact content: `renew` to the lease identity and
   progress, `complete` to the lease identity and result digest, `fail` to the
-  lease identity, category, and reason, `cancel` to the queue, and `requeue` to
-  the ordered unit list. Reusing an id with different content, or for a
-  different operation, returns `mutation_conflict`.
+  lease identity, category, and reason, `cancel` to the queue, `requeue` to the
+  ordered unit list, and `set_max_active_leases` to the requested limit. Reusing
+  an id with different content, or for a different operation, returns
+  `mutation_conflict`.
 - `claim` is idempotent through its own id instead of a stored record: repeating
   a claim returns the same lease while that lease is still active, and returns
   `lease_expired` once it is not.
@@ -855,8 +938,9 @@ When the queue deadline passes, every pending unit fails with
   window means a renewal stays replayable for as long as the lease it renewed
   can run. Retry within seconds; a renewal retried after the window is treated
   as a new renewal.
-- `cancel`, `requeue`, `complete`, and `fail` records are never pruned, so a
-  delayed duplicate of any of them replays for the life of the queue.
+- `cancel`, `requeue`, `set_max_active_leases`, `complete`, and `fail` records
+  are never pruned, so a delayed duplicate of any of them replays for the life
+  of the queue.
 - `register` and `heartbeat` only refresh the worker's latest observation, so
   repeating them is always safe.
 
@@ -864,7 +948,9 @@ When the queue deadline passes, every pending unit fails with
 
 | Bound | Value |
 | --- | --- |
-| HTTP request body | 2 MiB |
+| Queue-creation request body | 8 MiB |
+| Other HTTP request bodies | 2 MiB |
+| Queue-catalog request body | 1 KiB |
 | Capability handshake body | 16 KiB |
 | Work units per queue | 1 to 1,000,000 |
 | Unit payload | at most `max_payload_bytes`, which the queue sets between 1 byte and 256 KiB |
@@ -878,6 +964,7 @@ When the queue deadline passes, every pending unit fails with
 | Simultaneous active leases per queue | 1 to 100,000 |
 | Unit ids in one requeue | 1 to 10,000, no duplicates |
 | Events in one unit inspection | 1 to 256 |
+| Units in one summary page | 1 to 256 |
 | Bearer tokens and worker credentials | 32 to 256 visible ASCII bytes |
 | Renewal replay retention | the longer of 1 hour and 2 × the queue's lease duration |
 | Worker freshness window | 2 × the queue's lease duration |
@@ -926,7 +1013,7 @@ the same error payload inside its handshake envelope:
 | `mutation_conflict` | 409 | a mutation id was reused with different content |
 | `result_conflict` | 409 | the unit already accepted a different result digest |
 | `unit_not_requeueable` | 409 | a selected unit is not an eligible failure |
-| `request_too_large` | 413 | the request body exceeds 2 MiB |
+| `request_too_large` | 413 | the request body exceeds its route limit: 8 MiB for queue creation and 2 MiB for other general requests |
 | `internal` | 500 | the service failed internally |
 | `state_unavailable` | 503 | durable storage or the deployment configuration was unavailable; safe to retry |
 

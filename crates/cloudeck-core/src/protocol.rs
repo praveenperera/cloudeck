@@ -7,9 +7,9 @@ use serde_json::{Value, value::RawValue};
 use thiserror::Error;
 
 use crate::domain::{
-    LeaseId, MAX_RESULT_BYTES, MutationId, QueueSummary, ResultPolicy, WorkAssignment,
-    WorkFailureCategory, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkUnitId, WorkUnitState,
-    WorkerId, WorkerSummary,
+    LeaseId, MAX_RESULT_BYTES, MaximumActiveLeases, MutationId, QueueSummary, ResultPolicy,
+    WorkAssignment, WorkFailureCategory, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkUnitId,
+    WorkUnitState, WorkerId, WorkerSummary,
 };
 
 /// Current durable leased-work protocol major version
@@ -20,6 +20,8 @@ pub const MAX_FAILURE_REASON_BYTES: usize = 1_024;
 pub const MAX_REQUEUE_UNITS: usize = 10_000;
 /// Maximum unit events returned by one operator inspection
 pub const MAX_UNIT_INSPECTION_EVENTS: u16 = 256;
+/// Maximum unit summaries returned by one operator request
+pub const MAX_UNIT_SUMMARIES: u16 = 256;
 
 /// A versioned leased-work request envelope
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -59,9 +61,14 @@ impl<'de> Deserialize<'de> for WorkProtocolRequest {
             WorkActionName::Heartbeat => decode_action(payload, WorkAction::Heartbeat),
             WorkActionName::QueueSummary => decode_action(payload, WorkAction::QueueSummary),
             WorkActionName::WorkerSummaries => decode_action(payload, WorkAction::WorkerSummaries),
+            WorkActionName::QueueControls => decode_action(payload, WorkAction::QueueControls),
+            WorkActionName::UnitSummaries => decode_action(payload, WorkAction::UnitSummaries),
             WorkActionName::UnitInspection => decode_action(payload, WorkAction::UnitInspection),
             WorkActionName::Cancel => decode_action(payload, WorkAction::Cancel),
             WorkActionName::Requeue => decode_action(payload, WorkAction::Requeue),
+            WorkActionName::SetMaxActiveLeases => {
+                decode_action(payload, WorkAction::SetMaxActiveLeases)
+            }
         }
         .map_err(de::Error::custom)?;
 
@@ -101,9 +108,12 @@ enum WorkActionName {
     Heartbeat,
     QueueSummary,
     WorkerSummaries,
+    QueueControls,
+    UnitSummaries,
     UnitInspection,
     Cancel,
     Requeue,
+    SetMaxActiveLeases,
 }
 
 /// Operations supported by a version-1 leased-work service
@@ -126,12 +136,18 @@ pub enum WorkAction {
     QueueSummary(QueueSummaryRequest),
     /// Inspect registered worker observations
     WorkerSummaries(WorkerSummariesRequest),
+    /// Inspect mutable operator controls for one queue
+    QueueControls(QueueControlsRequest),
+    /// Inspect a bounded filtered page of work units
+    UnitSummaries(UnitSummariesRequest),
     /// Inspect one unit, its retained result, and a bounded event page
     UnitInspection(UnitInspectionRequest),
     /// Record monotonic operator cancellation intent
     Cancel(CancelQueueRequest),
     /// Requeue selected terminal failures through operator authority
     Requeue(RequeueWorkUnitsRequest),
+    /// Set the queue-level active lease limit through operator authority
+    SetMaxActiveLeases(SetMaxActiveLeasesRequest),
 }
 
 impl WorkAction {
@@ -140,7 +156,11 @@ impl WorkAction {
     pub const fn is_mutating(&self) -> bool {
         !matches!(
             self,
-            Self::QueueSummary(_) | Self::WorkerSummaries(_) | Self::UnitInspection(_)
+            Self::QueueSummary(_)
+                | Self::WorkerSummaries(_)
+                | Self::QueueControls(_)
+                | Self::UnitSummaries(_)
+                | Self::UnitInspection(_)
         )
     }
 
@@ -156,9 +176,12 @@ impl WorkAction {
             Self::Heartbeat(_) => "heartbeat",
             Self::QueueSummary(_) => "queue_summary",
             Self::WorkerSummaries(_) => "worker_summaries",
+            Self::QueueControls(_) => "queue_controls",
+            Self::UnitSummaries(_) => "unit_summaries",
             Self::UnitInspection(_) => "unit_inspection",
             Self::Cancel(_) => "cancel",
             Self::Requeue(_) => "requeue",
+            Self::SetMaxActiveLeases(_) => "set_max_active_leases",
         }
     }
 }
@@ -443,6 +466,134 @@ pub struct WorkerSummariesRequest {
     pub queue_id: WorkQueueId,
 }
 
+/// Read-only mutable queue-control request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueControlsRequest {
+    /// Queue whose controls are inspected
+    pub queue_id: WorkQueueId,
+}
+
+/// Current mutable operator controls for one queue
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueControls {
+    /// Queue that owns these controls
+    pub queue_id: WorkQueueId,
+    /// Current upper bound for simultaneous active leases
+    pub max_active_leases: MaximumActiveLeases,
+}
+
+/// Bounded operator-only work-unit list request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitSummariesRequest {
+    /// Queue whose units are inspected
+    pub queue_id: WorkQueueId,
+    /// Optional unique state filter; omission selects every state
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states: Option<Vec<WorkUnitState>>,
+    /// Return units whose manifest ordinal is larger than this cursor
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ordinal: Option<u64>,
+    /// Maximum rows to return
+    pub limit: u16,
+}
+
+impl UnitSummariesRequest {
+    /// Validates the page size and optional nonempty unique state filter
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.limit == 0 || self.limit > MAX_UNIT_SUMMARIES {
+            return Err(WorkProtocolValueError::InvalidUnitSummaryLimit { actual: self.limit });
+        }
+        let Some(states) = &self.states else {
+            return Ok(());
+        };
+        if states.is_empty() {
+            return Err(WorkProtocolValueError::EmptyUnitStateFilter);
+        }
+        let mut states = states.clone();
+        states.sort_by_key(|state| *state as u8);
+        if states.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(WorkProtocolValueError::DuplicateUnitStateFilter);
+        }
+        Ok(())
+    }
+}
+
+/// A failure retained on a pending, failed, or cancelled unit
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkUnitFailure {
+    /// Stable failure category
+    pub category: WorkFailureCategory,
+    /// Sanitized failure reason
+    pub reason: String,
+}
+
+/// State-specific data for one unit summary
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorkUnitSummaryStatus {
+    /// Unit is eligible for a claim
+    Pending {
+        /// Most recent retryable failure, when one exists
+        last_failure: Option<WorkUnitFailure>,
+    },
+    /// Unit is owned by an active lease
+    Leased {
+        /// Worker holding the lease
+        worker_id: WorkerId,
+        /// Active lease identity
+        lease_id: LeaseId,
+        /// Latest monotonic lease progress
+        progress: WorkProgress,
+    },
+    /// Unit completed with an accepted result digest
+    Completed {
+        /// Accepted result identity
+        result_digest: WorkPayloadDigest,
+    },
+    /// Unit reached a terminal failure
+    Failed {
+        /// Terminal failure
+        failure: WorkUnitFailure,
+    },
+    /// Unit ended because of queue cancellation
+    Cancelled {
+        /// Failure retained before cancellation, when one exists
+        last_failure: Option<WorkUnitFailure>,
+    },
+}
+
+/// One bounded operator row without payload or retained result bytes
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkUnitSummary {
+    /// Stable unit identity
+    pub unit_id: WorkUnitId,
+    /// Zero-based manifest position
+    pub ordinal: u64,
+    /// Number of issued leases
+    pub attempt_count: u64,
+    /// Latest durable change time as Unix seconds
+    pub updated_at_unix_seconds: i64,
+    /// State-specific data
+    pub status: WorkUnitSummaryStatus,
+}
+
+/// One bounded ascending page of unit summaries
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitSummaryPage {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Unit rows in manifest order
+    pub units: Vec<WorkUnitSummary>,
+    /// Cursor for a later page, when more rows exist
+    pub next_after_ordinal: Option<u64>,
+}
+
 /// Bounded operator-only inspection request for one work unit
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -501,7 +652,7 @@ pub struct WorkUnitInspection {
     /// Accepted result identity, when completed
     pub result_digest: Option<WorkPayloadDigest>,
     /// Retained JSON result body, when queue policy permits it
-    pub result: Option<Value>,
+    pub result: Option<WorkResultBody>,
     /// Stable terminal failure category, when present
     pub failure_category: Option<WorkFailureCategory>,
     /// Sanitized terminal failure reason, when present
@@ -551,8 +702,20 @@ impl RequeueWorkUnitsRequest {
     }
 }
 
+/// Idempotent operator request for a new active-lease limit
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMaxActiveLeasesRequest {
+    /// Queue whose active-lease limit changes
+    pub queue_id: WorkQueueId,
+    /// Idempotency identity for this exact limit update
+    pub mutation_id: MutationId,
+    /// New upper bound for simultaneous active leases
+    pub max_active_leases: MaximumActiveLeases,
+}
+
 /// A versioned leased-work response envelope
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkProtocolResponse {
     /// Protocol major version
@@ -560,6 +723,80 @@ pub struct WorkProtocolResponse {
     /// Successful operation result or structured failure
     #[serde(flatten)]
     pub result: WorkResult,
+}
+
+impl<'de> Deserialize<'de> for WorkProtocolResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // decode outside adjacent-tag buffering so inspected result bytes remain exact
+        let response = RawWorkProtocolResponse::deserialize(deserializer)?;
+        let payload = response.payload.get();
+        let result = match response.result {
+            WorkResultName::Registered => decode_result(payload, WorkResult::Registered),
+            WorkResultName::Claimed => decode_result(payload, WorkResult::Claimed),
+            WorkResultName::Renewed => decode_result(payload, WorkResult::Renewed),
+            WorkResultName::Completed => decode_result(payload, WorkResult::Completed),
+            WorkResultName::Failed => decode_result(payload, WorkResult::Failed),
+            WorkResultName::Heartbeat => decode_result(payload, WorkResult::Heartbeat),
+            WorkResultName::QueueSummary => decode_result(payload, WorkResult::QueueSummary),
+            WorkResultName::WorkerSummaries => decode_result(payload, WorkResult::WorkerSummaries),
+            WorkResultName::QueueControls => decode_result(payload, WorkResult::QueueControls),
+            WorkResultName::UnitSummaries => decode_result(payload, WorkResult::UnitSummaries),
+            WorkResultName::UnitInspection => decode_result(payload, WorkResult::UnitInspection),
+            WorkResultName::Cancelled => decode_result(payload, WorkResult::Cancelled),
+            WorkResultName::Requeued => decode_result(payload, WorkResult::Requeued),
+            WorkResultName::MaxActiveLeasesSet => {
+                decode_result(payload, WorkResult::MaxActiveLeasesSet)
+            }
+            WorkResultName::Error => decode_result(payload, WorkResult::Error),
+        }
+        .map_err(de::Error::custom)?;
+
+        Ok(Self {
+            version: response.version,
+            result,
+        })
+    }
+}
+
+fn decode_result<T>(
+    payload: &str,
+    result: impl FnOnce(T) -> WorkResult,
+) -> Result<WorkResult, serde_json::Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_str(payload).map(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkProtocolResponse {
+    version: u16,
+    result: WorkResultName,
+    payload: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkResultName {
+    Registered,
+    Claimed,
+    Renewed,
+    Completed,
+    Failed,
+    Heartbeat,
+    QueueSummary,
+    WorkerSummaries,
+    QueueControls,
+    UnitSummaries,
+    UnitInspection,
+    Cancelled,
+    Requeued,
+    MaxActiveLeasesSet,
+    Error,
 }
 
 impl WorkProtocolResponse {
@@ -593,12 +830,18 @@ pub enum WorkResult {
     QueueSummary(QueueSummary),
     /// Latest worker summaries
     WorkerSummaries(Vec<WorkerSummary>),
+    /// Current mutable queue controls
+    QueueControls(QueueControls),
+    /// Bounded filtered page of unit summaries
+    UnitSummaries(UnitSummaryPage),
     /// One bounded operator-only unit inspection
     UnitInspection(WorkUnitInspection),
     /// Queue cancellation intent was accepted
     Cancelled(MutationReceipt),
     /// Selected failures were requeued
     Requeued(RequeueOutcome),
+    /// Queue-level active-lease limit was accepted
+    MaxActiveLeasesSet(MaxActiveLeasesSetOutcome),
     /// Stable structured service rejection
     Error(WorkProtocolError),
 }
@@ -663,6 +906,16 @@ pub struct RequeueOutcome {
     pub mutation_id: MutationId,
     /// Number of selected units moved to pending
     pub requeued_units: u32,
+}
+
+/// Accepted active-lease limit update
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxActiveLeasesSetOutcome {
+    /// Update mutation identity
+    pub mutation_id: MutationId,
+    /// Active-lease limit accepted by this mutation
+    pub max_active_leases: MaximumActiveLeases,
 }
 
 /// Structured leased-work service error safe to log
@@ -846,6 +1099,18 @@ pub enum WorkProtocolValueError {
         /// Requested event count
         actual: u16,
     },
+    /// A unit-summary request asks for zero or too many rows
+    #[error("unit summary limit is {actual}; expected 1 to {MAX_UNIT_SUMMARIES}")]
+    InvalidUnitSummaryLimit {
+        /// Requested row count
+        actual: u16,
+    },
+    /// A supplied unit-state filter contains no states
+    #[error("unit summary state filter cannot be empty")]
+    EmptyUnitStateFilter,
+    /// A supplied unit-state filter repeats one state
+    #[error("unit summary state filter contains a duplicate state")]
+    DuplicateUnitStateFilter,
 }
 
 #[cfg(test)]

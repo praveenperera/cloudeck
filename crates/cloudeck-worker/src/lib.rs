@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 pub mod authority;
+pub mod catalog_object;
 pub mod gateway;
 pub mod queue_object;
 pub mod service;

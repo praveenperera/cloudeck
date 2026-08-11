@@ -49,11 +49,13 @@ pub use domain::{
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
     CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
-    MAX_FAILURE_REASON_BYTES, MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS, MutationReceipt,
+    MAX_FAILURE_REASON_BYTES, MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS, MAX_UNIT_SUMMARIES,
+    MaxActiveLeasesSetOutcome, MutationReceipt, QueueControls, QueueControlsRequest,
     QueueSummaryRequest, RegisterWorkerRequest, RenewLeaseRequest, RenewalOutcome, RequeueOutcome,
-    RequeueWorkUnitsRequest, UnitInspectionRequest, WORK_PROTOCOL_VERSION, WorkAction,
-    WorkErrorCode, WorkFailureReason, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse,
-    WorkProtocolValueError, WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitInspection,
-    WorkerSummariesRequest,
+    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, UnitInspectionRequest,
+    UnitSummariesRequest, UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode,
+    WorkFailureReason, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse,
+    WorkProtocolValueError, WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure,
+    WorkUnitInspection, WorkUnitSummary, WorkUnitSummaryStatus, WorkerSummariesRequest,
 };
 pub use random::RandomError;

@@ -103,11 +103,16 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             WorkAction::WorkerSummaries(_) => {
                 Ok(WorkResult::WorkerSummaries(self.worker_summaries()?))
             }
+            WorkAction::QueueControls(_) => Ok(WorkResult::QueueControls(self.queue_controls()?)),
+            WorkAction::UnitSummaries(request) => {
+                Ok(WorkResult::UnitSummaries(self.unit_summaries(&request)?))
+            }
             WorkAction::UnitInspection(request) => {
                 Ok(WorkResult::UnitInspection(self.inspect_unit(&request)?))
             }
             WorkAction::Cancel(request) => self.cancel(&request),
             WorkAction::Requeue(request) => self.requeue(&request),
+            WorkAction::SetMaxActiveLeases(request) => self.set_max_active_leases(&request),
         }
     }
 
@@ -540,9 +545,12 @@ fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
         WorkAction::Heartbeat(request) => Some(&request.worker_id),
         WorkAction::QueueSummary(_)
         | WorkAction::WorkerSummaries(_)
+        | WorkAction::QueueControls(_)
+        | WorkAction::UnitSummaries(_)
         | WorkAction::UnitInspection(_)
         | WorkAction::Cancel(_)
         | WorkAction::Requeue(_) => None,
+        WorkAction::SetMaxActiveLeases(_) => None,
     }
 }
 

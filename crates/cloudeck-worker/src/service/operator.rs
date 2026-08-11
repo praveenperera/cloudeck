@@ -1,9 +1,11 @@
 //! Operator cancellation, requeue, and the read-only queue views
 
 use cloudeck_core::{
-    CancelQueueRequest, MutationReceipt, QueueState, QueueSummary, RequeueOutcome,
-    RequeueWorkUnitsRequest, UnitInspectionRequest, WorkProgress, WorkRate, WorkResult,
-    WorkUnitInspection, WorkUnitState, WorkerState, WorkerSummary,
+    CancelQueueRequest, MaxActiveLeasesSetOutcome, MaximumActiveLeases, MutationReceipt,
+    QueueControls, QueueState, QueueSummary, RequeueOutcome, RequeueWorkUnitsRequest,
+    SetMaxActiveLeasesRequest, UnitInspectionRequest, UnitSummariesRequest, UnitSummaryPage,
+    WorkProgress, WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection, WorkUnitState,
+    WorkUnitSummary, WorkUnitSummaryStatus, WorkerState, WorkerSummary,
 };
 
 use super::{
@@ -13,6 +15,54 @@ use super::{
 use crate::store::{NewUnitEvent, QueueStore, UnitEventKind};
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
+    /// Returns the mutable controls that govern new queue work
+    pub fn queue_controls(&self) -> Result<QueueControls, ServiceError> {
+        let queue = self.require_queue()?;
+
+        Ok(QueueControls {
+            queue_id: queue.queue_id,
+            max_active_leases: queue.controls.max_active_leases,
+        })
+    }
+
+    /// Sets the active-lease limit without changing leases already in progress
+    pub(super) fn set_max_active_leases(
+        &mut self,
+        request: &SetMaxActiveLeasesRequest,
+    ) -> Result<WorkResult, ServiceError> {
+        let mut queue = self.require_queue()?;
+        let digest = mutation_request_digest(
+            MutationOperation::SetMaxActiveLeases,
+            &request.max_active_leases,
+        )?;
+        if let Some(outcome) = self.replay(
+            &request.mutation_id,
+            MutationOperation::SetMaxActiveLeases,
+            &digest,
+        )? {
+            let value = decode_outcome(&outcome, "stored active lease limit is not a count")?;
+            let max_active_leases = MaximumActiveLeases::new(value)
+                .map_err(|_| ServiceError::Corrupt("stored active lease limit is not valid"))?;
+
+            return Ok(lease_limit_outcome(request, max_active_leases));
+        }
+        if !matches!(queue.state, QueueState::Active | QueueState::Failed) {
+            return Err(ServiceError::QueueClosed);
+        }
+
+        queue.controls.max_active_leases = request.max_active_leases;
+        queue.updated_at = self.now;
+        self.store.put_queue(&queue)?;
+        self.record_mutation(
+            &request.mutation_id,
+            MutationOperation::SetMaxActiveLeases,
+            digest,
+            request.max_active_leases.get().to_string(),
+        )?;
+
+        Ok(lease_limit_outcome(request, request.max_active_leases))
+    }
+
     /// Records monotonic cancellation intent and stops new claims immediately
     ///
     /// Pending units end at once while active leases keep draining, so a worker
@@ -275,6 +325,49 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         Ok(summaries)
     }
 
+    /// Returns one bounded filtered page of lean work-unit summaries
+    pub fn unit_summaries(
+        &self,
+        request: &UnitSummariesRequest,
+    ) -> Result<UnitSummaryPage, ServiceError> {
+        request.validate().map_err(|_| {
+            ServiceError::InvalidRequest("unit summary page or state filter is invalid")
+        })?;
+        if request
+            .after_ordinal
+            .is_some_and(|value| value > MAX_SAFE_COUNT)
+        {
+            return Err(ServiceError::InvalidRequest(
+                "unit summary cursor exceeds the safe integer range",
+            ));
+        }
+        let queue = self.require_queue()?;
+        let mut rows = self.store.unit_summary_page(
+            request.states.as_deref(),
+            request.after_ordinal,
+            request.limit,
+        )?;
+        let has_more = rows.len() > usize::from(request.limit);
+        if has_more {
+            rows.pop();
+        }
+        let next_after_ordinal = has_more.then(|| {
+            rows.last()
+                .expect("an overfull page retains at least one row")
+                .ordinal
+        });
+        let units = rows
+            .into_iter()
+            .map(unit_summary)
+            .collect::<Result<_, _>>()?;
+
+        Ok(UnitSummaryPage {
+            queue_id: queue.queue_id,
+            units,
+            next_after_ordinal,
+        })
+    }
+
     /// Returns one unit, its retained result, and a bounded page of its events
     pub fn inspect_unit(
         &self,
@@ -325,6 +418,71 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     pub fn queue_state(&self) -> Result<QueueState, ServiceError> {
         Ok(self.require_queue()?.state)
     }
+}
+
+fn lease_limit_outcome(
+    request: &SetMaxActiveLeasesRequest,
+    max_active_leases: MaximumActiveLeases,
+) -> WorkResult {
+    WorkResult::MaxActiveLeasesSet(MaxActiveLeasesSetOutcome {
+        mutation_id: request.mutation_id.clone(),
+        max_active_leases,
+    })
+}
+
+fn unit_summary(row: crate::store::UnitSummaryRow) -> Result<WorkUnitSummary, ServiceError> {
+    let failure = match (row.failure_category, row.failure_reason) {
+        (Some(category), Some(reason)) => Some(WorkUnitFailure { category, reason }),
+        (None, None) => None,
+        _ => return Err(ServiceError::Corrupt("stored unit failure is incomplete")),
+    };
+    let status = match row.state {
+        WorkUnitState::Pending => WorkUnitSummaryStatus::Pending {
+            last_failure: failure,
+        },
+        WorkUnitState::Leased => {
+            let lease = row.active_lease.ok_or(ServiceError::Corrupt(
+                "leased unit summary has no active lease",
+            ))?;
+            if failure.is_some() || row.result_digest.is_some() {
+                return Err(ServiceError::Corrupt(
+                    "leased unit summary has terminal data",
+                ));
+            }
+            let rate = lease
+                .rate_per_second
+                .map(WorkRate::new)
+                .transpose()
+                .map_err(|_| ServiceError::Corrupt("stored progress rate is not finite"))?;
+            let progress = WorkProgress::new(lease.progress_completed, row.progress_total, rate)
+                .map_err(|_| ServiceError::Corrupt("stored progress exceeds its total"))?;
+
+            WorkUnitSummaryStatus::Leased {
+                worker_id: lease.worker_id,
+                lease_id: lease.lease_id,
+                progress,
+            }
+        }
+        WorkUnitState::Completed => WorkUnitSummaryStatus::Completed {
+            result_digest: row.result_digest.ok_or(ServiceError::Corrupt(
+                "completed unit summary has no result digest",
+            ))?,
+        },
+        WorkUnitState::Failed => WorkUnitSummaryStatus::Failed {
+            failure: failure.ok_or(ServiceError::Corrupt("failed unit summary has no failure"))?,
+        },
+        WorkUnitState::Cancelled => WorkUnitSummaryStatus::Cancelled {
+            last_failure: failure,
+        },
+    };
+
+    Ok(WorkUnitSummary {
+        unit_id: row.unit_id,
+        ordinal: row.ordinal,
+        attempt_count: row.attempt_count,
+        updated_at_unix_seconds: row.updated_at,
+        status,
+    })
 }
 
 fn cancellation_receipt(request: &CancelQueueRequest) -> WorkResult {
