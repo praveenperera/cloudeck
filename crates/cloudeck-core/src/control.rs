@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ManagedPoolRequest, ManagedWorker, ProfileDigest, QueueRequest, QueueState, QueueSummary,
-    Sha256Digest, WorkQueueId, WorkUnitSpec, WorkerProfile, WorkerProfileId, WorkerSummary,
+    RequestDigest, Sha256Digest, WorkQueueId, WorkUnitSpec, WorkerProfile, WorkerProfileId,
+    WorkerSummary,
 };
 
 /// One atomic managed queue and worker-pool initialization request
@@ -29,6 +30,16 @@ pub struct QueueInitializationResponse {
     pub created: bool,
     /// Current aggregate lifecycle
     pub state: QueueState,
+}
+
+/// Immutable identity of one durable queue definition
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueIdentity {
+    /// Canonical queue identity
+    pub queue_id: WorkQueueId,
+    /// Digest of the complete immutable queue request
+    pub request_digest: RequestDigest,
 }
 
 /// Full queue status returned to an operator

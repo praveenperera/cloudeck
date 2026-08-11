@@ -74,6 +74,9 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
     }
     if let Some(route) = catalog_route(&request) {
         match (request.method(), route) {
+            (Method::Get, CatalogRoute::Identity(queue_id)) => {
+                return queue_identity(request, &env, queue_id).await;
+            }
             (Method::Get, CatalogRoute::Entry(queue_id)) => {
                 return get_catalog_entry(request, &env, queue_id).await;
             }
@@ -482,6 +485,7 @@ struct CatalogRemovalStatus {
 
 enum CatalogRoute {
     Entry(WorkQueueId),
+    Identity(WorkQueueId),
     Operation(WorkQueueId, CatalogOperationKind),
 }
 
@@ -510,6 +514,22 @@ async fn get_catalog_entry(request: Request, env: &Env, queue_id: WorkQueueId) -
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let stub = catalog_stub(env)?;
     forward(&stub, "/get", GatewayAuthority::Operator, None, Some(body)).await
+}
+
+/// Returns the immutable identity of one queue definition
+async fn queue_identity(request: Request, env: &Env, queue_id: WorkQueueId) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    forward(
+        &queue_stub(env, &queue_id)?,
+        "/identity",
+        authority,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Registers an existing queue and writes its optional dashboard label
@@ -942,6 +962,7 @@ fn catalog_route(request: &Request) -> Option<CatalogRoute> {
     let queue_id = segments.next()?.parse().ok()?;
     match (segments.next(), segments.next(), segments.next()) {
         (None, None, None) => Some(CatalogRoute::Entry(queue_id)),
+        (Some("identity"), None, None) => Some(CatalogRoute::Identity(queue_id)),
         (Some("operations"), Some("result_export"), None) => Some(CatalogRoute::Operation(
             queue_id,
             CatalogOperationKind::ResultExport,

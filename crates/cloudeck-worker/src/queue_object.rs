@@ -7,7 +7,7 @@
 #![allow(missing_docs)]
 
 use cloudeck_core::{
-    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus,
+    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus, QueueIdentity,
     QueueInitializationResponse, QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode,
     WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest,
     WorkProtocolResponse, WorkerCredential,
@@ -70,6 +70,7 @@ impl DurableObject for QueueDurableObject {
             "/init" => self.initialize(&mut request, authority, now).await,
             "/init-managed" => self.initialize_managed(&mut request, authority, now).await,
             "/status" => self.status(&mut request, authority, now).await,
+            "/identity" => self.identity(authority),
             "/work" => self.work(&mut request, authority, now).await,
             "/handshake" => self.handshake(&mut request, authority, now).await,
             "/managed-worker/register" => {
@@ -108,6 +109,33 @@ impl DurableObject for QueueDurableObject {
 }
 
 impl QueueDurableObject {
+    /// Returns the queue definition digest without exposing its request
+    fn identity(&self, authority: GatewayAuthority) -> Result<Response> {
+        if !matches!(
+            authority,
+            GatewayAuthority::Admin | GatewayAuthority::Operator
+        ) {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue identity needs operator authority",
+            );
+        }
+        let store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        let queue = match store.queue() {
+            Ok(Some(queue)) => queue,
+            Ok(None) => return route_error(404, "queue_not_found", "queue does not exist"),
+            Err(error) => return route_failure(&ServiceError::Store(error)),
+        };
+        Response::from_json(&QueueIdentity {
+            queue_id: queue.queue_id,
+            request_digest: queue.request_digest,
+        })
+    }
+
     /// Returns durable queue facts used by the managed pool reconciler
     async fn managed_worker_status(
         &self,

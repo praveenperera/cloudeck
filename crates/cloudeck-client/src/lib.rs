@@ -15,10 +15,10 @@ use cloudeck_core::{
     AcceptedCapability, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
     CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest, ManagedPoolId,
     ManagedPoolStatus, ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus,
-    QueueInitializationResponse, RenewLeaseRequest, RenewalOutcome, StoredWorkerProfile,
-    UnitResultPage, UnitResultsRequest, WorkAction, WorkHandshakeRequest, WorkHandshakeResponse,
-    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
-    WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
+    QueueIdentity, QueueInitializationResponse, RenewLeaseRequest, RenewalOutcome,
+    StoredWorkerProfile, UnitResultPage, UnitResultsRequest, WorkAction, WorkHandshakeRequest,
+    WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest,
+    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
 };
 use reqwest::{
     Method, StatusCode,
@@ -389,6 +389,21 @@ impl WorkClient {
             .append_pair("queue_id", queue_id.as_str());
         self.send_json::<(), _>(Method::GET, url, Some(&endpoint.credential), None)
             .await
+    }
+
+    /// Gets the immutable request identity of one durable queue
+    pub async fn queue_identity(
+        &self,
+        endpoint: &ControlEndpoint,
+        queue_id: &WorkQueueId,
+    ) -> Result<QueueIdentity, WorkClientError> {
+        self.send_json::<(), _>(
+            Method::GET,
+            endpoint.url(&format!("v1/queues/{queue_id}/identity"))?,
+            Some(&endpoint.credential),
+            None,
+        )
+        .await
     }
 
     /// Gets the authoritative status and exact-absence state of one managed pool

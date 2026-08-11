@@ -41,7 +41,7 @@ pub use capability::{
 };
 pub use control::{
     ControlPlaneError, ManagedPoolStatus, ManagedQueueInitializationRequest, OperatorStatus,
-    QueueInitializationResponse, StoredWorkerProfile, WorkerProfilePage,
+    QueueIdentity, QueueInitializationResponse, StoredWorkerProfile, WorkerProfilePage,
 };
 pub use credential::{CredentialError, WorkerCredential, WorkerCredentialHash};
 pub use digest::{Sha256Digest, Sha256DigestError};
