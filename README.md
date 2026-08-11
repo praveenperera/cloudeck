@@ -148,19 +148,22 @@ just dev-all     # API and dashboard together
 ```
 
 `wrangler dev` reads secrets from `.dev.vars` in the repository root. The file
-is git-ignored. Create it with two lines:
+is git-ignored. Create it with three lines:
 
 ```
 CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
 CLOUDECK_OPERATOR_TOKEN=<a different value>
-CLOUDECK_API_BASE_URL=http://127.0.0.1:8787
+CLOUDECK_API_BASE_URL=https://cloudeck.avencera.workers.dev
 ```
 
-Copy `.dev.vars.example` to `.dev.vars` and replace both token values. The
-SvelteKit dashboard reads the operator token only on its server. It does not
-send the token to the browser. The development server binds to loopback, so the
-local console needs no separate sign-in. Before you deploy the dashboard to a
-shared host, put it behind Cloudflare Access or an equivalent identity proxy.
+Copy `.dev.vars.example` to `.dev.vars` and replace both token values. The local
+dashboard uses the deployed CloudDeck API by default. Set
+`CLOUDECK_API_BASE_URL=http://127.0.0.1:8787` when you need the local Wrangler
+store. The SvelteKit dashboard reads the operator token only on its server. It
+does not send the token to the browser. The development server binds to
+loopback, so the local console needs no separate sign-in. Before you deploy the
+dashboard to a shared host, put it behind Cloudflare Access or an equivalent
+identity proxy.
 
 The dashboard shows all registered queues, queue health, workers, unit pages,
 and unit event details. It also supports the active lease limit, queue

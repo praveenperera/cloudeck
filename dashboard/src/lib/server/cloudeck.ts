@@ -4,6 +4,8 @@ import { z, type ZodType } from 'zod';
 
 type Event = Pick<RequestEvent, 'fetch' | 'platform'>;
 
+const DEFAULT_CLOUDECK_API_BASE_URL = 'https://cloudeck.avencera.workers.dev';
+
 export class UpstreamFailure extends Error {
   constructor(
     readonly status: number,
@@ -20,7 +22,7 @@ function configuration(event: Event): { baseUrl: string; token: string } {
   const baseUrl =
     event.platform?.env?.CLOUDECK_API_BASE_URL ??
     env.CLOUDECK_API_BASE_URL ??
-    (import.meta.env.DEV ? 'http://127.0.0.1:8787' : undefined);
+    (import.meta.env.DEV ? DEFAULT_CLOUDECK_API_BASE_URL : undefined);
   const token = event.platform?.env?.CLOUDECK_OPERATOR_TOKEN ?? env.CLOUDECK_OPERATOR_TOKEN;
   if (!baseUrl || !token) {
     throw new UpstreamFailure(
