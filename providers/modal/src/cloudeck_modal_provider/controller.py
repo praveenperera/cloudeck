@@ -222,14 +222,16 @@ class ModalWorkerController:
             if not isinstance(resource_id, str) or not resource_id:
                 raise ProviderConflict("provider resource id is not valid")
             try:
-                self._constructors.from_id(resource_id)
+                exact = self._constructors.from_id(resource_id)
             except self._constructors.not_found_error:
                 pass
             else:
-                raise ProviderConflict("exact Modal Sandbox still exists")
+                if exact.poll() is None:
+                    raise ProviderConflict("exact Modal Sandbox is still active")
         profile = _modal_profile(request)
-        if self._lookup_named(profile["app_name"], sandbox_name(launch_id)) is not None:
-            raise ProviderConflict("named Modal Sandbox still exists")
+        named = self._lookup_named(profile["app_name"], sandbox_name(launch_id))
+        if named is not None and named.poll() is None:
+            raise ProviderConflict("named Modal Sandbox is still active")
         observed_at = int(self._now().timestamp())
         evidence = {
             "launch_id": launch_id,

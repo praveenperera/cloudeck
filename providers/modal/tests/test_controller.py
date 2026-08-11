@@ -199,6 +199,35 @@ def test_absence_requires_both_exact_id_and_deterministic_name_to_be_absent() ->
         subject.prove_absence(request("sb-old"))
 
 
+def test_finished_exact_sandbox_proves_runtime_absence() -> None:
+    finished = Sandbox("sb-old", return_code=137)
+
+    def missing(*args: str) -> Sandbox:
+        raise Missing
+
+    subject = controller(
+        create=lambda: None,
+        from_name=missing,
+        from_id=lambda resource_id: finished,
+    )
+
+    proof = subject.prove_absence(request("sb-old"))["proof"]
+
+    assert proof["provider_resource_id"] == "sb-old"
+
+
+def test_active_exact_sandbox_blocks_absence_proof() -> None:
+    active = Sandbox("sb-old")
+    subject = controller(
+        create=lambda: None,
+        from_name=lambda app, name: (_ for _ in ()).throw(Missing()),
+        from_id=lambda resource_id: active,
+    )
+
+    with pytest.raises(ProviderConflict, match="exact"):
+        subject.prove_absence(request("sb-old"))
+
+
 def test_exact_absence_proof_is_bounded_and_content_addressed() -> None:
     def missing(*args: str) -> Sandbox:
         raise Missing
