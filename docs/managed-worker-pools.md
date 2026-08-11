@@ -79,7 +79,7 @@ Deploy the adapter from `providers/modal`:
 ```sh
 cd providers/modal
 uv sync --group dev
-modal deploy -m cloudeck_modal_provider.deploy
+modal deploy -m 'cloudeck_modal_provider.deploy::APP'
 ```
 
 The adapter supports Modal Sandbox and VM Sandbox. The profile selects `sandbox` or `vm_sandbox`.

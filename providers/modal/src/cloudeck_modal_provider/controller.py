@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Sandbox(Protocol):
@@ -131,6 +134,7 @@ class ModalWorkerController:
         try:
             sandbox = self._constructors.create(*command, **options)
         except Exception as source:
+            LOGGER.exception("Modal Sandbox create failed for launch %s", launch_id)
             try:
                 recovered = self._lookup_named(profile["app_name"], name)
             except Exception as recovery_source:
