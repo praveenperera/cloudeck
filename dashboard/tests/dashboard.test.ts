@@ -117,6 +117,8 @@ test('shows registered queue health', async ({ page }) => {
   await expect(page.getByText('4.5/s')).toBeVisible();
   await expect(page.getByText('Result export')).toBeVisible();
   await expect(page.getByText('708 processed')).toBeVisible();
+  await expect(page.getByText('Stale')).toBeVisible();
+  await expect(page.getByText(/No progress update for/)).toBeVisible();
 });
 
 test('selects and requeues a failed unit', async ({ page }) => {

@@ -1,13 +1,21 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
   import CircleX from '@lucide/svelte/icons/circle-x';
+  import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import type { CatalogOperations, QueueOperation } from '$lib/domain';
   import { formatCount, formatTime } from '$lib/format';
+  import {
+    operationIdleSeconds,
+    queueOperationDisplayState,
+    type QueueOperationDisplayState
+  } from '$lib/queue-operation';
   import { Badge } from '$lib/components/ui/badge';
   import { Progress } from '$lib/components/ui/progress';
 
   let { operations }: { operations: CatalogOperations } = $props();
+  let nowUnixSeconds = $state(Math.floor(Date.now() / 1000));
 
   const rows = $derived(
     [
@@ -24,6 +32,18 @@
   function completedItems(operation: QueueOperation): number {
     return operation.state === 'completed' ? operation.total_items : operation.completed_items;
   }
+
+  function displayState(operation: QueueOperation): QueueOperationDisplayState {
+    return queueOperationDisplayState(operation, nowUnixSeconds);
+  }
+
+  onMount(() => {
+    const timer = window.setInterval(() => {
+      nowUnixSeconds = Math.floor(Date.now() / 1000);
+    }, 1_000);
+
+    return () => window.clearInterval(timer);
+  });
 </script>
 
 {#if rows.length > 0}
@@ -32,8 +52,10 @@
       <div class="rounded-lg border p-3">
         <div class="mb-2 flex items-center justify-between gap-3">
           <span class="flex items-center gap-2 text-sm font-medium">
-            {#if row.operation.state === 'running'}
+            {#if displayState(row.operation) === 'running'}
               <LoaderCircle class="size-4 animate-spin" />
+            {:else if displayState(row.operation) === 'stale'}
+              <TriangleAlert class="text-destructive size-4" />
             {:else if row.operation.state === 'completed'}
               <CircleCheck class="size-4" />
             {:else}
@@ -42,17 +64,20 @@
             {row.label}
           </span>
           <Badge
-            variant={row.operation.state === 'failed'
+            variant={displayState(row.operation) === 'failed' ||
+            displayState(row.operation) === 'stale'
               ? 'destructive'
-              : row.operation.state === 'running'
+              : displayState(row.operation) === 'running'
                 ? 'default'
                 : 'secondary'}
           >
-            {row.operation.state === 'running'
+            {displayState(row.operation) === 'running'
               ? 'Running'
-              : row.operation.state === 'completed'
-                ? 'Complete'
-                : 'Failed'}
+              : displayState(row.operation) === 'stale'
+                ? 'Stale'
+                : row.operation.state === 'completed'
+                  ? 'Complete'
+                  : 'Failed'}
           </Badge>
         </div>
         <div class="mb-1.5 flex justify-between text-xs">
@@ -62,6 +87,13 @@
         <Progress value={percentage(row.operation)} />
         {#if row.operation.state === 'failed'}
           <p class="text-destructive mt-2 text-xs">{row.operation.message}</p>
+        {:else if displayState(row.operation) === 'stale'}
+          <p class="text-destructive mt-2 text-xs">
+            No progress update for {formatCount(
+              operationIdleSeconds(row.operation, nowUnixSeconds)
+            )}
+            seconds. Check the process that owns this operation.
+          </p>
         {/if}
         <p class="text-muted-foreground mt-2 text-xs">
           Updated {formatTime(row.operation.updated_at_unix_seconds)}
