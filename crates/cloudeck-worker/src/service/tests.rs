@@ -3,18 +3,19 @@
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    ActiveLeaseIdentity, CancelQueueRequest, CancellationSupport, ClaimWorkRequest,
-    CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LeaseDurationSeconds,
-    MaximumActiveLeases, MutationId, PayloadCapacity, PayloadSchemaId, PayloadSizeLimit,
-    ProgressUnitLabel, ProtocolVersions, QueueClaimMode, QueueRequest, QueueState,
-    RegisterWorkerRequest, RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability,
-    ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion,
-    SchemaVersions, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest,
-    UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkAssignment, WorkFailureCategory,
-    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId,
-    WorkRate, WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState,
-    WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerState, WorkloadCapabilities,
-    WorkloadFamily, WorkloadRevision, capability_digest,
+    ActiveLeaseIdentity, BootstrapClaims, BootstrapId, CancelQueueRequest, CancellationSupport,
+    ClaimWorkRequest, CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LaunchId,
+    LeaseDurationSeconds, ManagedPoolId, MaximumActiveLeases, MutationId, PayloadCapacity,
+    PayloadSchemaId, PayloadSizeLimit, ProfileDigest, ProgressUnitLabel, ProtocolVersions,
+    QueueClaimMode, QueueRequest, QueueState, RegisterWorkerRequest, RenewLeaseRequest,
+    RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy, ResultSizeLimit,
+    ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions, SetMaxActiveLeasesRequest,
+    SetQueueClaimModeRequest, Sha256Digest, UnitInspectionRequest, UnitResultsRequest,
+    UnitSummariesRequest, WorkAction, WorkAssignment, WorkFailureCategory, WorkFailureReason,
+    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult,
+    WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkUnitSummaryStatus,
+    WorkerCredential, WorkerId, WorkerState, WorkloadCapabilities, WorkloadFamily,
+    WorkloadRevision, capability_digest,
 };
 use serde_json::json;
 
@@ -22,7 +23,7 @@ use super::{
     MAX_SAFE_COUNT, MUTATION_RETENTION_SECONDS, QueueService, ServiceError,
     init::{QueueInitialization, QueueReservation},
 };
-use crate::store::{LeaseStatus, QueueStore, test_support::MemoryQueueStore};
+use crate::store::{LeaseStatus, QueueStore, QueueWorkerSource, test_support::MemoryQueueStore};
 use crate::{
     authority::{QueueAuthority, requires_operator},
     store::QueueRow,
@@ -133,8 +134,86 @@ fn initialize(
     QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
         request,
         units,
-        credential_hash: WorkerCredential::generate().unwrap().hash(),
+        worker_source: QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash()),
     })
+}
+
+#[test]
+fn managed_queue_bootstrap_is_one_time_and_binds_one_worker_identity() {
+    let units = units(1);
+    let request = queue_request(&units);
+    let pool_id = ManagedPoolId::new();
+    let credential = WorkerCredential::generate().unwrap();
+    let claims = BootstrapClaims {
+        queue_id: queue_id(),
+        pool_id: pool_id.clone(),
+        worker_id: worker("managed-0"),
+        launch_id: LaunchId::new(),
+        profile_digest: ProfileDigest::from_digest("1".repeat(64).parse::<Sha256Digest>().unwrap()),
+        expires_at_unix_seconds: NOW + 60,
+        bootstrap_id: BootstrapId::new().unwrap(),
+    };
+    let mut store = MemoryQueueStore::new();
+    let mut service = QueueService::new(&mut store, NOW);
+    service
+        .initialize(&QueueInitialization {
+            request,
+            units,
+            worker_source: QueueWorkerSource::Managed {
+                pool_id,
+                reuse: cloudeck_core::ManagedReusePolicy::SingleLease,
+            },
+        })
+        .unwrap();
+    service.register_managed_worker(&claims).unwrap();
+    service
+        .consume_managed_bootstrap(&claims, &credential)
+        .unwrap();
+
+    assert!(
+        service
+            .consume_managed_bootstrap(&claims, &credential)
+            .is_err()
+    );
+    let (credential_hash, worker_id) = service
+        .managed_worker_for_credential(&credential)
+        .unwrap()
+        .unwrap();
+    let wrong_identity = WorkAction::Register(RegisterWorkerRequest {
+        queue_id: queue_id(),
+        worker_id: worker("managed-1"),
+        mutation_id: mutation(90),
+    });
+    assert!(matches!(
+        service.execute(
+            wrong_identity,
+            QueueAuthority::ManagedWorker {
+                credential_hash,
+                worker_id
+            }
+        ),
+        Err(ServiceError::Unauthorized)
+    ));
+
+    service
+        .mark_managed_lease_finished(&claims.worker_id)
+        .unwrap();
+    assert!(matches!(
+        service.claim(&claims.worker_id, &mutation(91)),
+        Ok(WorkResult::Claimed(cloudeck_core::ClaimOutcome {
+            assignment: None,
+            ..
+        }))
+    ));
+    service
+        .revoke_managed_worker(&claims.worker_id, &claims.launch_id)
+        .unwrap();
+    assert!(
+        service
+            .managed_worker_for_credential(&credential)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// One initialized queue, its store, and the observation time under test
@@ -159,7 +238,7 @@ impl Harness {
             .initialize(&QueueInitialization {
                 request,
                 units,
-                credential_hash: credential.hash(),
+                worker_source: QueueWorkerSource::External(credential.hash()),
             })
             .unwrap();
         assert_eq!(reservation, QueueReservation::Created);
@@ -180,7 +259,7 @@ impl Harness {
         let authority = if requires_operator(&action) {
             QueueAuthority::Operator
         } else {
-            QueueAuthority::Worker(self.queue().credential_hash)
+            QueueAuthority::Worker(self.queue().external_credential_hash().unwrap())
         };
         self.service().execute(action, authority)
     }
@@ -273,7 +352,7 @@ fn initialization_is_idempotent_and_binds_the_credential_verifier() {
     let initialization = QueueInitialization {
         request: request.clone(),
         units: units.clone(),
-        credential_hash: credential.hash(),
+        worker_source: QueueWorkerSource::External(credential.hash()),
     };
 
     let created = QueueService::new(&mut store, NOW)
@@ -319,7 +398,7 @@ fn initialization_rejects_a_different_definition_for_the_same_queue() {
         .initialize(&QueueInitialization {
             request: queue_request(&units),
             units: units.clone(),
-            credential_hash: credential.hash(),
+            worker_source: QueueWorkerSource::External(credential.hash()),
         })
         .unwrap();
 
@@ -328,12 +407,12 @@ fn initialization_rejects_a_different_definition_for_the_same_queue() {
     let conflict = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
         request: changed,
         units: units.clone(),
-        credential_hash: credential.hash(),
+        worker_source: QueueWorkerSource::External(credential.hash()),
     });
     let rotated = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
         request: queue_request(&units),
         units,
-        credential_hash: WorkerCredential::generate().unwrap().hash(),
+        worker_source: QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash()),
     });
 
     assert!(matches!(conflict, Err(ServiceError::QueueConflict)));
@@ -348,7 +427,7 @@ fn an_identical_creation_replays_after_its_deadline_elapsed() {
     let initialization = QueueInitialization {
         request: queue_request(&manifest),
         units: manifest,
-        credential_hash: credential.hash(),
+        worker_source: QueueWorkerSource::External(credential.hash()),
     };
 
     let created = QueueService::new(&mut store, NOW)
@@ -360,7 +439,7 @@ fn an_identical_creation_replays_after_its_deadline_elapsed() {
     let changed = QueueService::new(&mut store, NOW + 3_601).initialize(&QueueInitialization {
         request: queue_request(&units(1)),
         units: units(1),
-        credential_hash: WorkerCredential::generate().unwrap().hash(),
+        worker_source: QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash()),
     });
 
     assert_eq!(created, QueueReservation::Created);
@@ -445,7 +524,7 @@ fn a_bound_queue_requires_durable_admission_before_register_and_claim() {
         Err(ServiceError::Forbidden)
     ));
 
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     let accepted = harness
         .service()
         .handshake(
@@ -468,7 +547,7 @@ fn a_failed_handshake_revokes_an_earlier_admission() {
     let mut harness = Harness::with_request(units(1), |request| {
         request.required_capability = Some(required);
     });
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     let request = WorkHandshakeRequest::new(queue_id(), worker("worker-a"), capabilities());
     harness
         .service()
@@ -499,7 +578,7 @@ fn authenticated_activity_refreshes_a_live_admission_until_it_lapses() {
     let mut harness = Harness::with_request(units(1), |request| {
         request.required_capability = Some(required_capability());
     });
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     harness
         .service()
         .handshake(
@@ -540,7 +619,7 @@ fn credential_generation_changes_invalidate_admission() {
     let mut harness = Harness::with_request(units(1), |request| {
         request.required_capability = Some(required_capability());
     });
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     harness
         .service()
         .handshake(
@@ -571,7 +650,7 @@ fn admission_expiry_participates_in_alarm_reaping() {
     let mut harness = Harness::with_request(units(1), |request| {
         request.required_capability = Some(required_capability());
     });
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     harness
         .service()
         .handshake(
@@ -595,7 +674,7 @@ fn admission_expiry_participates_in_alarm_reaping() {
 #[test]
 fn an_unbound_queue_negotiates_without_creating_admission() {
     let mut harness = Harness::new(1);
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     let accepted = harness
         .service()
         .handshake(
@@ -617,7 +696,7 @@ fn an_unbound_queue_negotiates_without_creating_admission() {
 #[test]
 fn handshake_checks_queue_capacities() {
     let mut harness = Harness::new(1);
-    let credential_hash = harness.queue().credential_hash;
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
     let mut too_small = capabilities();
     too_small.max_payload_bytes = PayloadCapacity::new(1).unwrap();
 
@@ -632,7 +711,7 @@ fn handshake_checks_queue_capacities() {
             max_bytes: ResultSizeLimit::new(64 * 1024).unwrap(),
         };
     });
-    let credential_hash = retaining.queue().credential_hash;
+    let credential_hash = retaining.queue().external_credential_hash().unwrap();
     let mut too_small = capabilities();
     too_small.max_result_bytes = ResultCapacity::new(1).unwrap();
 

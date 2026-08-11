@@ -4,12 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 
-[package.metadata.protocol]
-source = "execdeck-worker-protocol"
-source_commit = "59a17696336416047deb2e910e5d0c5baef077dc"
-
 [dependencies]
+base64.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

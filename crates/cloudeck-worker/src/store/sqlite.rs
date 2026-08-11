@@ -9,16 +9,18 @@
 use std::{cell::Cell, num::NonZeroU64};
 
 use cloudeck_core::{
-    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueRequest, WorkUnitEvent,
-    WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
+    MaximumActiveLeases, MutationId, QueueRequest, WorkUnitEvent, WorkUnitId, WorkUnitState,
+    WorkerCredentialHash, WorkerId,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
 
 use super::{
-    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus, MutationOperation,
-    MutationRow, NewUnitEvent, QueueControlRow, QueueRow, QueueStore, StoreError, UnitRow,
-    UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
+    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
+    ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow,
+    QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
+    UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
 };
 use crate::service::{
     claim_mode_label, failure_category_label, parse_claim_mode, parse_failure_category,
@@ -113,6 +115,38 @@ impl SqliteQueueStore {
             }
             self.record_migration(2)?;
         }
+        if !applied.contains(&3) {
+            let columns = self.rows::<SchemaColumnDto>("PRAGMA table_info(queue)", None)?;
+            if !columns.iter().any(|column| column.name == "worker_source") {
+                self.execute(
+                    "ALTER TABLE queue ADD COLUMN worker_source TEXT NOT NULL DEFAULT 'external'",
+                    None,
+                )?;
+            }
+            if !columns
+                .iter()
+                .any(|column| column.name == "managed_pool_id")
+            {
+                self.execute("ALTER TABLE queue ADD COLUMN managed_pool_id TEXT", None)?;
+            }
+            self.execute(MANAGED_WORKERS_V3_SCHEMA, None)?;
+            self.execute(MANAGED_WORKERS_V3_INDEX, None)?;
+            self.record_migration(3)?;
+        }
+        if !applied.contains(&4) {
+            let columns =
+                self.rows::<SchemaColumnDto>("PRAGMA table_info(managed_workers)", None)?;
+            if !columns
+                .iter()
+                .any(|column| column.name == "lease_finished_at")
+            {
+                self.execute(
+                    "ALTER TABLE managed_workers ADD COLUMN lease_finished_at INTEGER",
+                    None,
+                )?;
+            }
+            self.record_migration(4)?;
+        }
         Ok(())
     }
 
@@ -199,6 +233,7 @@ impl QueueStore for SqliteQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
         self.query_one::<QueueDto>(
             "SELECT q.queue_id, q.request_digest, q.request, q.state, q.credential_hash, \
+             q.worker_source, q.managed_pool_id, \
              q.created_at, q.updated_at, c.max_active_leases, c.claim_mode \
              FROM queue AS q LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
              WHERE q.singleton = 0",
@@ -209,9 +244,25 @@ impl QueueStore for SqliteQueueStore {
     }
 
     fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
+        let (worker_source, managed_pool_id, credential_hash) = match &queue.worker_source {
+            QueueWorkerSource::External(credential_hash) => {
+                ("external", None, credential_hash.to_hex())
+            }
+            QueueWorkerSource::Managed { pool_id, reuse } => (
+                match reuse {
+                    ManagedReusePolicy::SingleLease => "managed_single_lease",
+                    ManagedReusePolicy::QueueLifetime => "managed_queue_lifetime",
+                },
+                Some(pool_id.as_str()),
+                WorkerCredentialHash::from_bytes(&[0_u8; 32])
+                    .expect("a fixed SHA-256 verifier is valid")
+                    .to_hex(),
+            ),
+        };
         self.write(
             "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, state, \
-             credential_hash, created_at, updated_at) VALUES (0, ?, ?, ?, ?, ?, ?, ?)",
+             credential_hash, worker_source, managed_pool_id, created_at, updated_at) \
+             VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             Some(vec![
                 queue.queue_id.as_str().into(),
                 queue.request_digest.as_str().into(),
@@ -219,7 +270,9 @@ impl QueueStore for SqliteQueueStore {
                     .map_err(StoreError::backend)?
                     .into(),
                 queue_state_label(queue.state).into(),
-                queue.credential_hash.to_hex().into(),
+                credential_hash.into(),
+                worker_source.into(),
+                managed_pool_id.map_or(SqlStorageValue::Null, Into::into),
                 queue.created_at.into(),
                 queue.updated_at.into(),
             ]),
@@ -617,6 +670,67 @@ impl QueueStore for SqliteQueueStore {
             .and_then(|row| row.expiry))
     }
 
+    fn managed_worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
+        self.query_one::<ManagedWorkerAdmissionDto>(
+            "SELECT worker_id, claims, credential_hash, consumed_at, lease_finished_at \
+             FROM managed_workers \
+             WHERE worker_id = ?",
+            Some(vec![worker_id.as_str().into()]),
+        )?
+        .map(ManagedWorkerAdmissionDto::into_row)
+        .transpose()
+    }
+
+    fn managed_worker_admission_by_credential(
+        &self,
+        credential_hash: WorkerCredentialHash,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
+        self.query_one::<ManagedWorkerAdmissionDto>(
+            "SELECT worker_id, claims, credential_hash, consumed_at, lease_finished_at \
+             FROM managed_workers \
+             WHERE credential_hash = ?",
+            Some(vec![credential_hash.to_hex().into()]),
+        )?
+        .map(ManagedWorkerAdmissionDto::into_row)
+        .transpose()
+    }
+
+    fn put_managed_worker_admission(
+        &mut self,
+        admission: &ManagedWorkerAdmissionRow,
+    ) -> Result<(), StoreError> {
+        self.write(
+            "INSERT OR REPLACE INTO managed_workers \
+             (worker_id, claims, credential_hash, consumed_at, lease_finished_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            Some(vec![
+                admission.claims.worker_id.as_str().into(),
+                serde_json::to_string(&admission.claims)
+                    .map_err(StoreError::backend)?
+                    .into(),
+                admission
+                    .credential_hash
+                    .map_or(SqlStorageValue::Null, |hash| hash.to_hex().into()),
+                admission
+                    .consumed_at
+                    .map_or(SqlStorageValue::Null, Into::into),
+                admission
+                    .lease_finished_at
+                    .map_or(SqlStorageValue::Null, Into::into),
+            ]),
+        )
+    }
+
+    fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {
+        self.write(
+            "DELETE FROM managed_workers WHERE worker_id = ?",
+            Some(vec![worker_id.as_str().into()]),
+        )
+    }
+
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {
         // the sequence is assigned explicitly so that the queue-wide ordering
         // does not depend on rowid reuse rules
@@ -671,6 +785,8 @@ const SCHEMA: &[&str] = &[
         request TEXT NOT NULL,
         state TEXT NOT NULL,
         credential_hash TEXT NOT NULL,
+        worker_source TEXT NOT NULL DEFAULT 'external',
+        managed_pool_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )",
@@ -744,6 +860,8 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS worker_admissions_by_expiry
         ON worker_admissions (expires_at)",
+    MANAGED_WORKERS_V3_SCHEMA,
+    MANAGED_WORKERS_V3_INDEX,
 ];
 
 const SCHEMA_MIGRATIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -754,6 +872,18 @@ const QUEUE_CONTROLS_V1_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS queue_control
     singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
     max_active_leases INTEGER NOT NULL
 )";
+
+const MANAGED_WORKERS_V3_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS managed_workers (
+    worker_id TEXT PRIMARY KEY,
+    claims TEXT NOT NULL,
+    credential_hash TEXT,
+    consumed_at INTEGER,
+    lease_finished_at INTEGER
+)";
+
+const MANAGED_WORKERS_V3_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS \
+    managed_workers_by_credential ON managed_workers (credential_hash) \
+    WHERE credential_hash IS NOT NULL";
 
 fn text(value: Option<String>) -> SqlStorageValue {
     value.map_or(SqlStorageValue::Null, SqlStorageValue::String)
@@ -778,6 +908,8 @@ struct QueueDto {
     request: String,
     state: String,
     credential_hash: String,
+    worker_source: Option<String>,
+    managed_pool_id: Option<String>,
     created_at: i64,
     updated_at: i64,
     max_active_leases: Option<u32>,
@@ -805,8 +937,26 @@ impl QueueDto {
                     .unwrap_or(cloudeck_core::QueueClaimMode::Open),
             },
             state: parse_queue_state(&self.state)?,
-            credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
-                .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
+            worker_source: match self.worker_source.as_deref().unwrap_or("external") {
+                "external" => QueueWorkerSource::External(
+                    WorkerCredentialHash::from_hex(&self.credential_hash)
+                        .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
+                ),
+                "managed_single_lease" | "managed_queue_lifetime" => QueueWorkerSource::Managed {
+                    pool_id: self
+                        .managed_pool_id
+                        .as_deref()
+                        .ok_or(StoreError::Corrupt("managed queue has no pool id"))?
+                        .parse::<ManagedPoolId>()
+                        .map_err(|_| StoreError::Corrupt("managed pool id is not valid"))?,
+                    reuse: if self.worker_source.as_deref() == Some("managed_single_lease") {
+                        ManagedReusePolicy::SingleLease
+                    } else {
+                        ManagedReusePolicy::QueueLifetime
+                    },
+                },
+                _ => return Err(StoreError::Corrupt("stored worker source is not valid")),
+            },
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -1108,6 +1258,38 @@ impl WorkerAdmissionDto {
             credential_hash: WorkerCredentialHash::from_hex(&self.credential_hash)
                 .map_err(|_| StoreError::Corrupt("stored credential hash is not hex"))?,
             expires_at: self.expires_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ManagedWorkerAdmissionDto {
+    worker_id: String,
+    claims: String,
+    credential_hash: Option<String>,
+    consumed_at: Option<i64>,
+    lease_finished_at: Option<i64>,
+}
+
+impl ManagedWorkerAdmissionDto {
+    fn into_row(self) -> Result<ManagedWorkerAdmissionRow, StoreError> {
+        let claims = serde_json::from_str::<BootstrapClaims>(&self.claims)
+            .map_err(|_| StoreError::Corrupt("stored bootstrap claims are not valid"))?;
+        if claims.worker_id.as_str() != self.worker_id {
+            return Err(StoreError::Corrupt(
+                "stored bootstrap worker differs from its key",
+            ));
+        }
+        Ok(ManagedWorkerAdmissionRow {
+            claims,
+            credential_hash: self
+                .credential_hash
+                .as_deref()
+                .map(WorkerCredentialHash::from_hex)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("managed credential hash is not valid"))?,
+            consumed_at: self.consumed_at,
+            lease_finished_at: self.lease_finished_at,
         })
     }
 }

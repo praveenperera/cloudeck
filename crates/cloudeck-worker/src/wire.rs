@@ -1,12 +1,13 @@
 //! Wire types for the routes that sit outside the versioned work protocol
 
 use cloudeck_core::{
-    QueueRequest, QueueState, QueueSummary, WorkQueueId, WorkUnitSpec, WorkerCredential,
-    WorkerSummary,
+    BootstrapClaims, BootstrapToken, LaunchId, QueueRequest, QueueState, QueueSummary, WorkQueueId,
+    WorkUnitSpec, WorkerCredential, WorkerId,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::service::init::{QueueInitialization, QueueReservation};
+use crate::service::init::QueueInitialization;
+use crate::store::QueueWorkerSource;
 
 /// One authenticated queue initialization request
 ///
@@ -23,49 +24,82 @@ pub struct QueueInitializationRequest {
     pub worker_token: String,
 }
 
+/// Internal registration of signed claims before provider launch
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerRegistrationRequest {
+    /// Exact claims the pool controller will sign
+    pub claims: BootstrapClaims,
+}
+
+/// Internal query for one managed worker's durable queue facts
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerStatusRequest {
+    /// Exact worker identity
+    pub worker_id: WorkerId,
+    /// Exact provider launch identity
+    pub launch_id: LaunchId,
+}
+
+/// Internal revocation after exact provider absence is proved
+pub type ManagedWorkerRevocationRequest = ManagedWorkerStatusRequest;
+
+/// Durable queue facts used by pool reconciliation
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerStatusResponse {
+    /// Whether the worker consumed its one-time bootstrap
+    pub authenticated: bool,
+    /// Whether the queue accepted its first lease outcome
+    pub lease_finished: bool,
+}
+
+/// Public one-time bootstrap exchange
+///
+/// This type is deliberately not `Debug` because it carries a signed secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapExchangeRequest {
+    /// Queue used to route this request
+    pub queue_id: WorkQueueId,
+    /// Signed one-time bootstrap token
+    pub bootstrap_token: String,
+}
+
+impl BootstrapExchangeRequest {
+    /// Parses the redacted token value
+    pub fn token(&self) -> Option<BootstrapToken> {
+        BootstrapToken::parse(self.bootstrap_token.clone()).ok()
+    }
+}
+
+/// Worker-specific runtime authority returned by one bootstrap exchange
+///
+/// This type is deliberately not `Debug` because it carries plaintext authority.
+#[derive(Serialize)]
+pub struct BootstrapExchangeResponse {
+    /// Queue the worker may use
+    pub queue_id: WorkQueueId,
+    /// Exact managed worker identity
+    pub worker_id: WorkerId,
+    /// Worker-specific runtime bearer credential
+    pub worker_token: String,
+}
+
 impl QueueInitializationRequest {
     /// Converts the request into durable initialization input
     ///
     /// The plaintext credential is consumed here and never stored.
     pub fn into_initialization(self) -> Option<QueueInitialization> {
         Some(QueueInitialization {
-            credential_hash: WorkerCredential::parse(self.worker_token).ok()?.hash(),
+            worker_source: QueueWorkerSource::External(
+                WorkerCredential::parse(self.worker_token).ok()?.hash(),
+            ),
             request: self.request,
             units: self.units,
         })
     }
-}
-
-/// Result of an idempotent queue initialization
-#[derive(Debug, Serialize)]
-pub struct QueueInitializationResponse {
-    /// Canonical queue identity
-    pub queue_id: WorkQueueId,
-    /// Whether this request created the queue
-    pub created: bool,
-    /// Current aggregate lifecycle
-    pub state: QueueState,
-}
-
-impl QueueInitializationResponse {
-    /// Builds a response from a durable reservation outcome
-    #[must_use]
-    pub fn new(queue_id: WorkQueueId, reservation: QueueReservation, state: QueueState) -> Self {
-        Self {
-            queue_id,
-            created: reservation == QueueReservation::Created,
-            state,
-        }
-    }
-}
-
-/// Full queue status returned to an operator
-#[derive(Debug, Serialize)]
-pub struct OperatorStatus {
-    /// Aggregate queue progress
-    pub summary: QueueSummary,
-    /// Latest observation for every registered worker
-    pub workers: Vec<WorkerSummary>,
 }
 
 /// Reduced queue status returned to a worker

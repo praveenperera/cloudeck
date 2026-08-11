@@ -17,10 +17,13 @@
 
 pub mod artifact;
 pub mod capability;
+pub mod control;
 pub mod credential;
 pub mod digest;
 pub mod domain;
+pub mod managed;
 pub mod protocol;
+pub mod provider;
 pub mod random;
 
 mod hex;
@@ -36,6 +39,10 @@ pub use capability::{
     ResumeSupport, SchemaVersion, SchemaVersions, WorkHandshakeRequest, WorkHandshakeResponse,
     WorkHandshakeResult, WorkloadCapabilities, WorkloadFamily, WorkloadIdentity,
 };
+pub use control::{
+    ControlPlaneError, ManagedPoolStatus, ManagedQueueInitializationRequest, OperatorStatus,
+    QueueInitializationResponse, StoredWorkerProfile, WorkerProfilePage,
+};
 pub use credential::{CredentialError, WorkerCredential, WorkerCredentialHash};
 pub use digest::{Sha256Digest, Sha256DigestError};
 pub use domain::{
@@ -45,6 +52,15 @@ pub use domain::{
     ResultSizeLimit, RetryPolicy, WorkAssignment, WorkFailureCategory, WorkPayloadDigest,
     WorkProgress, WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec,
     WorkUnitState, WorkerId, WorkerState, WorkerSummary, WorkloadRevision, capability_digest,
+};
+pub use managed::{
+    AbsenceProof, BootstrapClaims, BootstrapId, BootstrapSigningKey, BootstrapToken,
+    BootstrapTokenError, CapacityError, ContainerImage, CpuMillis, LaunchId, ManagedPoolId,
+    ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime,
+    ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, ManagedWorker,
+    ManagedWorkerFailure, ManagedWorkerLifecycle, MemoryMib, ModalWorkerProfile, NetworkPolicy,
+    PoolCapacity, ProfileDigest, ProviderResourceId, RegionName, SecretBindingName, ServicePort,
+    WorkerProfile, WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
 };
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
@@ -60,5 +76,10 @@ pub use protocol::{
     WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
     WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure, WorkUnitInspection,
     WorkUnitSummary, WorkUnitSummaryStatus, WorkerSummariesRequest,
+};
+pub use provider::{
+    EnsureWorkerRequest, EnsureWorkerResponse, InspectWorkerRequest, InspectWorkerResponse,
+    ProveAbsenceRequest, ProveAbsenceResponse, ProviderWorkerState, ProviderWorkerTarget,
+    TerminateWorkerRequest, TerminateWorkerResponse,
 };
 pub use random::RandomError;

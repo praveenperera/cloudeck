@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/cloudeck-core", "crates/cloudeck-worker", "crates/cloudeck-cli"]
+members = [
+    "crates/cloudeck-client",
+    "crates/cloudeck-core",
+    "crates/cloudeck-worker",
+    "crates/cloudeck-cli",
+]
 resolver = "3"
 
 [workspace.package]
@@ -7,8 +12,10 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+base64 = "0.22.1"
 cloudeck-core = { path = "crates/cloudeck-core" }
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
+hmac = "0.13.0"
 js-sys = "0.3.103"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }

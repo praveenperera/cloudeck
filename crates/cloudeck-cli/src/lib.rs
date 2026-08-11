@@ -28,11 +28,11 @@ use std::{
 
 use clap::{Args as ClapArgs, Parser, Subcommand, error::ErrorKind};
 use cloudeck_core::{
-    CancelQueueRequest, MaximumActiveLeases, MutationId, QueueClaimControlRequest, QueueClaimMode,
-    QueueControlsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
+    CancelQueueRequest, ManagedPoolId, MaximumActiveLeases, MutationId, QueueClaimControlRequest,
+    QueueClaimMode, QueueControlsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
     UnitInspectionRequest, UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkPayloadDigest,
     WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkUnitId, WorkUnitState,
-    WorkerSummariesRequest,
+    WorkerProfileId, WorkerSummariesRequest,
 };
 use directories::ProjectDirs;
 use reqwest::blocking::{Client, RequestBuilder};
@@ -125,6 +125,16 @@ pub enum Command {
         #[command(subcommand)]
         command: UnitCommand,
     },
+    /// Inspect and drain CloudDeck-managed worker pools
+    Pool {
+        #[command(subcommand)]
+        command: PoolCommand,
+    },
+    /// Inspect immutable managed worker profiles
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
 }
 
 /// Arguments for a resumable provider cleanup campaign.
@@ -166,6 +176,51 @@ pub enum WorkerCommand {
 pub enum UnitCommand {
     /// Inspect a unit and all retained events
     Inspect(UnitInspectArgs),
+}
+
+/// Managed worker pool operations.
+#[derive(Clone, Debug, Subcommand)]
+pub enum PoolCommand {
+    /// Show exact worker lifecycle and absence state
+    Status(PoolSelector),
+    /// Drain and terminate every worker in the pool
+    Cancel(PoolCancelArgs),
+}
+
+/// Immutable worker profile operations.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// List immutable worker profiles
+    List,
+    /// Show one exact worker profile
+    Show(ProfileSelector),
+}
+
+/// A managed pool identity.
+#[derive(Clone, Debug, ClapArgs)]
+pub struct PoolSelector {
+    /// Canonical managed pool UUIDv7
+    #[arg(value_name = "POOL_ID")]
+    pub pool_id: String,
+}
+
+/// Arguments for managed pool cancellation.
+#[derive(Clone, Debug, ClapArgs)]
+pub struct PoolCancelArgs {
+    /// Canonical managed pool UUIDv7
+    #[arg(value_name = "POOL_ID")]
+    pub pool_id: String,
+    /// Required confirmation for worker teardown
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// One immutable worker profile identity.
+#[derive(Clone, Debug, ClapArgs)]
+pub struct ProfileSelector {
+    /// Worker profile name
+    #[arg(value_name = "PROFILE_ID")]
+    pub profile_id: String,
 }
 
 /// A queue id accepted as either a positional argument or `--queue`.
@@ -508,6 +563,8 @@ fn dispatch(client: &ApiClient, command: &Command) -> Result<Outcome, CliError> 
         Command::Queue { command } => dispatch_queue(client, command),
         Command::Worker { command } => dispatch_worker(client, command),
         Command::Unit { command } => dispatch_unit(client, command),
+        Command::Pool { command } => dispatch_pool(client, command),
+        Command::Profile { command } => dispatch_profile(client, command),
     }
 }
 
@@ -567,6 +624,49 @@ fn dispatch_worker(client: &ApiClient, command: &WorkerCommand) -> Result<Outcom
 fn dispatch_unit(client: &ApiClient, command: &UnitCommand) -> Result<Outcome, CliError> {
     match command {
         UnitCommand::Inspect(args) => inspect_unit(client, args),
+    }
+}
+
+fn dispatch_pool(client: &ApiClient, command: &PoolCommand) -> Result<Outcome, CliError> {
+    match command {
+        PoolCommand::Status(selector) => {
+            let pool_id = selector
+                .pool_id
+                .parse::<ManagedPoolId>()
+                .map_err(|_| CliError::usage("pool id must be a canonical UUIDv7"))?;
+            Ok(Outcome::success(
+                client.get(&format!("/v1/managed-pools/{pool_id}"))?,
+            ))
+        }
+        PoolCommand::Cancel(args) => {
+            if !args.yes {
+                return Err(CliError::usage(
+                    "pool cancel tears down provider workers; pass --yes to confirm",
+                ));
+            }
+            let pool_id = args
+                .pool_id
+                .parse::<ManagedPoolId>()
+                .map_err(|_| CliError::usage("pool id must be a canonical UUIDv7"))?;
+            Ok(Outcome::success(
+                client.post(&format!("/v1/managed-pools/{pool_id}/cancel"))?,
+            ))
+        }
+    }
+}
+
+fn dispatch_profile(client: &ApiClient, command: &ProfileCommand) -> Result<Outcome, CliError> {
+    match command {
+        ProfileCommand::List => Ok(Outcome::success(client.get("/v1/worker-profiles")?)),
+        ProfileCommand::Show(selector) => {
+            let profile_id = selector
+                .profile_id
+                .parse::<WorkerProfileId>()
+                .map_err(|_| CliError::usage("worker profile id is not valid"))?;
+            Ok(Outcome::success(
+                client.get(&format!("/v1/worker-profiles/{profile_id}"))?,
+            ))
+        }
     }
 }
 
@@ -1782,6 +1882,12 @@ impl ApiClient {
             .map_err(|error| CliError::internal(format!("API returned invalid JSON: {error}")))
     }
 
+    fn post(&self, path: &str) -> Result<Value, CliError> {
+        let body = self.request(self.client.post(self.endpoint(path)?), true)?;
+        serde_json::from_slice(&body)
+            .map_err(|error| CliError::internal(format!("API returned invalid JSON: {error}")))
+    }
+
     fn status(&self, queue: &str) -> Result<Value, CliError> {
         let path = format!("/v1/status?queue_id={queue}");
         self.get(&path)
@@ -2254,6 +2360,10 @@ mod tests {
             vec!["cloudeck", "queue", "pause", queue],
             vec!["cloudeck", "queue", "resume", queue],
             vec!["cloudeck", "queue", "cancel", queue, "--yes"],
+            vec!["cloudeck", "pool", "status", queue],
+            vec!["cloudeck", "pool", "cancel", queue, "--yes"],
+            vec!["cloudeck", "profile", "list"],
+            vec!["cloudeck", "profile", "show", "modal-cpu"],
         ];
 
         for command in commands {

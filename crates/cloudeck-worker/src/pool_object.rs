@@ -1,0 +1,1123 @@
+//! Durable owner for one optional managed worker pool
+//!
+//! The `durable_object` attribute macro generates JavaScript-facing items
+//! without documentation, so this module relaxes the documentation lint for
+//! those generated items only
+
+#![allow(missing_docs)]
+
+use cloudeck_core::{
+    BootstrapClaims, BootstrapId, BootstrapSigningKey, EnsureWorkerRequest, EnsureWorkerResponse,
+    InspectWorkerRequest, InspectWorkerResponse, LaunchId, ManagedPoolRequest, ManagedPoolStatus,
+    ManagedReusePolicy, ManagedWorker, ManagedWorkerFailure, ManagedWorkerLifecycle,
+    OperatorStatus, ProveAbsenceRequest, ProveAbsenceResponse, ProviderWorkerState,
+    ProviderWorkerTarget, Sha256Digest, TerminateWorkerRequest, TerminateWorkerResponse, WorkerId,
+    WorkerProfile,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest as _, Sha256};
+use worker::{
+    DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result, SqlStorage,
+    State, console_error, durable::ScheduledTime, durable_object, js_sys, wasm_bindgen::JsValue,
+};
+
+use crate::{
+    authority::{AUTHORITY_HEADER, BOOTSTRAP_SIGNING_KEY_BINDING, GatewayAuthority},
+    gateway::{QUEUE_NAMESPACE_BINDING, route_error},
+    unix_seconds,
+    wire::{
+        ManagedWorkerRegistrationRequest, ManagedWorkerRevocationRequest,
+        ManagedWorkerStatusRequest, ManagedWorkerStatusResponse,
+    },
+};
+
+pub(crate) const POOL_NAMESPACE_BINDING: &str = "MANAGED_POOLS";
+const MODAL_PROVIDER_URL_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_URL";
+const MODAL_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_TOKEN";
+const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
+const RECONCILE_SECONDS: i64 = 15;
+const BOOTSTRAP_LIFETIME_SECONDS: i64 = 10 * 60;
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
+
+type ReconcileResult<T> = std::result::Result<T, ReconcileError>;
+
+enum ReconcileError {
+    Infrastructure(worker::Error),
+    Provider(ManagedWorkerFailure),
+}
+
+impl From<worker::Error> for ReconcileError {
+    fn from(error: worker::Error) -> Self {
+        Self::Infrastructure(error)
+    }
+}
+
+/// Exact immutable input for one managed pool
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedPoolInitializationRequest {
+    pub pool: ManagedPoolRequest,
+    pub profile: WorkerProfile,
+    pub bootstrap_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PoolRow {
+    initialization: ManagedPoolInitializationRequest,
+    draining: bool,
+    created_at_unix_seconds: i64,
+    updated_at_unix_seconds: i64,
+    next_slot: u16,
+    retired_worker_count: u64,
+    retired_absence_digest: Option<Sha256Digest>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PoolWorkerRow {
+    worker: ManagedWorker,
+    bootstrap_claims: Option<BootstrapClaims>,
+    readiness_started_at_unix_seconds: Option<i64>,
+}
+
+#[durable_object(alarm)]
+/// Reconciles explicit managed worker capacity independently from queue leases
+pub struct ManagedWorkerPoolDurableObject {
+    state: State,
+    env: Env,
+}
+
+impl DurableObject for ManagedWorkerPoolDurableObject {
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
+    }
+
+    async fn fetch(&self, request: Request) -> Result<Response> {
+        let authority = gateway_authority(&request);
+        let mut request = request;
+        match (request.path().as_str(), authority) {
+            ("/init", GatewayAuthority::Admin) => self.initialize(&mut request).await,
+            ("/status", GatewayAuthority::Admin | GatewayAuthority::Operator) => self.status(),
+            ("/cancel", GatewayAuthority::Operator) => self.cancel().await,
+            ("/init" | "/status" | "/cancel", _) => {
+                route_error(401, "unauthorized", "managed pool authority is not valid")
+            }
+            _ => route_error(404, "not_found", "unknown managed pool route"),
+        }
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        if let Err(error) = self.reconcile().await {
+            console_error!("cloudeck: managed pool reconcile failed: {error}");
+        }
+        if self.needs_reconcile()? {
+            self.schedule(unix_seconds().saturating_add(RECONCILE_SECONDS))
+                .await?;
+        }
+        Response::empty()
+    }
+}
+
+impl ManagedWorkerPoolDurableObject {
+    async fn initialize(&self, request: &mut Request) -> Result<Response> {
+        let Some(initialization) = read_json::<ManagedPoolInitializationRequest>(request).await
+        else {
+            return route_error(400, "invalid_request", "managed pool body is not valid");
+        };
+        if initialization
+            .pool
+            .validate_for(&initialization.profile)
+            .is_err()
+            || !valid_bootstrap_url(&initialization.bootstrap_url)
+        {
+            return route_error(400, "invalid_request", "managed pool body is not valid");
+        }
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        if let Some(existing) = load_pool(&sql)? {
+            if existing.initialization != initialization {
+                return route_error(409, "pool_conflict", "managed pool identity changed");
+            }
+            self.schedule(unix_seconds()).await?;
+            return self.status();
+        }
+
+        let now = unix_seconds();
+        save_pool(
+            &sql,
+            &PoolRow {
+                initialization: initialization.clone(),
+                draining: false,
+                created_at_unix_seconds: now,
+                updated_at_unix_seconds: now,
+                next_slot: 0,
+                retired_worker_count: 0,
+                retired_absence_digest: None,
+            },
+        )?;
+        for slot in 0..initialization.pool.capacity.get() {
+            let worker_id = WorkerId::new(format!("managed-{slot}"))
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+            save_worker(
+                &sql,
+                slot,
+                &PoolWorkerRow {
+                    worker: ManagedWorker {
+                        worker_id,
+                        launch_id: LaunchId::new(),
+                        lifecycle: ManagedWorkerLifecycle::Requested,
+                        service_endpoint: None,
+                        last_failure: None,
+                    },
+                    bootstrap_claims: None,
+                    readiness_started_at_unix_seconds: None,
+                },
+            )?;
+        }
+        self.schedule(now).await?;
+        self.status().map(|response| response.with_status(201))
+    }
+
+    fn status(&self) -> Result<Response> {
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let Some(pool) = load_pool(&sql)? else {
+            return route_error(404, "pool_not_found", "managed pool does not exist");
+        };
+        let workers = load_workers(&sql)?;
+        let exact_absence_proved = workers
+            .iter()
+            .all(|(_, row)| matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Absent { .. }));
+        Response::from_json(&ManagedPoolStatus {
+            pool: pool.initialization.pool,
+            profile: pool.initialization.profile,
+            draining: pool.draining,
+            workers: workers.into_iter().map(|(_, row)| row.worker).collect(),
+            retired_worker_count: pool.retired_worker_count,
+            retired_absence_digest: pool.retired_absence_digest,
+            exact_absence_proved,
+        })
+    }
+
+    async fn cancel(&self) -> Result<Response> {
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let Some(mut pool) = load_pool(&sql)? else {
+            return route_error(404, "pool_not_found", "managed pool does not exist");
+        };
+        pool.draining = true;
+        pool.updated_at_unix_seconds = unix_seconds();
+        save_pool(&sql, &pool)?;
+        self.mark_all_draining(&sql)?;
+        self.schedule(unix_seconds()).await?;
+        self.status()
+    }
+
+    async fn reconcile(&self) -> Result<()> {
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let Some(mut pool) = load_pool(&sql)? else {
+            return Ok(());
+        };
+        if !pool.draining {
+            let queue = self.queue_status(&pool).await?;
+            if queue.summary.state.is_terminal() {
+                pool.draining = true;
+                pool.updated_at_unix_seconds = unix_seconds();
+                save_pool(&sql, &pool)?;
+                self.mark_all_draining(&sql)?;
+            } else if queue.summary.pending_units > 0 {
+                self.refill_absent_slots(&sql, &mut pool, queue.summary.pending_units)?;
+            }
+        }
+        let workers = load_workers(&sql)?;
+        let Some((slot, mut row)) = select_worker(&workers, pool.next_slot) else {
+            return Ok(());
+        };
+        pool.next_slot = if workers.is_empty() {
+            0
+        } else {
+            (slot + 1) % u16::try_from(workers.len()).unwrap_or(u16::MAX)
+        };
+        pool.updated_at_unix_seconds = unix_seconds();
+        save_pool(&sql, &pool)?;
+        match self.reconcile_worker(&pool, &mut row).await {
+            Ok(()) => save_worker(&sql, slot, &row),
+            Err(ReconcileError::Infrastructure(error)) => Err(error),
+            Err(ReconcileError::Provider(failure)) => {
+                let provider_resource_id = provider_resource_id(&row.worker.lifecycle);
+                row.worker.last_failure = Some(failure.clone());
+                row.worker.lifecycle = if !failure.retryable
+                    && let Some(provider_resource_id) = provider_resource_id
+                {
+                    ManagedWorkerLifecycle::Draining {
+                        provider_resource_id,
+                    }
+                } else {
+                    ManagedWorkerLifecycle::Failed {
+                        failure: failure.clone(),
+                        provider_resource_id,
+                    }
+                };
+                if !failure.retryable {
+                    pool.draining = true;
+                    pool.updated_at_unix_seconds = unix_seconds();
+                    save_pool(&sql, &pool)?;
+                    self.mark_all_draining(&sql)?;
+                }
+                save_worker(&sql, slot, &row)
+            }
+        }
+    }
+
+    async fn reconcile_worker(
+        &self,
+        pool: &PoolRow,
+        row: &mut PoolWorkerRow,
+    ) -> ReconcileResult<()> {
+        match &row.worker.lifecycle {
+            ManagedWorkerLifecycle::Requested => {
+                if pool.draining {
+                    self.prove_worker_absence(pool, row, None).await?;
+                } else {
+                    row.worker.lifecycle = ManagedWorkerLifecycle::Launching {
+                        provider_resource_id: None,
+                    };
+                }
+            }
+            ManagedWorkerLifecycle::Launching {
+                provider_resource_id: None,
+            } if pool.draining => {
+                let observation = self
+                    .provider_call::<_, InspectWorkerResponse>(
+                        "/v1/inspect_worker",
+                        &InspectWorkerRequest {
+                            target: ProviderWorkerTarget {
+                                launch_id: row.worker.launch_id.clone(),
+                                provider_resource_id: None,
+                            },
+                            profile: pool.initialization.profile.clone(),
+                            service: pool.initialization.pool.service.clone(),
+                        },
+                    )
+                    .await?;
+                match observation.provider_resource_id {
+                    Some(provider_resource_id) => {
+                        row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
+                            provider_resource_id,
+                        };
+                    }
+                    None if observation.state == ProviderWorkerState::Absent => {
+                        self.prove_worker_absence(pool, row, None).await?;
+                    }
+                    None => {
+                        return Err(worker::Error::RustError(
+                            "provider observation omitted an existing resource id".to_owned(),
+                        )
+                        .into());
+                    }
+                }
+            }
+            ManagedWorkerLifecycle::Launching {
+                provider_resource_id: None,
+            } => self.ensure_worker(pool, row).await?,
+            ManagedWorkerLifecycle::Launching {
+                provider_resource_id: Some(provider_resource_id),
+            } => {
+                let provider_resource_id = provider_resource_id.clone();
+                if readiness_deadline_exceeded(pool, row, unix_seconds()) {
+                    return Err(ReconcileError::Provider(managed_failure(
+                        "service_readiness_timeout",
+                        "managed service did not become ready before its deadline",
+                        false,
+                    )));
+                }
+                let observation = self
+                    .provider_call::<_, InspectWorkerResponse>(
+                        "/v1/inspect_worker",
+                        &InspectWorkerRequest {
+                            target: ProviderWorkerTarget {
+                                launch_id: row.worker.launch_id.clone(),
+                                provider_resource_id: Some(provider_resource_id.clone()),
+                            },
+                            profile: pool.initialization.profile.clone(),
+                            service: pool.initialization.pool.service.clone(),
+                        },
+                    )
+                    .await?;
+                let status = self.managed_worker_queue_status(row).await?;
+                if observation.state != ProviderWorkerState::Active
+                    || row
+                        .bootstrap_claims
+                        .as_ref()
+                        .is_some_and(|claims| !claims.is_live_at(unix_seconds()))
+                {
+                    row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
+                        provider_resource_id,
+                    };
+                } else if status.authenticated && accept_service_endpoint(pool, row, &observation)?
+                {
+                    row.worker.lifecycle = ManagedWorkerLifecycle::Active {
+                        provider_resource_id,
+                        authenticated_at_unix_seconds: unix_seconds(),
+                    };
+                }
+            }
+            ManagedWorkerLifecycle::Active {
+                provider_resource_id,
+                ..
+            } => {
+                let provider_resource_id = provider_resource_id.clone();
+                let observation = self
+                    .provider_call::<_, InspectWorkerResponse>(
+                        "/v1/inspect_worker",
+                        &InspectWorkerRequest {
+                            target: ProviderWorkerTarget {
+                                launch_id: row.worker.launch_id.clone(),
+                                provider_resource_id: Some(provider_resource_id.clone()),
+                            },
+                            profile: pool.initialization.profile.clone(),
+                            service: pool.initialization.pool.service.clone(),
+                        },
+                    )
+                    .await?;
+                let status = self.managed_worker_queue_status(row).await?;
+                let service_ready = accept_service_endpoint(pool, row, &observation)?;
+                if pool.draining
+                    || observation.state != ProviderWorkerState::Active
+                    || !service_ready
+                    || (pool.initialization.pool.reuse == ManagedReusePolicy::SingleLease
+                        && status.lease_finished)
+                {
+                    row.worker.lifecycle = ManagedWorkerLifecycle::Draining {
+                        provider_resource_id,
+                    };
+                }
+            }
+            ManagedWorkerLifecycle::Draining {
+                provider_resource_id,
+            } => {
+                row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
+                    provider_resource_id: provider_resource_id.clone(),
+                };
+            }
+            ManagedWorkerLifecycle::Terminating {
+                provider_resource_id,
+            } => {
+                let provider_resource_id = provider_resource_id.clone();
+                self.provider_call::<_, TerminateWorkerResponse>(
+                    "/v1/terminate_worker",
+                    &TerminateWorkerRequest {
+                        provider_resource_id: provider_resource_id.clone(),
+                    },
+                )
+                .await?;
+                let absence = self
+                    .provider_call::<_, ProveAbsenceResponse>(
+                        "/v1/prove_absence",
+                        &ProveAbsenceRequest {
+                            target: ProviderWorkerTarget {
+                                launch_id: row.worker.launch_id.clone(),
+                                provider_resource_id: Some(provider_resource_id),
+                            },
+                            profile: pool.initialization.profile.clone(),
+                        },
+                    )
+                    .await?;
+                self.revoke_managed_worker(row).await?;
+                row.worker.lifecycle = ManagedWorkerLifecycle::Absent {
+                    proof: absence.proof,
+                };
+            }
+            ManagedWorkerLifecycle::Failed {
+                failure,
+                provider_resource_id,
+            } if failure.retryable => {
+                row.worker.lifecycle = ManagedWorkerLifecycle::Launching {
+                    provider_resource_id: provider_resource_id.clone(),
+                };
+            }
+            ManagedWorkerLifecycle::Failed {
+                provider_resource_id: Some(provider_resource_id),
+                ..
+            } if pool.draining => {
+                row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
+                    provider_resource_id: provider_resource_id.clone(),
+                };
+            }
+            ManagedWorkerLifecycle::Failed {
+                provider_resource_id: None,
+                ..
+            } if pool.draining => self.prove_worker_absence(pool, row, None).await?,
+            ManagedWorkerLifecycle::Failed { .. } | ManagedWorkerLifecycle::Absent { .. } => {}
+        }
+        Ok(())
+    }
+
+    async fn ensure_worker(&self, pool: &PoolRow, row: &mut PoolWorkerRow) -> ReconcileResult<()> {
+        let claims = match &row.bootstrap_claims {
+            Some(claims) => claims.clone(),
+            None => BootstrapClaims {
+                queue_id: pool.initialization.pool.queue_id.clone(),
+                pool_id: pool.initialization.pool.pool_id.clone(),
+                worker_id: row.worker.worker_id.clone(),
+                launch_id: row.worker.launch_id.clone(),
+                profile_digest: pool.initialization.pool.profile_digest.clone(),
+                expires_at_unix_seconds: unix_seconds().saturating_add(BOOTSTRAP_LIFETIME_SECONDS),
+                bootstrap_id: BootstrapId::new()
+                    .map_err(|error| worker::Error::RustError(error.to_string()))?,
+            },
+        };
+        // persist claims before any remote call so every retry signs the same identity
+        row.bootstrap_claims = Some(claims.clone());
+        let sql = self.state.storage().sql();
+        let slot = worker_slot(&sql, &row.worker.worker_id)?
+            .ok_or_else(|| worker::Error::RustError("managed worker disappeared".to_owned()))?;
+        save_worker(&sql, slot, row)?;
+        self.register_bootstrap(&claims).await?;
+        let key = self.bootstrap_signing_key()?;
+        let token = key
+            .sign(&claims)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let response = self
+            .provider_call::<_, EnsureWorkerResponse>(
+                "/v1/ensure_worker",
+                &EnsureWorkerRequest {
+                    pool: pool.initialization.pool.clone(),
+                    profile: pool.initialization.profile.clone(),
+                    bootstrap_claims: claims,
+                    bootstrap_token: token.expose().to_owned(),
+                    bootstrap_url: pool.initialization.bootstrap_url.clone(),
+                },
+            )
+            .await?;
+        row.worker.lifecycle = ManagedWorkerLifecycle::Launching {
+            provider_resource_id: Some(response.provider_resource_id),
+        };
+        if pool.initialization.pool.service.is_some()
+            && row.readiness_started_at_unix_seconds.is_none()
+        {
+            row.readiness_started_at_unix_seconds = Some(unix_seconds());
+        }
+        Ok(())
+    }
+
+    async fn prove_worker_absence(
+        &self,
+        pool: &PoolRow,
+        row: &mut PoolWorkerRow,
+        provider_resource_id: Option<cloudeck_core::ProviderResourceId>,
+    ) -> ReconcileResult<()> {
+        let absence = self
+            .provider_call::<_, ProveAbsenceResponse>(
+                "/v1/prove_absence",
+                &ProveAbsenceRequest {
+                    target: ProviderWorkerTarget {
+                        launch_id: row.worker.launch_id.clone(),
+                        provider_resource_id,
+                    },
+                    profile: pool.initialization.profile.clone(),
+                },
+            )
+            .await?;
+        self.revoke_managed_worker(row).await?;
+        row.worker.lifecycle = ManagedWorkerLifecycle::Absent {
+            proof: absence.proof,
+        };
+        Ok(())
+    }
+
+    async fn register_bootstrap(&self, claims: &BootstrapClaims) -> Result<()> {
+        let body = serde_json::to_string(&ManagedWorkerRegistrationRequest {
+            claims: claims.clone(),
+        })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set(AUTHORITY_HEADER, GatewayAuthority::Admin.as_str())?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)));
+        let request =
+            Request::new_with_init(&format!("{INTERNAL_ORIGIN}/managed-worker/register"), &init)?;
+        let stub = self
+            .env
+            .durable_object(QUEUE_NAMESPACE_BINDING)?
+            .get_by_name(claims.queue_id.as_str())?;
+        let response = stub.fetch_with_request(request).await?;
+        if response.status_code() >= 300 {
+            return Err(worker::Error::RustError(
+                "queue rejected managed worker registration".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn managed_worker_queue_status(
+        &self,
+        row: &PoolWorkerRow,
+    ) -> Result<ManagedWorkerStatusResponse> {
+        let claims = row.bootstrap_claims.as_ref().ok_or_else(|| {
+            worker::Error::RustError("managed worker has no bootstrap claims".to_owned())
+        })?;
+        let body = serde_json::to_string(&ManagedWorkerStatusRequest {
+            worker_id: row.worker.worker_id.clone(),
+            launch_id: row.worker.launch_id.clone(),
+        })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set(AUTHORITY_HEADER, GatewayAuthority::Admin.as_str())?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)));
+        let request =
+            Request::new_with_init(&format!("{INTERNAL_ORIGIN}/managed-worker/status"), &init)?;
+        let stub = self
+            .env
+            .durable_object(QUEUE_NAMESPACE_BINDING)?
+            .get_by_name(claims.queue_id.as_str())?;
+        let mut response = stub.fetch_with_request(request).await?;
+        if response.status_code() >= 300 {
+            return Err(worker::Error::RustError(
+                "queue rejected managed worker status".to_owned(),
+            ));
+        }
+        response.json().await
+    }
+
+    async fn queue_status(&self, pool: &PoolRow) -> Result<OperatorStatus> {
+        let headers = Headers::new();
+        headers.set(AUTHORITY_HEADER, GatewayAuthority::Operator.as_str())?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers);
+        let request = Request::new_with_init(&format!("{INTERNAL_ORIGIN}/status"), &init)?;
+        let stub = self
+            .env
+            .durable_object(QUEUE_NAMESPACE_BINDING)?
+            .get_by_name(pool.initialization.pool.queue_id.as_str())?;
+        let mut response = stub.fetch_with_request(request).await?;
+        if response.status_code() >= 300 {
+            return Err(worker::Error::RustError(
+                "managed queue status is unavailable".to_owned(),
+            ));
+        }
+        response.json::<OperatorStatus>().await
+    }
+
+    async fn revoke_managed_worker(&self, row: &PoolWorkerRow) -> Result<()> {
+        let Some(claims) = row.bootstrap_claims.as_ref() else {
+            return Ok(());
+        };
+        let body = serde_json::to_string(&ManagedWorkerRevocationRequest {
+            worker_id: row.worker.worker_id.clone(),
+            launch_id: row.worker.launch_id.clone(),
+        })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set(AUTHORITY_HEADER, GatewayAuthority::Admin.as_str())?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)));
+        let request =
+            Request::new_with_init(&format!("{INTERNAL_ORIGIN}/managed-worker/revoke"), &init)?;
+        let stub = self
+            .env
+            .durable_object(QUEUE_NAMESPACE_BINDING)?
+            .get_by_name(claims.queue_id.as_str())?;
+        let response = stub.fetch_with_request(request).await?;
+        if response.status_code() >= 300 {
+            return Err(worker::Error::RustError(
+                "queue rejected managed worker revocation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn provider_call<T: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        request: &T,
+    ) -> ReconcileResult<R> {
+        let body = serde_json::to_string(request)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set("content-type", "application/json")?;
+        let token = self.env.secret(MODAL_PROVIDER_TOKEN_BINDING)?.to_string();
+        headers.set("authorization", &format!("Bearer {token}"))?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)));
+        let base_url = self
+            .env
+            .var(MODAL_PROVIDER_URL_BINDING)
+            .map(|value| value.to_string())
+            .or_else(|_| {
+                self.env
+                    .secret(MODAL_PROVIDER_URL_BINDING)
+                    .map(|value| value.to_string())
+            })?;
+        let base_url = base_url.trim_end_matches('/');
+        if !base_url.starts_with("https://") || base_url.len() > 2000 {
+            return Err(worker::Error::RustError(
+                "managed provider URL is not valid HTTPS".to_owned(),
+            )
+            .into());
+        }
+        let request = Request::new_with_init(&format!("{base_url}{path}"), &init)?;
+        let mut response = Fetch::Request(request).send().await.map_err(|_| {
+            ReconcileError::Provider(managed_failure(
+                "provider_unavailable",
+                "managed provider request outcome is uncertain",
+                true,
+            ))
+        })?;
+        let status = response.status_code();
+        if status >= 300 {
+            return Err(ReconcileError::Provider(provider_http_failure(status)));
+        }
+        let body = response.text().await.map_err(|_| {
+            ReconcileError::Provider(managed_failure(
+                "provider_unavailable",
+                "managed provider response outcome is uncertain",
+                true,
+            ))
+        })?;
+        if body.len() > MAX_PROVIDER_RESPONSE_BYTES {
+            return Err(ReconcileError::Provider(managed_failure(
+                "provider_contract",
+                "managed provider response exceeded its bound",
+                false,
+            )));
+        }
+        serde_json::from_str(&body).map_err(|_| {
+            ReconcileError::Provider(managed_failure(
+                "provider_contract",
+                "managed provider response is invalid",
+                false,
+            ))
+        })
+    }
+
+    fn bootstrap_signing_key(&self) -> Result<BootstrapSigningKey> {
+        let value = self.env.secret(BOOTSTRAP_SIGNING_KEY_BINDING)?.to_string();
+        BootstrapSigningKey::new(value).map_err(|error| worker::Error::RustError(error.to_string()))
+    }
+
+    fn mark_all_draining(&self, sql: &SqlStorage) -> Result<()> {
+        for (slot, mut row) in load_workers(sql)? {
+            row.worker.lifecycle = match row.worker.lifecycle {
+                ManagedWorkerLifecycle::Active {
+                    provider_resource_id,
+                    ..
+                }
+                | ManagedWorkerLifecycle::Launching {
+                    provider_resource_id: Some(provider_resource_id),
+                } => ManagedWorkerLifecycle::Draining {
+                    provider_resource_id,
+                },
+                lifecycle => lifecycle,
+            };
+            save_worker(sql, slot, &row)?;
+        }
+        Ok(())
+    }
+
+    fn refill_absent_slots(
+        &self,
+        sql: &SqlStorage,
+        pool: &mut PoolRow,
+        pending_units: u64,
+    ) -> Result<()> {
+        let mut remaining = pending_units;
+        for (slot, row) in load_workers(sql)? {
+            if remaining == 0
+                || !matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Absent { .. })
+            {
+                continue;
+            }
+            retire_worker(pool, &row.worker)?;
+            let launch_id = LaunchId::new();
+            let worker_id = WorkerId::new(format!("managed-{slot}-{launch_id}"))
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+            save_worker(
+                sql,
+                slot,
+                &PoolWorkerRow {
+                    worker: ManagedWorker {
+                        worker_id,
+                        launch_id,
+                        lifecycle: ManagedWorkerLifecycle::Requested,
+                        service_endpoint: None,
+                        last_failure: None,
+                    },
+                    bootstrap_claims: None,
+                    readiness_started_at_unix_seconds: None,
+                },
+            )?;
+            remaining -= 1;
+        }
+        save_pool(sql, pool)
+    }
+
+    fn needs_reconcile(&self) -> Result<bool> {
+        let sql = self.state.storage().sql();
+        create_schema(&sql)?;
+        let Some(pool) = load_pool(&sql)? else {
+            return Ok(false);
+        };
+        Ok(!pool.draining
+            || load_workers(&sql)?.iter().any(|(_, row)| {
+                !matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Absent { .. })
+            }))
+    }
+
+    async fn schedule(&self, at_unix_seconds: i64) -> Result<()> {
+        self.state
+            .storage()
+            .set_alarm(absolute_time(at_unix_seconds.saturating_mul(1_000)))
+            .await
+    }
+}
+
+fn accept_service_endpoint(
+    pool: &PoolRow,
+    row: &mut PoolWorkerRow,
+    observation: &InspectWorkerResponse,
+) -> Result<bool> {
+    let Some(service) = &pool.initialization.pool.service else {
+        if observation.service_endpoint.is_some() {
+            return Err(worker::Error::RustError(
+                "provider returned an unrequested managed service endpoint".to_owned(),
+            ));
+        }
+        return Ok(true);
+    };
+    let Some(endpoint) = &observation.service_endpoint else {
+        return Ok(false);
+    };
+    endpoint
+        .validate_for(service)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if row
+        .worker
+        .service_endpoint
+        .as_ref()
+        .is_some_and(|current| current != endpoint)
+    {
+        return Err(worker::Error::RustError(
+            "provider changed a managed service endpoint after readiness".to_owned(),
+        ));
+    }
+    row.worker.service_endpoint = Some(endpoint.clone());
+    Ok(true)
+}
+
+fn readiness_deadline_exceeded(pool: &PoolRow, row: &PoolWorkerRow, now: i64) -> bool {
+    let (Some(service), Some(started_at)) = (
+        pool.initialization.pool.service.as_ref(),
+        row.readiness_started_at_unix_seconds,
+    ) else {
+        return false;
+    };
+    readiness_expired(started_at, service.readiness.deadline_seconds(), now)
+}
+
+const fn readiness_expired(started_at: i64, deadline_seconds: u32, now: i64) -> bool {
+    now >= started_at.saturating_add(deadline_seconds as i64)
+}
+
+fn managed_failure(code: &str, message: &str, retryable: bool) -> ManagedWorkerFailure {
+    ManagedWorkerFailure::new(code, message, retryable)
+        .expect("static managed provider failure is valid")
+}
+
+fn provider_http_failure(status: u16) -> ManagedWorkerFailure {
+    match status {
+        408 | 425 | 429 | 500..=599 => managed_failure(
+            "provider_unavailable",
+            "managed provider operation is temporarily unavailable",
+            true,
+        ),
+        401 | 403 => managed_failure(
+            "provider_unauthorized",
+            "managed provider rejected CloudDeck authority",
+            false,
+        ),
+        409 => managed_failure(
+            "provider_conflict",
+            "managed provider state conflicts with the requested identity",
+            false,
+        ),
+        _ => managed_failure(
+            "provider_rejected",
+            "managed provider rejected the operation",
+            false,
+        ),
+    }
+}
+
+fn provider_resource_id(
+    lifecycle: &ManagedWorkerLifecycle,
+) -> Option<cloudeck_core::ProviderResourceId> {
+    match lifecycle {
+        ManagedWorkerLifecycle::Launching {
+            provider_resource_id,
+        }
+        | ManagedWorkerLifecycle::Failed {
+            provider_resource_id,
+            ..
+        } => provider_resource_id.clone(),
+        ManagedWorkerLifecycle::Active {
+            provider_resource_id,
+            ..
+        }
+        | ManagedWorkerLifecycle::Draining {
+            provider_resource_id,
+        }
+        | ManagedWorkerLifecycle::Terminating {
+            provider_resource_id,
+        } => Some(provider_resource_id.clone()),
+        ManagedWorkerLifecycle::Requested | ManagedWorkerLifecycle::Absent { .. } => None,
+    }
+}
+
+fn retire_worker(pool: &mut PoolRow, worker: &ManagedWorker) -> Result<()> {
+    let ManagedWorkerLifecycle::Absent { proof } = &worker.lifecycle else {
+        return Err(worker::Error::RustError(
+            "managed worker retirement needs absence proof".to_owned(),
+        ));
+    };
+    let commitment = serde_json::to_vec(&(
+        pool.retired_absence_digest.as_ref(),
+        &worker.worker_id,
+        &worker.launch_id,
+        proof,
+    ))
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    pool.retired_absence_digest = Some(Sha256Digest::from_bytes(Sha256::digest(commitment).into()));
+    pool.retired_worker_count = pool
+        .retired_worker_count
+        .checked_add(1)
+        .ok_or_else(|| worker::Error::RustError("retired worker count overflowed".to_owned()))?;
+    Ok(())
+}
+
+fn create_schema(sql: &SqlStorage) -> Result<()> {
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS pool (singleton INTEGER PRIMARY KEY CHECK (singleton = 0), \
+         value TEXT NOT NULL)",
+        None,
+    )?;
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS workers (slot INTEGER PRIMARY KEY, worker_id TEXT NOT NULL \
+         UNIQUE, launch_id TEXT NOT NULL UNIQUE, value TEXT NOT NULL)",
+        None,
+    )?;
+    Ok(())
+}
+
+fn load_pool(sql: &SqlStorage) -> Result<Option<PoolRow>> {
+    let value = sql
+        .exec("SELECT value FROM pool WHERE singleton = 0", None)?
+        .to_array::<ValueDto>()?
+        .into_iter()
+        .next();
+    value
+        .map(|value| decode(&value.value, "managed pool state"))
+        .transpose()
+}
+
+fn save_pool(sql: &SqlStorage, pool: &PoolRow) -> Result<()> {
+    sql.exec(
+        "INSERT OR REPLACE INTO pool (singleton, value) VALUES (0, ?)",
+        Some(vec![encode(pool)?.into()]),
+    )?;
+    Ok(())
+}
+
+fn load_workers(sql: &SqlStorage) -> Result<Vec<(u16, PoolWorkerRow)>> {
+    sql.exec("SELECT slot, value FROM workers ORDER BY slot ASC", None)?
+        .to_array::<WorkerValueDto>()?
+        .into_iter()
+        .map(|value| {
+            let slot = u16::try_from(value.slot).map_err(|_| {
+                worker::Error::RustError("managed worker slot is invalid".to_owned())
+            })?;
+            Ok((slot, decode(&value.value, "managed worker state")?))
+        })
+        .collect()
+}
+
+fn save_worker(sql: &SqlStorage, slot: u16, row: &PoolWorkerRow) -> Result<()> {
+    sql.exec(
+        "INSERT OR REPLACE INTO workers (slot, worker_id, launch_id, value) VALUES (?, ?, ?, ?)",
+        Some(vec![
+            i64::from(slot).into(),
+            row.worker.worker_id.as_str().into(),
+            row.worker.launch_id.as_str().into(),
+            encode(row)?.into(),
+        ]),
+    )?;
+    Ok(())
+}
+
+fn worker_slot(sql: &SqlStorage, worker_id: &WorkerId) -> Result<Option<u16>> {
+    sql.exec(
+        "SELECT slot FROM workers WHERE worker_id = ?",
+        Some(vec![worker_id.as_str().into()]),
+    )?
+    .to_array::<SlotDto>()?
+    .into_iter()
+    .next()
+    .map(|row| {
+        u16::try_from(row.slot)
+            .map_err(|_| worker::Error::RustError("managed worker slot is invalid".to_owned()))
+    })
+    .transpose()
+}
+
+fn select_worker(workers: &[(u16, PoolWorkerRow)], next_slot: u16) -> Option<(u16, PoolWorkerRow)> {
+    let start = workers
+        .iter()
+        .position(|(slot, _)| *slot >= next_slot)
+        .unwrap_or(0);
+    for active_fallback in [false, true] {
+        for offset in 0..workers.len() {
+            let candidate = &workers[(start + offset) % workers.len()];
+            let eligible = if active_fallback {
+                matches!(
+                    candidate.1.worker.lifecycle,
+                    ManagedWorkerLifecycle::Active { .. }
+                )
+            } else {
+                !matches!(
+                    candidate.1.worker.lifecycle,
+                    ManagedWorkerLifecycle::Active { .. } | ManagedWorkerLifecycle::Absent { .. }
+                )
+            };
+            if eligible {
+                return Some(candidate.clone());
+            }
+        }
+    }
+    None
+}
+
+fn encode(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| worker::Error::RustError(error.to_string()))
+}
+
+fn decode<T: DeserializeOwned>(value: &str, label: &str) -> Result<T> {
+    serde_json::from_str(value)
+        .map_err(|_| worker::Error::RustError(format!("stored {label} is invalid")))
+}
+
+fn valid_bootstrap_url(value: &str) -> bool {
+    value.starts_with("https://") && value.ends_with("/v1/work/bootstrap") && value.len() <= 2048
+}
+
+async fn read_json<T: DeserializeOwned>(request: &mut Request) -> Option<T> {
+    serde_json::from_str(&request.text().await.ok()?).ok()
+}
+
+fn gateway_authority(request: &Request) -> GatewayAuthority {
+    request
+        .headers()
+        .get(AUTHORITY_HEADER)
+        .ok()
+        .flatten()
+        .map_or(GatewayAuthority::Anonymous, |value| {
+            GatewayAuthority::parse(&value)
+        })
+}
+
+fn absolute_time(millis: i64) -> ScheduledTime {
+    ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(millis as f64)))
+}
+
+#[derive(Deserialize)]
+struct ValueDto {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct WorkerValueDto {
+    slot: i64,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct SlotDto {
+    slot: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use cloudeck_core::{
+        LaunchId, ManagedWorker, ManagedWorkerLifecycle, ProviderResourceId, WorkerId,
+    };
+
+    use super::{PoolWorkerRow, provider_http_failure, readiness_expired, select_worker};
+
+    fn worker(slot: u16, lifecycle: ManagedWorkerLifecycle) -> (u16, PoolWorkerRow) {
+        (
+            slot,
+            PoolWorkerRow {
+                worker: ManagedWorker {
+                    worker_id: WorkerId::new(format!("worker-{slot}")).unwrap(),
+                    launch_id: LaunchId::new(),
+                    lifecycle,
+                    service_endpoint: None,
+                    last_failure: None,
+                },
+                bootstrap_claims: None,
+                readiness_started_at_unix_seconds: None,
+            },
+        )
+    }
+
+    fn active(slot: u16) -> (u16, PoolWorkerRow) {
+        worker(
+            slot,
+            ManagedWorkerLifecycle::Active {
+                provider_resource_id: ProviderResourceId::new(format!("sb-{slot}")).unwrap(),
+                authenticated_at_unix_seconds: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn reconciliation_prioritizes_incomplete_workers_before_active_workers() {
+        let workers = vec![active(0), worker(1, ManagedWorkerLifecycle::Requested)];
+
+        assert_eq!(select_worker(&workers, 0).unwrap().0, 1);
+    }
+
+    #[test]
+    fn active_worker_inspection_rotates_from_the_persisted_cursor() {
+        let workers = vec![active(0), active(1), active(2)];
+
+        assert_eq!(select_worker(&workers, 0).unwrap().0, 0);
+        assert_eq!(select_worker(&workers, 1).unwrap().0, 1);
+        assert_eq!(select_worker(&workers, 2).unwrap().0, 2);
+    }
+
+    #[test]
+    fn readiness_deadline_is_inclusive_and_overflow_safe() {
+        assert!(!readiness_expired(100, 30, 129));
+        assert!(readiness_expired(100, 30, 130));
+        assert!(readiness_expired(i64::MAX, 30, i64::MAX));
+    }
+
+    #[test]
+    fn provider_status_classification_separates_retryable_uncertainty() {
+        assert!(provider_http_failure(503).retryable);
+        assert!(provider_http_failure(429).retryable);
+        assert!(!provider_http_failure(409).retryable);
+        assert!(!provider_http_failure(401).retryable);
+    }
+}

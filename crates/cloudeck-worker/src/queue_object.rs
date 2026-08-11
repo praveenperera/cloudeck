@@ -7,8 +7,10 @@
 #![allow(missing_docs)]
 
 use cloudeck_core::{
-    QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
-    WorkHandshakeResult, WorkProtocolRequest, WorkProtocolResponse,
+    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus,
+    QueueInitializationResponse, QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode,
+    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest,
+    WorkProtocolResponse, WorkerCredential,
 };
 use worker::{
     DurableObject, Env, Request, Response, Result, State, console_error, durable::ScheduledTime,
@@ -16,7 +18,10 @@ use worker::{
 };
 
 use crate::{
-    authority::{AUTHORITY_HEADER, GatewayAuthority, QueueAuthority, bearer_credential},
+    authority::{
+        AUTHORITY_HEADER, BOOTSTRAP_SIGNING_KEY_BINDING, GatewayAuthority, QueueAuthority,
+        bearer_credential,
+    },
     gateway::{
         action_queue_id, handshake_error, handshake_error_with_message, protocol_error,
         protocol_error_with_message, route_error,
@@ -27,7 +32,11 @@ use crate::{
     },
     store::{QueueRow, QueueStore, sqlite::SqliteQueueStore},
     unix_seconds,
-    wire::{OperatorStatus, QueueInitializationRequest, QueueInitializationResponse, WorkerStatus},
+    wire::{
+        BootstrapExchangeRequest, BootstrapExchangeResponse, ManagedWorkerRegistrationRequest,
+        ManagedWorkerRevocationRequest, ManagedWorkerStatusRequest, ManagedWorkerStatusResponse,
+        QueueInitializationRequest, WorkerStatus,
+    },
 };
 
 /// Delay before a retry when an alarm handler fails for a recoverable reason
@@ -45,11 +54,12 @@ const ALARM_RETRY_SECONDS: i64 = 30;
 #[durable_object(alarm)]
 pub struct QueueDurableObject {
     state: State,
+    env: Env,
 }
 
 impl DurableObject for QueueDurableObject {
-    fn new(state: State, _env: Env) -> Self {
-        Self { state }
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
     }
 
     async fn fetch(&self, request: Request) -> Result<Response> {
@@ -58,9 +68,23 @@ impl DurableObject for QueueDurableObject {
         let now = unix_seconds();
         match request.path().as_str() {
             "/init" => self.initialize(&mut request, authority, now).await,
+            "/init-managed" => self.initialize_managed(&mut request, authority, now).await,
             "/status" => self.status(&mut request, authority, now).await,
             "/work" => self.work(&mut request, authority, now).await,
             "/handshake" => self.handshake(&mut request, authority, now).await,
+            "/managed-worker/register" => {
+                self.register_managed_worker(&mut request, authority, now)
+                    .await
+            }
+            "/managed-worker/status" => {
+                self.managed_worker_status(&mut request, authority, now)
+                    .await
+            }
+            "/managed-worker/revoke" => {
+                self.revoke_managed_worker(&mut request, authority, now)
+                    .await
+            }
+            "/bootstrap" => self.bootstrap(&mut request, now).await,
             _ => route_error(404, "not_found", "unknown durable object route"),
         }
     }
@@ -84,6 +108,230 @@ impl DurableObject for QueueDurableObject {
 }
 
 impl QueueDurableObject {
+    /// Returns durable queue facts used by the managed pool reconciler
+    async fn managed_worker_status(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Admin {
+            return route_error(
+                401,
+                "unauthorized",
+                "managed worker status needs internal authority",
+            );
+        }
+        let Ok(body) = request.text().await else {
+            return route_error(400, "invalid_request", "managed worker status is not valid");
+        };
+        let Ok(request) = serde_json::from_str::<ManagedWorkerStatusRequest>(&body) else {
+            return route_error(400, "invalid_request", "managed worker status is not valid");
+        };
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        match QueueService::new(&mut store, now)
+            .managed_worker_status(&request.worker_id, &request.launch_id)
+        {
+            Ok(Some((authenticated, lease_finished))) => {
+                Response::from_json(&ManagedWorkerStatusResponse {
+                    authenticated,
+                    lease_finished,
+                })
+            }
+            Ok(None) => route_error(404, "worker_not_found", "managed worker is not registered"),
+            Err(error) => route_failure(&error),
+        }
+    }
+
+    /// Creates a queue whose only worker authority comes from one managed pool
+    async fn initialize_managed(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Admin {
+            return route_error(
+                401,
+                "unauthorized",
+                "managed queue initialization needs the admin token",
+            );
+        }
+        let Ok(body) = request.text().await else {
+            return route_error(400, "invalid_request", "managed queue body is not valid");
+        };
+        let Ok(request) = serde_json::from_str::<ManagedQueueInitializationRequest>(&body) else {
+            return route_error(400, "invalid_request", "managed queue body is not valid");
+        };
+        if request.request.queue_id != request.pool.queue_id {
+            return route_error(
+                400,
+                "invalid_request",
+                "managed queue and pool identities differ",
+            );
+        }
+        let initialization = QueueInitialization {
+            request: request.request,
+            units: request.units,
+            worker_source: crate::store::QueueWorkerSource::Managed {
+                pool_id: request.pool.pool_id,
+                reuse: request.pool.reuse,
+            },
+        };
+        let mut store = self.open();
+        if let Err(error) = store.create_schema() {
+            return route_failure(&ServiceError::Store(error));
+        }
+        let (reservation, state) = match create_queue(&mut store, &initialization, now) {
+            Ok(outcome) => outcome,
+            Err(error) => return route_failure(&error),
+        };
+        self.reconcile_alarm(
+            Some(initialization.request.deadline_unix_seconds),
+            AlarmUpdate::OnlyEarlier,
+        )
+        .await?;
+        Response::from_json(&QueueInitializationResponse {
+            queue_id: initialization.request.queue_id,
+            created: reservation == QueueReservation::Created,
+            state,
+        })
+    }
+
+    /// Registers one expected managed worker before a provider launch
+    async fn register_managed_worker(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Admin {
+            return route_error(
+                401,
+                "unauthorized",
+                "managed worker registration needs the admin token",
+            );
+        }
+        let Ok(body) = request.text().await else {
+            return route_error(400, "invalid_request", "managed worker body is not valid");
+        };
+        let Ok(registration) = serde_json::from_str::<ManagedWorkerRegistrationRequest>(&body)
+        else {
+            return route_error(400, "invalid_request", "managed worker body is not valid");
+        };
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        match QueueService::new(&mut store, now).register_managed_worker(&registration.claims) {
+            Ok(()) => Response::empty().map(|response| response.with_status(204)),
+            Err(error) => route_failure(&error),
+        }
+    }
+
+    /// Revokes one managed worker only after its pool proves provider absence
+    async fn revoke_managed_worker(
+        &self,
+        request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Admin {
+            return route_error(
+                401,
+                "unauthorized",
+                "managed worker revocation needs internal authority",
+            );
+        }
+        let Ok(body) = request.text().await else {
+            return route_error(400, "invalid_request", "managed worker body is not valid");
+        };
+        let Ok(revocation) = serde_json::from_str::<ManagedWorkerRevocationRequest>(&body) else {
+            return route_error(400, "invalid_request", "managed worker body is not valid");
+        };
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        match QueueService::new(&mut store, now)
+            .revoke_managed_worker(&revocation.worker_id, &revocation.launch_id)
+        {
+            Ok(()) => Response::empty().map(|response| response.with_status(204)),
+            Err(error) => route_failure(&error),
+        }
+    }
+
+    /// Exchanges one signed and unspent bootstrap for worker-specific authority
+    async fn bootstrap(&self, request: &mut Request, now: i64) -> Result<Response> {
+        let Ok(body) = request.text().await else {
+            return route_error(400, "invalid_request", "bootstrap body is not valid");
+        };
+        let Ok(exchange) = serde_json::from_str::<BootstrapExchangeRequest>(&body) else {
+            return route_error(400, "invalid_request", "bootstrap body is not valid");
+        };
+        let Some(token) = exchange.token() else {
+            return route_error(401, "unauthorized", "bootstrap token is not valid");
+        };
+        let key = match self.bootstrap_signing_key() {
+            Ok(key) => key,
+            Err(response) => return response,
+        };
+        let Ok(claims) = key.verify(&token) else {
+            return route_error(401, "unauthorized", "bootstrap token is not valid");
+        };
+        if claims.queue_id != exchange.queue_id || !claims.is_live_at(now) {
+            return route_error(401, "unauthorized", "bootstrap token is not valid");
+        }
+        let credential = match WorkerCredential::generate() {
+            Ok(credential) => credential,
+            Err(_) => {
+                return route_error(
+                    503,
+                    "state_unavailable",
+                    "worker authority could not be generated",
+                );
+            }
+        };
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        if let Err(error) =
+            QueueService::new(&mut store, now).consume_managed_bootstrap(&claims, &credential)
+        {
+            return route_failure(&error);
+        }
+        Response::from_json(&BootstrapExchangeResponse {
+            queue_id: claims.queue_id,
+            worker_id: claims.worker_id,
+            worker_token: credential.expose().to_owned(),
+        })
+    }
+
+    fn bootstrap_signing_key(&self) -> std::result::Result<BootstrapSigningKey, Result<Response>> {
+        let value = self
+            .env
+            .secret(BOOTSTRAP_SIGNING_KEY_BINDING)
+            .map_err(|_| {
+                route_error(
+                    503,
+                    "not_configured",
+                    "managed worker bootstrap is not configured",
+                )
+            })?
+            .to_string();
+        BootstrapSigningKey::new(value).map_err(|_| {
+            route_error(
+                503,
+                "not_configured",
+                "managed worker bootstrap is not configured",
+            )
+        })
+    }
+
     /// Creates the queue this object owns, or confirms an identical one exists
     async fn initialize(
         &self,
@@ -127,11 +375,11 @@ impl QueueDurableObject {
         )
         .await?;
 
-        Response::from_json(&QueueInitializationResponse::new(
-            initialization.request.queue_id,
-            reservation,
+        Response::from_json(&QueueInitializationResponse {
+            queue_id: initialization.request.queue_id,
+            created: reservation == QueueReservation::Created,
             state,
-        ))
+        })
     }
 
     /// Returns queue status in operator or worker detail
@@ -235,6 +483,11 @@ impl QueueDurableObject {
             Ok(authority) => authority,
             Err(error) => return handshake_failure(&error),
         };
+        if let Some(expected) = queue_authority.managed_worker_id()
+            && expected != &handshake.worker_id
+        {
+            return handshake_error(401, WorkErrorCode::Unauthorized, false);
+        }
         let Some(credential_hash) = queue_authority.worker_credential_hash() else {
             return handshake_error(401, WorkErrorCode::Unauthorized, false);
         };
@@ -349,6 +602,14 @@ fn resolve_authority(
             let credential =
                 bearer_credential(header.as_deref()).ok_or(ServiceError::Unauthorized)?;
             let service = QueueService::new(store, now);
+            if let Some((credential_hash, worker_id)) =
+                service.managed_worker_for_credential(&credential)?
+            {
+                return Ok(QueueAuthority::ManagedWorker {
+                    credential_hash,
+                    worker_id,
+                });
+            }
             service
                 .worker_credential_hash(&credential)?
                 .map(QueueAuthority::Worker)

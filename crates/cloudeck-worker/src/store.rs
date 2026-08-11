@@ -13,9 +13,10 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    CapabilityDigest, LeaseId, MaximumActiveLeases, MutationId, QueueClaimMode, QueueRequest,
-    QueueState, RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent,
-    WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
+    MaximumActiveLeases, MutationId, QueueClaimMode, QueueRequest, QueueState, RequestDigest,
+    WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState,
+    WorkerCredentialHash, WorkerId,
 };
 use thiserror::Error;
 
@@ -41,12 +42,37 @@ pub struct QueueRow {
     pub controls: QueueControlRow,
     /// Current aggregate lifecycle
     pub state: QueueState,
-    /// SHA-256 verifier for the queue-scoped worker credential
-    pub credential_hash: WorkerCredentialHash,
+    /// Exclusive source of workers authorized for this queue
+    pub worker_source: QueueWorkerSource,
     /// Creation time as Unix seconds
     pub created_at: i64,
     /// Latest change time as Unix seconds
     pub updated_at: i64,
+}
+
+/// Exclusive worker authority source for one queue
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueWorkerSource {
+    /// Caller-operated workers share one queue-scoped credential verifier
+    External(WorkerCredentialHash),
+    /// CloudDeck-managed workers use worker-specific bootstrap admissions
+    Managed {
+        /// Exact pool that owns worker lifecycle
+        pool_id: ManagedPoolId,
+        /// Queue-enforced resource reuse policy
+        reuse: ManagedReusePolicy,
+    },
+}
+
+impl QueueRow {
+    /// Returns the verifier for an external-worker queue
+    #[must_use]
+    pub fn external_credential_hash(&self) -> Option<WorkerCredentialHash> {
+        match self.worker_source {
+            QueueWorkerSource::External(hash) => Some(hash),
+            QueueWorkerSource::Managed { .. } => None,
+        }
+    }
 }
 
 /// One independently claimable durable work unit
@@ -346,6 +372,19 @@ pub struct WorkerAdmissionRow {
     pub expires_at: i64,
 }
 
+/// One expected or consumed managed worker bootstrap admission
+#[derive(Debug, Clone)]
+pub struct ManagedWorkerAdmissionRow {
+    /// Exact signed claims registered before provider launch
+    pub claims: BootstrapClaims,
+    /// Worker-specific runtime credential verifier after exchange
+    pub credential_hash: Option<WorkerCredentialHash>,
+    /// Time at which the one-time bootstrap was consumed
+    pub consumed_at: Option<i64>,
+    /// Time of the first accepted lease completion or failure
+    pub lease_finished_at: Option<i64>,
+}
+
 /// Stable append-only unit event kind
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitEventKind {
@@ -529,6 +568,27 @@ pub trait QueueStore {
 
     /// Returns the earliest worker capability admission expiry
     fn earliest_worker_admission_expiry(&self) -> Result<Option<i64>, StoreError>;
+
+    /// Returns one expected managed worker bootstrap by worker identity
+    fn managed_worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError>;
+
+    /// Returns a managed worker admission by runtime credential verifier
+    fn managed_worker_admission_by_credential(
+        &self,
+        credential_hash: WorkerCredentialHash,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError>;
+
+    /// Inserts or replaces one managed worker bootstrap admission
+    fn put_managed_worker_admission(
+        &mut self,
+        admission: &ManagedWorkerAdmissionRow,
+    ) -> Result<(), StoreError>;
+
+    /// Deletes one exact managed worker bootstrap admission
+    fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError>;
 
     /// Appends one unit event and returns its queue-wide sequence
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError>;

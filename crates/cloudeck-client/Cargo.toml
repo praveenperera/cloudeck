@@ -1,0 +1,14 @@
+[package]
+name = "cloudeck-client"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+cloudeck-core.workspace = true
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.49.0", features = ["time"] }
+url = "2.5.8"

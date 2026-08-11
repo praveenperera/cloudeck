@@ -36,9 +36,9 @@ use crate::store::{
 ///
 /// A caller retries an uncertain delivery within seconds, so one hour covers
 /// every realistic retry while bounding the row count of a long-running queue,
-/// which ExecDeck's on-disk store does not need to do. A queue whose leases run
-/// longer than that scales the window up; see [`reap`]. Only renewals are
-/// pruned; every other replay record is kept for the life of the queue.
+/// while a queue whose leases run longer than that scales the window up; see
+/// [`reap`]. Only renewals are pruned; every other replay record is kept for the
+/// life of the queue.
 pub const MUTATION_RETENTION_SECONDS: i64 = 60 * 60;
 
 /// Largest count that survives the JavaScript number boundary intact
@@ -70,11 +70,25 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         action: WorkAction,
         authority: QueueAuthority,
     ) -> Result<WorkResult, ServiceError> {
-        let worker_hash = match (requires_operator(&action), authority) {
+        let managed_worker_id = authority.managed_worker_id().cloned();
+        let finishes_lease = matches!(action, WorkAction::Complete(_) | WorkAction::Fail(_));
+        let worker_hash = match (requires_operator(&action), &authority) {
             (true, QueueAuthority::Operator) => None,
-            (false, QueueAuthority::Worker(credential_hash)) => Some(credential_hash),
+            (false, QueueAuthority::Worker(credential_hash)) => Some(*credential_hash),
+            (
+                false,
+                QueueAuthority::ManagedWorker {
+                    credential_hash, ..
+                },
+            ) => Some(*credential_hash),
             _ => return Err(ServiceError::Unauthorized),
         };
+
+        if let Some(expected) = &managed_worker_id
+            && action_worker_id(&action) != Some(expected)
+        {
+            return Err(ServiceError::Unauthorized);
+        }
 
         if let Some(credential_hash) = worker_hash {
             self.prepare_worker_action(&action, credential_hash)?;
@@ -83,6 +97,9 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         let result = self.execute_action(action)?;
         if let (Some(credential_hash), Some(worker_id)) = (worker_hash, worker_id) {
             self.refresh_worker_admission(&worker_id, credential_hash)?;
+        }
+        if finishes_lease && let Some(worker_id) = managed_worker_id {
+            self.mark_managed_lease_finished(&worker_id)?;
         }
         Ok(result)
     }

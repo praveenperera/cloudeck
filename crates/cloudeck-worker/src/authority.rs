@@ -6,13 +6,15 @@
 //! an unrecognized credential for the object to check. No credential is ever
 //! logged or persisted in plaintext.
 
-use cloudeck_core::{WorkAction, WorkerCredential, WorkerCredentialHash};
+use cloudeck_core::{WorkAction, WorkerCredential, WorkerCredentialHash, WorkerId};
 use thiserror::Error;
 
 /// Deployment secret that authorizes queue initialization
 pub const ADMIN_TOKEN_BINDING: &str = "CLOUDECK_ADMIN_TOKEN";
 /// Deployment secret that authorizes operator inspection and intervention
 pub const OPERATOR_TOKEN_BINDING: &str = "CLOUDECK_OPERATOR_TOKEN";
+/// Deployment secret used only for managed worker bootstrap signatures
+pub const BOOTSTRAP_SIGNING_KEY_BINDING: &str = "CLOUDECK_BOOTSTRAP_SIGNING_KEY";
 /// Internal header carrying the authority the gateway proved
 pub const AUTHORITY_HEADER: &str = "x-cloudeck-authority";
 
@@ -54,7 +56,7 @@ impl GatewayAuthority {
 }
 
 /// Authority a queue Durable Object accepted for one request
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueAuthority {
     /// Deployment administrator
     Admin,
@@ -62,21 +64,40 @@ pub enum QueueAuthority {
     Operator,
     /// Holder of this queue's worker credential under the current verifier
     Worker(WorkerCredentialHash),
+    /// CloudDeck-managed worker bound to one exact identity
+    ManagedWorker {
+        /// Worker-specific runtime credential verifier
+        credential_hash: WorkerCredentialHash,
+        /// Only worker identity this credential may operate
+        worker_id: WorkerId,
+    },
 }
 
 impl QueueAuthority {
     /// Returns whether this authority may run operator-only actions
     #[must_use]
-    pub const fn is_operator(self) -> bool {
+    pub const fn is_operator(&self) -> bool {
         matches!(self, Self::Operator)
     }
 
     /// Returns the verifier generation proven for a worker request
     #[must_use]
-    pub const fn worker_credential_hash(self) -> Option<WorkerCredentialHash> {
+    pub const fn worker_credential_hash(&self) -> Option<WorkerCredentialHash> {
         match self {
-            Self::Worker(hash) => Some(hash),
+            Self::Worker(hash) => Some(*hash),
+            Self::ManagedWorker {
+                credential_hash, ..
+            } => Some(*credential_hash),
             Self::Admin | Self::Operator => None,
+        }
+    }
+
+    /// Returns the required worker identity for managed authority
+    #[must_use]
+    pub fn managed_worker_id(&self) -> Option<&WorkerId> {
+        match self {
+            Self::ManagedWorker { worker_id, .. } => Some(worker_id),
+            Self::Admin | Self::Operator | Self::Worker(_) => None,
         }
     }
 }
@@ -123,9 +144,9 @@ impl DeploymentAuthorities {
 
 /// Returns whether an action requires operator authority
 ///
-/// This mirrors ExecDeck's split: inspection beyond the aggregate summary, and
-/// every intervention in a running queue, belongs to an operator rather than to
-/// a worker holding the queue credential.
+/// Inspection beyond the aggregate summary and every intervention in a running
+/// queue belong to an operator rather than to a worker holding the queue
+/// credential.
 #[must_use]
 pub const fn requires_operator(action: &WorkAction) -> bool {
     matches!(

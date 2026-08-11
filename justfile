@@ -7,6 +7,9 @@ clippy:
 test:
     cargo test --workspace --all-targets --all-features
 
+modal-test:
+    cd providers/modal && uv run --group dev pytest
+
 wasm:
     worker-build crates/cloudeck-worker --release --out-dir ../../build
 
@@ -25,7 +28,7 @@ dashboard-test:
 dashboard:
     pnpm --dir dashboard dev
 
-check: fmt clippy test wasm dashboard-check
+check: fmt clippy test modal-test wasm dashboard-check
 
 dev:
     npx wrangler@4.120.1 dev

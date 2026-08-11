@@ -1,8 +1,12 @@
 # CloudDeck
 
 CloudDeck is a durable pull queue that runs as one Cloudflare Worker
-deployment. It serves ExecDeck work protocol v1, so a worker written against
-ExecDeck talks to CloudDeck without change.
+deployment. It owns work protocol v1. Existing workers that use the same
+protocol can talk to CloudDeck without change.
+
+CloudDeck can use caller-operated external workers or optional
+[managed worker pools](docs/managed-worker-pools.md). Managed pools add explicit provider capacity,
+one-time worker bootstrap, durable launch recovery, teardown, and exact absence proof.
 
 Each queue lives in its own SQLite-backed Durable Object. The object owns every
 durable decision for that queue: authentication, unit state, leases, mutation
@@ -31,6 +35,16 @@ replay, the event audit, and lease expiry.
                     ┌──────────────────────────────────────┐
                     │ QueueCatalogDurableObject            │
                     │ initialized queue ids + labels       │
+                    └──────────────────────────────────────┘
+
+                    ┌──────────────────────────────────────┐
+                    │ WorkerProfileCatalogDurableObject    │
+                    │ immutable launch profiles            │
+                    └──────────────────────────────────────┘
+
+                    ┌──────────────────────────────────────┐
+                    │ ManagedWorkerPoolDurableObject       │
+                    │ provider lifecycle + absence proof   │
                     └──────────────────────────────────────┘
 ```
 
@@ -75,7 +89,7 @@ lease instead of a stored record.
 
 ### Secrets
 
-The deployment needs two secrets. Each must be 32 to 256 visible ASCII bytes,
+External queues need two secrets. Each must be 32 to 256 visible ASCII bytes,
 and the two values must differ.
 
 ```sh
@@ -83,6 +97,9 @@ openssl rand -hex 32                       # generate a value for each
 npx wrangler secret put CLOUDECK_ADMIN_TOKEN
 npx wrangler secret put CLOUDECK_OPERATOR_TOKEN
 ```
+
+Managed pools also need the bootstrap signing key, public CloudDeck URL, Modal adapter URL, and
+adapter token. See [Managed worker pools](docs/managed-worker-pools.md#configure-managed-pools).
 
 If either secret is missing, malformed, or equal to the other, the deployment
 answers `GET /v1/ready` with 503 and rejects every other route. The reason goes
@@ -107,6 +124,8 @@ uploading.
 bindings = [
   { name = "QUEUES", class_name = "QueueDurableObject" },
   { name = "QUEUE_CATALOG", class_name = "QueueCatalogDurableObject" },
+  { name = "WORKER_PROFILES", class_name = "WorkerProfileCatalogDurableObject" },
+  { name = "MANAGED_POOLS", class_name = "ManagedWorkerPoolDurableObject" },
 ]
 
 [[migrations]]
@@ -116,6 +135,14 @@ new_sqlite_classes = ["QueueDurableObject"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["QueueCatalogDurableObject"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["WorkerProfileCatalogDurableObject"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["ManagedWorkerPoolDurableObject"]
 ```
 
 The `v1` migration creates `QueueDurableObject` as a SQLite-backed class on the
@@ -130,7 +157,7 @@ existing queue that was created before this migration.
 
 Capability admission adds an application SQL table, not a Durable Object class
 migration. Deploy this CloudDeck version before you create a capability-bound
-queue or start an ExecDeck typed worker that requires the handshake route.
+queue or start a typed worker that requires the handshake route.
 Existing queue requests have no capability binding and keep their old behavior.
 
 Queue claim pause state uses an ordered application SQL migration. Existing
@@ -140,10 +167,11 @@ it next receives a request; it does not need a Wrangler class migration.
 ## Local development
 
 ```sh
-just check       # fmt, clippy, tests, and the WASM build
+just check       # Rust checks, Modal tests, WASM build, and dashboard checks
 just fmt         # cargo fmt --all -- --check
 just clippy      # cargo clippy --workspace --all-targets --all-features -- -D warnings
 just test        # cargo test --workspace --all-targets --all-features
+just modal-test  # Modal adapter unit tests
 just wasm        # worker-build only
 just dev         # npx wrangler@4.120.1 dev
 just dashboard-install # install dashboard packages
@@ -214,6 +242,10 @@ cloudeck unit inspect <unit-id>
 cloudeck queue pause <queue-id>
 cloudeck queue resume <queue-id>
 cloudeck queue cancel <queue-id> --yes
+cloudeck profile list
+cloudeck profile show <profile-id>
+cloudeck pool status <pool-id>
+cloudeck pool cancel <pool-id> --yes
 ```
 
 Use `--json` for one machine-readable JSON document. Mutating commands generate

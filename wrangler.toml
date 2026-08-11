@@ -9,6 +9,8 @@ command = "worker-build crates/cloudeck-worker --release --out-dir ../../build"
 bindings = [
   { name = "QUEUES", class_name = "QueueDurableObject" },
   { name = "QUEUE_CATALOG", class_name = "QueueCatalogDurableObject" },
+  { name = "WORKER_PROFILES", class_name = "WorkerProfileCatalogDurableObject" },
+  { name = "MANAGED_POOLS", class_name = "ManagedWorkerPoolDurableObject" },
 ]
 
 [[migrations]]
@@ -18,3 +20,11 @@ new_sqlite_classes = ["QueueDurableObject"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["QueueCatalogDurableObject"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["WorkerProfileCatalogDurableObject"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["ManagedWorkerPoolDurableObject"]

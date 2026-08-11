@@ -6,12 +6,15 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use cloudeck_core::{LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerId};
+use cloudeck_core::{
+    LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+};
 
 use super::{
-    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus, MutationOperation,
-    MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow, UnitStats,
-    UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
+    CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
+    ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
+    StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow,
+    WorkerRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -23,6 +26,7 @@ pub struct MemoryQueueStore {
     mutations: BTreeMap<MutationId, MutationRow>,
     workers: BTreeMap<WorkerId, WorkerRow>,
     worker_admissions: BTreeMap<WorkerId, WorkerAdmissionRow>,
+    managed_worker_admissions: BTreeMap<WorkerId, ManagedWorkerAdmissionRow>,
     events: Vec<(WorkUnitId, WorkUnitEvent)>,
 }
 
@@ -302,6 +306,38 @@ impl QueueStore for MemoryQueueStore {
             .values()
             .map(|admission| admission.expires_at)
             .min())
+    }
+
+    fn managed_worker_admission(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
+        Ok(self.managed_worker_admissions.get(worker_id).cloned())
+    }
+
+    fn managed_worker_admission_by_credential(
+        &self,
+        credential_hash: WorkerCredentialHash,
+    ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
+        Ok(self
+            .managed_worker_admissions
+            .values()
+            .find(|admission| admission.credential_hash == Some(credential_hash))
+            .cloned())
+    }
+
+    fn put_managed_worker_admission(
+        &mut self,
+        admission: &ManagedWorkerAdmissionRow,
+    ) -> Result<(), StoreError> {
+        self.managed_worker_admissions
+            .insert(admission.claims.worker_id.clone(), admission.clone());
+        Ok(())
+    }
+
+    fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {
+        self.managed_worker_admissions.remove(worker_id);
+        Ok(())
     }
 
     fn append_unit_event(&mut self, event: NewUnitEvent<'_>) -> Result<u64, StoreError> {

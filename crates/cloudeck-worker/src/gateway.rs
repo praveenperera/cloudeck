@@ -7,9 +7,10 @@
 //! worker sent, including whitespace and key order.
 
 use cloudeck_core::{
-    QueueSummary, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest,
-    WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest,
-    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerCredential,
+    ManagedPoolId, ManagedQueueInitializationRequest, QueueSummary, StoredWorkerProfile,
+    WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
+    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
+    WorkResult, WorkerCredential, WorkerProfile, WorkerProfileId,
 };
 use serde::Deserialize;
 use worker::{
@@ -27,7 +28,11 @@ use crate::{
         CatalogOperationKind, CatalogOperationPutRequest, CatalogOperationUpdate,
         CatalogPutRequest, CatalogRemoveRequest,
     },
-    wire::{QueueInitializationRequest, Readiness, RouteError},
+    pool_object::{ManagedPoolInitializationRequest, POOL_NAMESPACE_BINDING},
+    profile_object::{
+        PROFILE_NAMESPACE_BINDING, PROFILE_OBJECT_NAME, ProfileGetRequest, ProfilePutRequest,
+    },
+    wire::{BootstrapExchangeRequest, QueueInitializationRequest, Readiness, RouteError},
 };
 
 /// Durable Object namespace binding that holds one object for each queue
@@ -40,13 +45,33 @@ pub const MAX_QUEUE_CREATION_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 /// Maximum bytes accepted when an operator labels a catalog entry
 pub const MAX_CATALOG_REQUEST_BYTES: usize = 1024;
+/// Maximum bytes accepted for one immutable worker profile
+pub const MAX_PROFILE_REQUEST_BYTES: usize = 64 * 1024;
 
 const AUTHORIZATION_HEADER: &str = "authorization";
 /// Internal origin for requests the gateway sends to a Durable Object
 const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
+const PUBLIC_URL_BINDING: &str = "CLOUDECK_PUBLIC_URL";
 
 /// Routes one inbound request
 pub async fn route(request: Request, env: Env) -> Result<Response> {
+    if let Some(route) = managed_pool_route(&request) {
+        return match (request.method(), route) {
+            (Method::Get, ManagedPoolRoute::Status(pool_id)) => {
+                managed_pool_status(request, &env, pool_id).await
+            }
+            (Method::Post, ManagedPoolRoute::Cancel(pool_id)) => {
+                cancel_managed_pool(request, &env, pool_id).await
+            }
+            _ => route_error(404, "not_found", "unknown route"),
+        };
+    }
+    if let Some(profile_id) = profile_entry_route(&request) {
+        return match request.method() {
+            Method::Get => get_worker_profile(request, &env, profile_id).await,
+            _ => route_error(404, "not_found", "unknown route"),
+        };
+    }
     if let Some(route) = catalog_route(&request) {
         match (request.method(), route) {
             (Method::Get, CatalogRoute::Entry(queue_id)) => {
@@ -68,11 +93,120 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
         (Method::Get, "/v1/ready") => readiness(&env),
         (Method::Get, "/v1/queues") => list_catalog(request, &env).await,
         (Method::Post, "/v1/queues") => initialize_queue(request, &env).await,
+        (Method::Post, "/v1/managed-queues") => initialize_managed_queue(request, &env).await,
+        (Method::Get, "/v1/worker-profiles") => list_worker_profiles(request, &env).await,
+        (Method::Post, "/v1/worker-profiles") => put_worker_profile(request, &env).await,
         (Method::Get, "/v1/status") => queue_status(request, &env).await,
         (Method::Post, "/v1/work") => work(request, &env).await,
         (Method::Post, "/v1/work/handshake") => handshake(request, &env).await,
+        (Method::Post, "/v1/work/bootstrap") => bootstrap(request, &env).await,
         _ => route_error(404, "not_found", "unknown route"),
     }
+}
+
+/// Routes a signed managed worker bootstrap to its queue owner
+async fn bootstrap(request: Request, env: &Env) -> Result<Response> {
+    let mut request = request;
+    let body = match read_body(&mut request, RequestBodyLimit::Profile).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(exchange) = serde_json::from_str::<BootstrapExchangeRequest>(&body) else {
+        return route_error(400, "invalid_request", "bootstrap body is not valid");
+    };
+    forward(
+        &queue_stub(env, &exchange.queue_id)?,
+        "/bootstrap",
+        GatewayAuthority::Anonymous,
+        None,
+        Some(body),
+    )
+    .await
+}
+
+/// Stores one immutable administrator-owned worker profile
+async fn put_worker_profile(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let mut request = request;
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Admin
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "worker profile creation needs the admin token",
+        );
+    }
+    let body = match read_body(&mut request, RequestBodyLimit::Profile).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(profile) = serde_json::from_str::<WorkerProfile>(&body) else {
+        return route_error(400, "invalid_request", "worker profile body is not valid");
+    };
+    let body = serde_json::to_string(&ProfilePutRequest { profile })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    forward(
+        &profile_stub(env)?,
+        "/put",
+        GatewayAuthority::Admin,
+        None,
+        Some(body),
+    )
+    .await
+}
+
+/// Returns a bounded page of immutable worker profiles
+async fn list_worker_profiles(request: Request, env: &Env) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    let query = request
+        .url()
+        .ok()
+        .and_then(|url| url.query().map(ToOwned::to_owned));
+    let path = query.map_or_else(|| "/list".to_owned(), |query| format!("/list?{query}"));
+    forward(&profile_stub(env)?, &path, authority, None, None).await
+}
+
+/// Returns one exact worker profile
+async fn get_worker_profile(
+    request: Request,
+    env: &Env,
+    profile_id: WorkerProfileId,
+) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    let body = serde_json::to_string(&ProfileGetRequest { profile_id })
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    forward(&profile_stub(env)?, "/get", authority, None, Some(body)).await
+}
+
+fn operator_or_admin(
+    request: &Request,
+    env: &Env,
+) -> std::result::Result<GatewayAuthority, Result<Response>> {
+    let authorities = authorities(env).map_err(|error| misconfigured(&error))?;
+    let authorization = header(request, AUTHORIZATION_HEADER);
+    let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
+    if matches!(
+        authority,
+        GatewayAuthority::Admin | GatewayAuthority::Operator
+    ) {
+        return Ok(authority);
+    }
+    Err(route_error(
+        401,
+        "unauthorized",
+        "worker profiles need administrator or operator authority",
+    ))
 }
 
 /// Reports whether the deployment can authenticate requests at all
@@ -148,6 +282,168 @@ async fn initialize_queue(request: Request, env: &Env) -> Result<Response> {
     Ok(response)
 }
 
+/// Creates one managed-only queue and its separate pool controller
+async fn initialize_managed_queue(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let mut request = request;
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Admin
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "managed queue initialization needs the admin token",
+        );
+    }
+    let body = match read_body(&mut request, RequestBodyLimit::QueueCreation).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(initialization) = serde_json::from_str::<ManagedQueueInitializationRequest>(&body)
+    else {
+        return route_error(400, "invalid_request", "managed queue body is not valid");
+    };
+    if initialization.request.queue_id != initialization.pool.queue_id {
+        return route_error(
+            400,
+            "invalid_request",
+            "managed queue and pool identities differ",
+        );
+    }
+
+    let profile_body = serde_json::to_string(&ProfileGetRequest {
+        profile_id: initialization.pool.profile_id.clone(),
+    })
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let mut profile_response = forward(
+        &profile_stub(env)?,
+        "/get",
+        GatewayAuthority::Admin,
+        None,
+        Some(profile_body),
+    )
+    .await?;
+    if profile_response.status_code() >= 300 {
+        return Ok(profile_response);
+    }
+    let profile = match profile_response.json::<StoredWorkerProfile>().await {
+        Ok(profile) => profile,
+        Err(_) => {
+            return route_error(
+                503,
+                "state_unavailable",
+                "worker profile lookup returned invalid state",
+            );
+        }
+    };
+    if initialization.pool.validate_for(&profile.profile).is_err() {
+        return route_error(
+            409,
+            "profile_conflict",
+            "managed pool does not match the immutable worker profile",
+        );
+    }
+
+    let queue_id = initialization.request.queue_id.clone();
+    let response = forward(
+        &queue_stub(env, &queue_id)?,
+        "/init-managed",
+        GatewayAuthority::Admin,
+        None,
+        Some(body),
+    )
+    .await?;
+    if response.status_code() >= 300 {
+        return Ok(response);
+    }
+    if ensure_catalog_entry(env, &queue_id).await.is_err() {
+        return route_error(
+            503,
+            "state_unavailable",
+            "managed queue exists but its catalog entry is not available; retry safely",
+        );
+    }
+
+    let public_url = match binding_text(env, PUBLIC_URL_BINDING) {
+        Some(value) => value,
+        None => {
+            return route_error(
+                503,
+                "not_configured",
+                "managed worker public URL is not configured",
+            );
+        }
+    };
+    let public_url = public_url.trim_end_matches('/');
+    if !public_url.starts_with("https://") || public_url.len() > 2000 {
+        return route_error(
+            503,
+            "not_configured",
+            "managed worker public URL is not configured",
+        );
+    }
+    let pool_id = initialization.pool.pool_id.clone();
+    let pool_body = serde_json::to_string(&ManagedPoolInitializationRequest {
+        pool: initialization.pool,
+        profile: profile.profile,
+        bootstrap_url: format!("{public_url}/v1/work/bootstrap"),
+    })
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    forward(
+        &pool_stub(env, &pool_id)?,
+        "/init",
+        GatewayAuthority::Admin,
+        None,
+        Some(pool_body),
+    )
+    .await
+}
+
+async fn managed_pool_status(
+    request: Request,
+    env: &Env,
+    pool_id: ManagedPoolId,
+) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    forward(&pool_stub(env, &pool_id)?, "/status", authority, None, None).await
+}
+
+async fn cancel_managed_pool(
+    request: Request,
+    env: &Env,
+    pool_id: ManagedPoolId,
+) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
+        != GatewayAuthority::Operator
+    {
+        return route_error(
+            401,
+            "unauthorized",
+            "managed pool cancel needs the operator token",
+        );
+    }
+    forward(
+        &pool_stub(env, &pool_id)?,
+        "/cancel",
+        GatewayAuthority::Operator,
+        None,
+        None,
+    )
+    .await
+}
+
 /// Returns a bounded page of deployment queue catalog entries
 async fn list_catalog(request: Request, env: &Env) -> Result<Response> {
     let authorities = match authorities(env) {
@@ -187,6 +483,11 @@ struct CatalogRemovalStatus {
 enum CatalogRoute {
     Entry(WorkQueueId),
     Operation(WorkQueueId, CatalogOperationKind),
+}
+
+enum ManagedPoolRoute {
+    Status(ManagedPoolId),
+    Cancel(ManagedPoolId),
 }
 
 /// Returns one registered queue and its external operation state
@@ -582,6 +883,16 @@ fn catalog_stub(env: &Env) -> Result<Stub> {
         .get_by_name(CATALOG_OBJECT_NAME)
 }
 
+fn profile_stub(env: &Env) -> Result<Stub> {
+    env.durable_object(PROFILE_NAMESPACE_BINDING)?
+        .get_by_name(PROFILE_OBJECT_NAME)
+}
+
+fn pool_stub(env: &Env, pool_id: &ManagedPoolId) -> Result<Stub> {
+    env.durable_object(POOL_NAMESPACE_BINDING)?
+        .get_by_name(pool_id.as_str())
+}
+
 /// Loads the two deployment authorities from their secret bindings
 fn authorities(env: &Env) -> std::result::Result<DeploymentAuthorities, AuthorityError> {
     let admin = secret(env, ADMIN_TOKEN_BINDING)?;
@@ -593,6 +904,13 @@ fn secret(env: &Env, binding: &'static str) -> std::result::Result<String, Autho
     env.secret(binding)
         .map(|secret| secret.to_string())
         .map_err(|_| AuthorityError::Missing(binding))
+}
+
+fn binding_text(env: &Env, binding: &str) -> Option<String> {
+    env.var(binding)
+        .map(|value| value.to_string())
+        .or_else(|_| env.secret(binding).map(|value| value.to_string()))
+        .ok()
 }
 
 /// Answers a request the deployment cannot authenticate at all
@@ -632,6 +950,26 @@ fn catalog_route(request: &Request) -> Option<CatalogRoute> {
             queue_id,
             CatalogOperationKind::ProviderCleanup,
         )),
+        _ => None,
+    }
+}
+
+fn profile_entry_route(request: &Request) -> Option<WorkerProfileId> {
+    let path = request.path();
+    let mut segments = path.strip_prefix("/v1/worker-profiles/")?.split('/');
+    match (segments.next(), segments.next()) {
+        (Some(profile_id), None) => profile_id.parse().ok(),
+        _ => None,
+    }
+}
+
+fn managed_pool_route(request: &Request) -> Option<ManagedPoolRoute> {
+    let path = request.path();
+    let mut segments = path.strip_prefix("/v1/managed-pools/")?.split('/');
+    let pool_id = segments.next()?.parse().ok()?;
+    match (segments.next(), segments.next()) {
+        (None, None) => Some(ManagedPoolRoute::Status(pool_id)),
+        (Some("cancel"), None) => Some(ManagedPoolRoute::Cancel(pool_id)),
         _ => None,
     }
 }
@@ -709,6 +1047,7 @@ fn declared_length(request: &Request) -> Option<usize> {
 enum RequestBodyLimit {
     QueueCreation,
     Catalog,
+    Profile,
 }
 
 impl RequestBodyLimit {
@@ -716,6 +1055,7 @@ impl RequestBodyLimit {
         match self {
             Self::QueueCreation => MAX_QUEUE_CREATION_REQUEST_BYTES,
             Self::Catalog => MAX_CATALOG_REQUEST_BYTES,
+            Self::Profile => MAX_PROFILE_REQUEST_BYTES,
         }
     }
 }

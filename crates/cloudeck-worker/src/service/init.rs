@@ -1,9 +1,15 @@
 //! Idempotent queue initialization
 
-use cloudeck_core::{QueueRequest, QueueState, WorkUnitSpec, WorkUnitState, WorkerCredentialHash};
+use cloudeck_core::{
+    BootstrapClaims, LaunchId, QueueRequest, QueueState, WorkUnitSpec, WorkUnitState,
+    WorkerCredential, WorkerCredentialHash, WorkerId,
+};
 
 use super::{MAX_SAFE_COUNT, QueueService, ServiceError};
-use crate::store::{NewUnitEvent, QueueControlRow, QueueRow, QueueStore, UnitEventKind, UnitRow};
+use crate::store::{
+    ManagedWorkerAdmissionRow, NewUnitEvent, QueueControlRow, QueueRow, QueueStore,
+    QueueWorkerSource, UnitEventKind, UnitRow,
+};
 
 /// Longest accepted distance between the observation time and a queue deadline
 ///
@@ -13,18 +19,15 @@ use crate::store::{NewUnitEvent, QueueControlRow, QueueRow, QueueStore, UnitEven
 /// outside the range the runtime can schedule.
 const MAX_DEADLINE_HORIZON_SECONDS: i64 = 100 * 365 * 24 * 60 * 60;
 
-/// One immutable queue definition and the verifier for its worker credential
+/// One immutable queue definition and its exclusive worker authority source
 #[derive(Debug)]
 pub struct QueueInitialization {
     /// Immutable queue policy
     pub request: QueueRequest,
     /// Complete explicit ordered unit manifest
     pub units: Vec<WorkUnitSpec>,
-    /// SHA-256 verifier for the queue-scoped worker credential
-    ///
-    /// Only the verifier reaches durable state. The plaintext credential exists
-    /// solely at the caller's HTTP boundary.
-    pub credential_hash: WorkerCredentialHash,
+    /// Exclusive external or managed worker source
+    pub worker_source: QueueWorkerSource,
 }
 
 /// Result of an idempotent initialization request
@@ -45,7 +48,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let QueueInitialization {
             request,
             units,
-            credential_hash,
+            worker_source,
         } = initialization;
         // identity is settled before any validation so that a retry of an
         // accepted creation still replays once its deadline has elapsed. The
@@ -55,7 +58,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         if let Some(existing) = self.store.queue()? {
             if existing.queue_id != request.queue_id
                 || existing.request_digest != request_digest
-                || existing.credential_hash != *credential_hash
+                || existing.worker_source != *worker_source
             {
                 return Err(ServiceError::QueueConflict);
             }
@@ -93,7 +96,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 claim_mode: cloudeck_core::QueueClaimMode::Open,
             },
             state: QueueState::Active,
-            credential_hash: *credential_hash,
+            worker_source: worker_source.clone(),
             created_at: self.now,
             updated_at: self.now,
         })?;
@@ -145,11 +148,140 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         &self,
         credential: &cloudeck_core::WorkerCredential,
     ) -> Result<Option<WorkerCredentialHash>, ServiceError> {
-        Ok(self.store.queue()?.and_then(|queue| {
-            queue
-                .credential_hash
-                .verifies(credential)
-                .then_some(queue.credential_hash)
-        }))
+        let credential_hash = credential.hash();
+        let Some(queue) = self.store.queue()? else {
+            return Ok(None);
+        };
+        match queue.worker_source {
+            QueueWorkerSource::External(expected) => {
+                Ok(expected.verifies(credential).then_some(expected))
+            }
+            QueueWorkerSource::Managed { .. } => Ok(self
+                .store
+                .managed_worker_admission_by_credential(credential_hash)?
+                .and_then(|admission| admission.consumed_at.map(|_| credential_hash))),
+        }
+    }
+
+    /// Registers exact one-time bootstrap claims before provider launch
+    pub fn register_managed_worker(
+        &mut self,
+        claims: &BootstrapClaims,
+    ) -> Result<(), ServiceError> {
+        let queue = self.require_queue()?;
+        let QueueWorkerSource::Managed { pool_id, .. } = queue.worker_source else {
+            return Err(ServiceError::InvalidRequest(
+                "external queues cannot register managed workers",
+            ));
+        };
+        if claims.queue_id != queue.queue_id || claims.pool_id != pool_id {
+            return Err(ServiceError::InvalidRequest(
+                "managed worker claims name another queue or pool",
+            ));
+        }
+        if let Some(existing) = self.store.managed_worker_admission(&claims.worker_id)? {
+            if existing.claims != *claims {
+                return Err(ServiceError::QueueConflict);
+            }
+            return Ok(());
+        }
+        self.store
+            .put_managed_worker_admission(&ManagedWorkerAdmissionRow {
+                claims: claims.clone(),
+                credential_hash: None,
+                consumed_at: None,
+                lease_finished_at: None,
+            })
+            .map_err(Into::into)
+    }
+
+    /// Consumes exact bootstrap claims and binds a worker-specific runtime credential
+    pub fn consume_managed_bootstrap(
+        &mut self,
+        claims: &BootstrapClaims,
+        credential: &WorkerCredential,
+    ) -> Result<(), ServiceError> {
+        if !claims.is_live_at(self.now) {
+            return Err(ServiceError::Unauthorized);
+        }
+        let Some(mut admission) = self.store.managed_worker_admission(&claims.worker_id)? else {
+            return Err(ServiceError::Unauthorized);
+        };
+        if admission.claims != *claims || admission.consumed_at.is_some() {
+            return Err(ServiceError::Unauthorized);
+        }
+        admission.credential_hash = Some(credential.hash());
+        admission.consumed_at = Some(self.now);
+        self.store.put_managed_worker_admission(&admission)?;
+        Ok(())
+    }
+
+    /// Returns the managed identity bound to a valid runtime credential
+    pub fn managed_worker_for_credential(
+        &self,
+        credential: &WorkerCredential,
+    ) -> Result<Option<(WorkerCredentialHash, cloudeck_core::WorkerId)>, ServiceError> {
+        let credential_hash = credential.hash();
+        Ok(self
+            .store
+            .managed_worker_admission_by_credential(credential_hash)?
+            .filter(|admission| admission.consumed_at.is_some())
+            .map(|admission| (credential_hash, admission.claims.worker_id)))
+    }
+
+    /// Returns durable authentication and first-lease completion state
+    pub fn managed_worker_status(
+        &self,
+        worker_id: &cloudeck_core::WorkerId,
+        launch_id: &cloudeck_core::LaunchId,
+    ) -> Result<Option<(bool, bool)>, ServiceError> {
+        Ok(self
+            .store
+            .managed_worker_admission(worker_id)?
+            .filter(|admission| admission.claims.launch_id == *launch_id)
+            .map(|admission| {
+                (
+                    admission.consumed_at.is_some(),
+                    admission.lease_finished_at.is_some(),
+                )
+            }))
+    }
+
+    /// Records the first accepted lease outcome for a managed worker
+    pub(super) fn mark_managed_lease_finished(
+        &mut self,
+        worker_id: &cloudeck_core::WorkerId,
+    ) -> Result<(), ServiceError> {
+        let Some(mut admission) = self.store.managed_worker_admission(worker_id)? else {
+            return Err(ServiceError::Unauthorized);
+        };
+        if admission.consumed_at.is_none() {
+            return Err(ServiceError::Unauthorized);
+        }
+        admission.lease_finished_at.get_or_insert(self.now);
+        self.store.put_managed_worker_admission(&admission)?;
+        Ok(())
+    }
+
+    /// Revokes one exact managed worker after provider absence is proved
+    pub fn revoke_managed_worker(
+        &mut self,
+        worker_id: &WorkerId,
+        launch_id: &LaunchId,
+    ) -> Result<(), ServiceError> {
+        let queue = self.require_queue()?;
+        if !matches!(queue.worker_source, QueueWorkerSource::Managed { .. }) {
+            return Err(ServiceError::InvalidRequest(
+                "external queues cannot revoke managed workers",
+            ));
+        }
+        let Some(admission) = self.store.managed_worker_admission(worker_id)? else {
+            return Ok(());
+        };
+        if admission.claims.launch_id != *launch_id {
+            return Err(ServiceError::QueueConflict);
+        }
+        self.store.delete_managed_worker_admission(worker_id)?;
+        Ok(())
     }
 }

@@ -14,6 +14,8 @@
 pub mod authority;
 pub mod catalog_object;
 pub mod gateway;
+pub mod pool_object;
+pub mod profile_object;
 pub mod queue_object;
 pub mod service;
 pub mod store;
