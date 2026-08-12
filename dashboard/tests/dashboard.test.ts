@@ -111,8 +111,10 @@ async function mockApi(
 
 test('shows registered queue health', async ({ page }) => {
   await mockApi(page);
-  await page.goto('/');
+  const response = await page.goto('/');
 
+  expect(response?.headers()['cache-control']).toBe('no-store');
+  expect(response?.headers()['x-frame-options']).toBe('DENY');
   await expect(page.getByRole('heading', { name: 'CloudDeck queues' })).toBeVisible();
   await expect(page.getByText('Nightly export')).toBeVisible();
   await expect(page.getByText('Claims open')).toBeVisible();
@@ -122,6 +124,16 @@ test('shows registered queue health', async ({ page }) => {
   await expect(page.getByText('708 processed')).toBeVisible();
   await expect(page.getByText('Stale')).toBeVisible();
   await expect(page.getByText(/No progress update for/)).toBeVisible();
+});
+
+test('rejects unsafe API requests without same-origin proof', async ({ request }) => {
+  const response = await request.post(`/api/queues/${queueId}/cancel`, {
+    data: { mutation_id: '01912345-6789-7abc-8def-0123456789ac' }
+  });
+
+  expect(response.status()).toBe(403);
+  expect(await response.text()).toBe('Request rejected');
+  expect(response.headers()['cache-control']).toBe('no-store');
 });
 
 test('filters active queues and clears only finished registrations', async ({ page }) => {

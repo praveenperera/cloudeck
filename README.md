@@ -176,26 +176,94 @@ just wasm        # worker-build only
 just dev         # npx wrangler@4.120.1 dev
 just dashboard-install # install dashboard packages
 just dashboard   # dashboard only on http://127.0.0.1:5173
+just dashboard-deploy # build and deploy the dashboard Worker
 just dev-all     # API and dashboard together
 ```
 
 `wrangler dev` reads secrets from `.dev.vars` in the repository root. The file
-is git-ignored. Create it with three lines:
+is git-ignored. Create it with these values:
 
 ```
 CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
 CLOUDECK_OPERATOR_TOKEN=<a different value>
 CLOUDECK_API_BASE_URL=https://cloudeck.avencera.workers.dev
+CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
+CLOUDECK_ACCESS_AUD=<64-character Access application audience>
+CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
 ```
 
-Copy `.dev.vars.example` to `.dev.vars` and replace both token values. The local
-dashboard uses the deployed CloudDeck API by default. Set
+Copy `.dev.vars.example` to `.dev.vars` and replace the token values and Access
+placeholders. The local dashboard uses the deployed CloudDeck API by default. Set
 `CLOUDECK_API_BASE_URL=http://127.0.0.1:8787` when you need the local Wrangler
 store. The SvelteKit dashboard reads the operator token only on its server. It
 does not send the token to the browser. The development server binds to
-loopback, so the local console needs no separate sign-in. Before you deploy the
-dashboard to a shared host, put it behind Cloudflare Access or an equivalent
-identity proxy.
+loopback, so the local console needs no separate sign-in.
+
+### Dashboard access and deployment
+
+The deployed dashboard requires a valid Cloudflare Access application token on
+every page and `/api` request. It verifies the signature, issuer, application
+audience, time bounds, application token type, and exact allowed email before it
+serves a response. Missing Access configuration makes the dashboard fail closed.
+
+Create a GitHub OAuth application for Cloudflare Access with these URLs:
+
+```text
+Homepage: https://<team-name>.cloudflareaccess.com
+Callback: https://<team-name>.cloudflareaccess.com/cdn-cgi/access/callback
+```
+
+Add GitHub as the only Zero Trust identity provider.
+
+Deploy the initial dashboard Worker:
+
+```sh
+just dashboard-deploy
+```
+
+This first version has no Access configuration and returns `503` for every
+non-loopback dashboard page and API request.
+
+Create a self-hosted Access application for the new `cloudeck-dashboard` Worker
+and include its production and preview deployments. Use one policy with these
+values:
+
+| Setting | Value |
+| --- | --- |
+| Action | Allow |
+| Include email | `ppraveen25@gmail.com` |
+| Require login method | GitHub |
+| Session duration | 24 hours |
+| Instant authentication | enabled |
+| Bypass policies | none |
+
+Copy the application audience and team domain into a private environment file
+outside the repository:
+
+```dotenv
+CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
+CLOUDECK_ACCESS_AUD=<64-character Access application audience>
+CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
+CLOUDECK_OPERATOR_TOKEN=<operator token>
+```
+
+Upload all dashboard secrets in one change:
+
+```sh
+cd dashboard
+pnpm exec wrangler secret bulk /absolute/path/to/dashboard-production.env
+```
+
+Cloudflare Access protects the dashboard Worker at the edge. The server verifier
+is a second check and automatically follows Access signing-key rotation. Do not
+add an Access bypass for `/api`; those routes can inspect and control queues.
+
+The separate `cloudeck` Worker remains a machine API. It rejects protected
+operations unless the caller presents the required admin, operator, queue-scoped
+worker, or signed bootstrap credential. Do not put an interactive Access login
+in front of the complete machine API because that would block workers, managed
+bootstrap, and the operator CLI. `GET /v1/ready` is its only anonymous route and
+returns only deployment readiness.
 
 The dashboard shows registered queues, queue health, workers, unit pages, unit
 event details, and whether claims are open or paused. It can show only active

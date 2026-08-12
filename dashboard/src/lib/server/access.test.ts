@@ -1,0 +1,161 @@
+import {
+  SignJWT,
+  createLocalJWKSet,
+  errors,
+  exportJWK,
+  generateKeyPair,
+  type CryptoKey,
+  type JSONWebKeySet,
+  type JWTVerifyGetKey
+} from 'jose';
+import { beforeAll, describe, expect, test } from 'vitest';
+import { authorizeDashboardRequest } from './access';
+
+const audience = 'a'.repeat(64);
+const issuer = 'https://cloudeck.cloudflareaccess.com';
+const email = 'ppraveen25@gmail.com';
+const keyId = 'access-test-key';
+
+let privateKey: CryptoKey;
+let trustedKeys: JWTVerifyGetKey;
+
+beforeAll(async () => {
+  const generated = await generateKeyPair('RS256');
+  privateKey = generated.privateKey;
+  const publicKey = await exportJWK(generated.publicKey);
+  const keySet: JSONWebKeySet = {
+    keys: [{ ...publicKey, alg: 'RS256', kid: keyId, use: 'sig' }]
+  };
+  trustedKeys = createLocalJWKSet(keySet);
+});
+
+function event(
+  token?: string,
+  overrides: Partial<NonNullable<App.Platform['env']>> = {},
+  url = 'https://dashboard.example.com/'
+) {
+  const headers = new Headers();
+  if (token) headers.set('cf-access-jwt-assertion', token);
+
+  return {
+    platform: {
+      env: {
+        CLOUDECK_ACCESS_AUD: audience,
+        CLOUDECK_ACCESS_EMAIL: email,
+        CLOUDECK_ACCESS_TEAM_DOMAIN: issuer,
+        ...overrides
+      }
+    },
+    request: new Request(url, { headers }),
+    url: new URL(url)
+  };
+}
+
+async function token(
+  claims: Record<string, unknown> = {},
+  signingKey: CryptoKey = privateKey
+): Promise<string> {
+  const now = Math.floor(Date.now() / 1_000);
+
+  return new SignJWT({
+    aud: [audience],
+    email,
+    exp: now + 60,
+    iat: now,
+    iss: issuer,
+    nbf: now - 1,
+    type: 'app',
+    ...claims
+  })
+    .setProtectedHeader({ alg: 'RS256', kid: keyId, typ: 'JWT' })
+    .sign(signingKey);
+}
+
+describe('dashboard Access authorization', () => {
+  test('accepts the configured GitHub identity', async () => {
+    const response = await authorizeDashboardRequest(
+      event(await token({ email: 'PPRAVEEN25@gmail.com' })),
+      () => trustedKeys
+    );
+
+    expect(response).toBeNull();
+  });
+
+  test.each(['/', '/api/queues'])('rejects a missing token for %s', async (path) => {
+    const response = await authorizeDashboardRequest(
+      event(undefined, {}, `https://dashboard.example.com${path}`),
+      () => trustedKeys
+    );
+
+    expect(response?.status).toBe(403);
+    await expect(response?.text()).resolves.toBe('Access denied');
+  });
+
+  test.each([
+    ['issuer', { iss: 'https://other.cloudflareaccess.com' }],
+    ['audience', { aud: ['b'.repeat(64)] }],
+    ['email', { email: 'someone@example.com' }],
+    ['token type', { type: 'org' }],
+    ['expiry', { exp: 1 }],
+    ['not-before time', { nbf: Math.floor(Date.now() / 1_000) + 600 }]
+  ])('rejects a token with the wrong %s', async (_label, claims) => {
+    const response = await authorizeDashboardRequest(event(await token(claims)), () => trustedKeys);
+
+    expect(response?.status).toBe(403);
+  });
+
+  test('rejects a token with an untrusted signature', async () => {
+    const untrusted = await generateKeyPair('RS256');
+    const response = await authorizeDashboardRequest(
+      event(await token({}, untrusted.privateKey)),
+      () => trustedKeys
+    );
+
+    expect(response?.status).toBe(403);
+  });
+
+  test.each([
+    ['missing audience', { CLOUDECK_ACCESS_AUD: undefined }],
+    ['invalid audience', { CLOUDECK_ACCESS_AUD: 'not-an-audience' }],
+    ['invalid email', { CLOUDECK_ACCESS_EMAIL: 'not-an-email' }],
+    ['non-Cloudflare issuer', { CLOUDECK_ACCESS_TEAM_DOMAIN: 'https://example.com' }],
+    ['insecure issuer', { CLOUDECK_ACCESS_TEAM_DOMAIN: 'http://cloudeck.cloudflareaccess.com' }]
+  ])('fails closed for %s', async (_label, overrides) => {
+    const response = await authorizeDashboardRequest(
+      event(await token(), overrides),
+      () => trustedKeys
+    );
+
+    expect(response?.status).toBe(503);
+    await expect(response?.text()).resolves.toBe('Dashboard unavailable');
+  });
+
+  test('reports an unavailable signing-key service', async () => {
+    const unavailable: JWTVerifyGetKey = async () => {
+      throw new errors.JWKSTimeout();
+    };
+    const response = await authorizeDashboardRequest(event(await token()), () => unavailable);
+
+    expect(response?.status).toBe(503);
+  });
+
+  test.each(['http://localhost:5173/', 'http://127.0.0.1:4173/', 'http://[::1]:5173/'])(
+    'allows local development at %s without Access configuration',
+    async (url) => {
+      const response = await authorizeDashboardRequest(
+        event(
+          undefined,
+          {
+            CLOUDECK_ACCESS_AUD: undefined,
+            CLOUDECK_ACCESS_EMAIL: undefined,
+            CLOUDECK_ACCESS_TEAM_DOMAIN: undefined
+          },
+          url
+        ),
+        () => trustedKeys
+      );
+
+      expect(response).toBeNull();
+    }
+  );
+});

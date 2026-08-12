@@ -28,6 +28,9 @@ dashboard-test:
 dashboard:
     pnpm --dir dashboard dev
 
+dashboard-deploy:
+    pnpm --dir dashboard deploy
+
 check: fmt clippy test modal-test wasm dashboard-check
 
 dev:
