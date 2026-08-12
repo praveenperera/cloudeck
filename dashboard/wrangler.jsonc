@@ -5,8 +5,6 @@
   "compatibility_date": "2026-08-07",
   "compatibility_flags": ["nodejs_compat"],
   "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" },
-  "vars": {
-    "CLOUDECK_API_BASE_URL": "https://cloudeck.avencera.workers.dev"
-  },
+  "services": [{ "binding": "CLOUDECK_API", "service": "cloudeck" }],
   "observability": { "enabled": true }
 }

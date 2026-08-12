@@ -69,7 +69,7 @@ async function token(
     type: 'app',
     ...claims
   })
-    .setProtectedHeader({ alg: 'RS256', kid: keyId, typ: 'JWT' })
+    .setProtectedHeader({ alg: 'RS256', kid: keyId })
     .sign(signingKey);
 }
 

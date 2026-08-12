@@ -4,6 +4,10 @@ import { z, type ZodType } from 'zod';
 
 type Event = Pick<RequestEvent, 'fetch' | 'platform'>;
 
+type ServiceTarget = { kind: 'service'; fetcher: { fetch(request: Request): Promise<Response> } };
+type UrlTarget = { kind: 'url'; baseUrl: string };
+type UpstreamTarget = ServiceTarget | UrlTarget;
+
 const DEFAULT_CLOUDECK_API_BASE_URL = 'https://cloudeck.avencera.workers.dev';
 
 export class UpstreamFailure extends Error {
@@ -18,19 +22,28 @@ export class UpstreamFailure extends Error {
   }
 }
 
-function configuration(event: Event): { baseUrl: string; token: string } {
+function configuration(event: Event): { target: UpstreamTarget; token: string } {
+  const service = event.platform?.env?.CLOUDECK_API;
   const baseUrl =
     event.platform?.env?.CLOUDECK_API_BASE_URL ??
     env.CLOUDECK_API_BASE_URL ??
     (import.meta.env.DEV ? DEFAULT_CLOUDECK_API_BASE_URL : undefined);
   const token = event.platform?.env?.CLOUDECK_OPERATOR_TOKEN ?? env.CLOUDECK_OPERATOR_TOKEN;
-  if (!baseUrl || !token) {
+  if ((!service && !baseUrl) || !token) {
     throw new UpstreamFailure(
       503,
       'not_configured',
-      'Set CLOUDECK_API_BASE_URL and CLOUDECK_OPERATOR_TOKEN before you start the dashboard.'
+      'Configure the CloudDeck service or API URL and operator token before you start the dashboard.'
     );
   }
+  if (token.length < 32 || token.length > 256 || /[^\x21-\x7e]/.test(token)) {
+    throw new UpstreamFailure(503, 'not_configured', 'CLOUDECK_OPERATOR_TOKEN is not valid.');
+  }
+  if (service) return { target: { kind: 'service', fetcher: service }, token };
+  if (!baseUrl) {
+    throw new UpstreamFailure(503, 'not_configured', 'CLOUDECK_API_BASE_URL is not configured.');
+  }
+
   let url: URL;
   try {
     url = new URL(baseUrl);
@@ -40,10 +53,7 @@ function configuration(event: Event): { baseUrl: string; token: string } {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new UpstreamFailure(503, 'not_configured', 'CLOUDECK_API_BASE_URL must be an HTTP URL.');
   }
-  if (token.length < 32 || token.length > 256 || /[^\x21-\x7e]/.test(token)) {
-    throw new UpstreamFailure(503, 'not_configured', 'CLOUDECK_OPERATOR_TOKEN is not valid.');
-  }
-  return { baseUrl: url.toString().replace(/\/$/, ''), token };
+  return { target: { kind: 'url', baseUrl: url.toString() }, token };
 }
 
 export async function upstream(
@@ -51,19 +61,25 @@ export async function upstream(
   path: string,
   init: RequestInit = {}
 ): Promise<{ status: number; value: unknown }> {
-  const { baseUrl, token } = configuration(event);
+  const { target, token } = configuration(event);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8_000);
+  const headers = new Headers(init.headers);
+  headers.set('authorization', `Bearer ${token}`);
+  if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+
   try {
-    const response = await event.fetch(`${baseUrl}${path}`, {
-      ...init,
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(init.body ? { 'content-type': 'application/json' } : {}),
-        ...init.headers
-      },
-      signal: controller.signal
-    });
+    const request = new Request(
+      new URL(path, target.kind === 'service' ? 'https://cloudeck.internal' : target.baseUrl),
+      {
+        ...init,
+        headers,
+        signal: controller.signal
+      }
+    );
+    const response = await (target.kind === 'service'
+      ? target.fetcher.fetch(request)
+      : event.fetch(request));
     const value: unknown = await response.json().catch(() => null);
     if (!response.ok) {
       const error = routeErrorSchema.safeParse(value);

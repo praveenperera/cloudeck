@@ -260,6 +260,11 @@ Cloudflare Access protects the dashboard Worker at the edge. The server verifier
 is a second check and automatically follows Access signing-key rotation. Do not
 add an Access bypass for `/api`; those routes can inspect and control queues.
 
+The deployed dashboard uses the `CLOUDECK_API` service binding to call the
+`cloudeck` Worker inside Cloudflare. It still sends the operator bearer token on
+every request, so the API applies its normal machine authorization. The public
+`CLOUDECK_API_BASE_URL` is only the local-development fallback.
+
 The separate `cloudeck` Worker remains a machine API. It rejects every operation
 unless the caller presents the required admin, operator, queue-scoped worker, or
 signed bootstrap credential. Do not put an interactive Access login in front of

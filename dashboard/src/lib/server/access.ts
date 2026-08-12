@@ -154,26 +154,38 @@ export async function authorizeDashboardRequest(
 ): Promise<Response | null> {
   const access = configuration(event);
   if (access.kind === 'local') return null;
-  if (access.kind === 'invalid') return denial(503);
+  if (access.kind === 'invalid') {
+    console.error('Access configuration is invalid');
+    return denial(503);
+  }
 
   const token = event.request.headers.get('cf-access-jwt-assertion');
-  if (!token) return denial(403);
+  if (!token) {
+    console.error('Access token header is missing');
+    return denial(403);
+  }
 
   try {
     const { payload } = await jwtVerify(token, jwksFactory(access.jwksUrl), {
       algorithms: ['RS256'],
       audience: access.audience,
       issuer: access.issuer,
-      requiredClaims: ['email', 'exp', 'iat', 'nbf', 'type'],
-      typ: 'JWT'
+      requiredClaims: ['email', 'exp', 'iat', 'nbf', 'type']
     });
-    if (payload.type !== 'app') return denial(403);
+    if (payload.type !== 'app') {
+      console.error('Access token has an invalid type');
+      return denial(403);
+    }
     if (typeof payload.email !== 'string' || payload.email.toLowerCase() !== access.email) {
+      console.error('Access token email is not authorized');
       return denial(403);
     }
 
     return null;
   } catch (error) {
+    const code = error instanceof errors.JOSEError ? error.code : 'unknown';
+    const reason = error instanceof Error ? error.message : 'unknown';
+    console.error(`Access token verification failed code=${code} reason=${reason}`);
     return denial(isInvalidCredential(error) ? 403 : 503);
   }
 }
