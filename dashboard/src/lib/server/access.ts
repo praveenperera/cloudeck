@@ -53,7 +53,9 @@ function bindings(event: AccessEvent): AccessBindings {
 }
 
 function configuration(event: AccessEvent): AccessConfiguration {
-  if (LOOPBACK_HOSTS.has(event.url.hostname)) return { kind: 'local' };
+  if (event.url.protocol === 'http:' && LOOPBACK_HOSTS.has(event.url.hostname)) {
+    return { kind: 'local' };
+  }
 
   const access = bindings(event);
   const audience = access.CLOUDECK_ACCESS_AUD?.trim();

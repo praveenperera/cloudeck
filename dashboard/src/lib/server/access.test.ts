@@ -158,4 +158,21 @@ describe('dashboard Access authorization', () => {
       expect(response).toBeNull();
     }
   );
+
+  test('does not treat HTTPS on a loopback hostname as local development', async () => {
+    const response = await authorizeDashboardRequest(
+      event(
+        undefined,
+        {
+          CLOUDECK_ACCESS_AUD: undefined,
+          CLOUDECK_ACCESS_EMAIL: undefined,
+          CLOUDECK_ACCESS_TEAM_DOMAIN: undefined
+        },
+        'https://localhost/'
+      ),
+      () => trustedKeys
+    );
+
+    expect(response?.status).toBe(503);
+  });
 });
