@@ -575,6 +575,27 @@ Response:
 }
 ```
 
+#### Add an operator label
+
+Queue IDs are durable identities, not useful operator descriptions. After queue
+creation, every application should set a short label that says which product,
+operation, and role own the queue. The label is mutable catalog metadata. It
+does not change the immutable queue request or its digest.
+
+```sh
+curl -s -X PUT \
+  https://cloudeck.example.workers.dev/v1/queues/01912345-6789-7abc-8def-0123456789ab \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"label":"Valibench · phase-control-smoke · server"}'
+```
+
+Labels must contain 1 to 80 trimmed UTF-8 bytes without control characters.
+Use the same deterministic label when an idempotent queue-creation request is
+replayed. Rust clients can call `WorkClient::set_queue_label` with an operator
+endpoint. The dashboard uses the label as the queue name and keeps the UUID as
+secondary identity.
+
 Field notes:
 
 - `queue_id` and every `mutation_id` are canonical lowercase UUIDv7 values. The

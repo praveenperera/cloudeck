@@ -145,6 +145,13 @@ impl ControlEndpoint {
         Ok(())
     }
 
+    fn require_operator(&self) -> Result<(), WorkClientError> {
+        if self.authority != ControlAuthority::Operator {
+            return Err(WorkClientError::WrongOperatorAuthority);
+        }
+        Ok(())
+    }
+
     fn url(&self, path: &str) -> Result<Url, WorkClientError> {
         self.api_base_url
             .join(path.trim_start_matches('/'))
@@ -404,6 +411,31 @@ impl WorkClient {
             None,
         )
         .await
+    }
+
+    /// Registers one existing queue in the catalog and sets its optional operator label
+    pub async fn set_queue_label(
+        &self,
+        endpoint: &ControlEndpoint,
+        queue_id: &WorkQueueId,
+        label: Option<&str>,
+    ) -> Result<(), WorkClientError> {
+        endpoint.require_operator()?;
+        if let Some(label) = label {
+            validate_queue_label(label)?;
+        }
+        let response: QueueLabelResponse = self
+            .send_json(
+                Method::PUT,
+                endpoint.url(&format!("v1/queues/{queue_id}"))?,
+                Some(&endpoint.credential),
+                Some(&QueueLabelRequest { label }),
+            )
+            .await?;
+        if response.queue_id != *queue_id || response.label.as_deref() != label {
+            return Err(WorkClientError::QueueLabelMismatch);
+        }
+        Ok(())
     }
 
     /// Gets the authoritative status and exact-absence state of one managed pool
@@ -736,6 +768,14 @@ pub enum WorkClientError {
     /// Operation needs administrator authority but endpoint is operator-only
     #[error("CloudDeck operation needs an administrator endpoint")]
     WrongControlAuthority,
+    /// Operation needs operator authority but endpoint is administrator-only
+    #[error("CloudDeck operation needs an operator endpoint")]
+    WrongOperatorAuthority,
+    /// Queue label does not meet the catalog text policy
+    #[error(
+        "CloudDeck queue label must contain 1 to 80 trimmed UTF-8 bytes without control characters"
+    )]
+    InvalidQueueLabel,
     /// Request JSON could not be encoded
     #[error("CloudDeck request encoding failed: {0}")]
     Encode(serde_json::Error),
@@ -764,12 +804,37 @@ pub enum WorkClientError {
     /// Bootstrap response did not match signed identities
     #[error("CloudDeck bootstrap response changed queue or worker identity")]
     IdentityMismatch,
+    /// Queue catalog response did not match the requested queue and label
+    #[error("CloudDeck queue catalog changed the requested queue or label")]
+    QueueLabelMismatch,
     /// Managed bootstrap URL does not identify the protocol bootstrap route
     #[error("CloudDeck managed bootstrap URL does not end with /v1/work/bootstrap")]
     InvalidBootstrapUrl,
     /// Transient retry budget was exhausted
     #[error("CloudDeck retry budget was exhausted")]
     RetryExhausted,
+}
+
+#[derive(Serialize)]
+struct QueueLabelRequest<'a> {
+    label: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct QueueLabelResponse {
+    queue_id: WorkQueueId,
+    label: Option<String>,
+}
+
+fn validate_queue_label(label: &str) -> Result<(), WorkClientError> {
+    if label.is_empty()
+        || label.len() > 80
+        || label.trim() != label
+        || label.chars().any(char::is_control)
+    {
+        return Err(WorkClientError::InvalidQueueLabel);
+    }
+    Ok(())
 }
 
 fn validate_base_url(url: &Url, allow_loopback_http: bool) -> Result<(), WorkClientError> {
@@ -858,7 +923,9 @@ fn decode_remote_error(body: &[u8]) -> Option<WorkClientError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InvalidWorkCredential, WorkCredential, WorkEndpoint};
+    use super::{
+        InvalidWorkCredential, WorkClientError, WorkCredential, WorkEndpoint, validate_queue_label,
+    };
     use cloudeck_core::WorkQueueId;
     use url::Url;
 
@@ -904,5 +971,20 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn queue_labels_are_bounded_trimmed_display_text() {
+        assert!(validate_queue_label("Valibench · phase-control-smoke · server").is_ok());
+        for invalid in ["", " leading", "trailing ", "line\nbreak"] {
+            assert!(matches!(
+                validate_queue_label(invalid),
+                Err(WorkClientError::InvalidQueueLabel)
+            ));
+        }
+        assert!(matches!(
+            validate_queue_label(&"x".repeat(81)),
+            Err(WorkClientError::InvalidQueueLabel)
+        ));
     }
 }

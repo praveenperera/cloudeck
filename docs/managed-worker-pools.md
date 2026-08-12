@@ -13,6 +13,12 @@ support, or need provider settings that are not in a worker profile. Create the 
 Use a **managed pool** when CloudDeck must create, inspect, drain, terminate, and prove the absence
 of the exact workers. Create the queue and pool together through `POST /v1/managed-queues`.
 
+After either creation route succeeds, set an operator label through `PUT /v1/queues/{queue_id}`.
+Use a deterministic label that identifies the product, operation, and worker role, such as
+`Valibench · phase-control-smoke · server`. Queue creation registers the UUID automatically, but
+it cannot infer this caller-owned context. The label is mutable catalog metadata and does not
+change the queue request identity.
+
 Choose one reuse policy:
 
 | Policy | Use it when | Worker lifetime |
