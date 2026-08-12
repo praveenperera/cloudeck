@@ -26,7 +26,13 @@ use worker::{Context, Date, Env, Request, Response, Result, event};
 /// Serves every inbound HTTP request through the stateless gateway
 #[event(fetch)]
 pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
-    gateway::route(request, env).await
+    let mut response = gateway::route(request, env).await?;
+    response
+        .headers_mut()
+        .set("cache-control", "private, no-store")?;
+    response.headers_mut().set("vary", "authorization")?;
+
+    Ok(response)
 }
 
 /// Returns the runtime's current time in whole Unix seconds
