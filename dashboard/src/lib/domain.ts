@@ -177,6 +177,44 @@ export const catalogPageSchema = z
   })
   .strict();
 
+export const queueOverviewStatusSchema = z
+  .object({
+    summary: queueSummarySchema,
+    max_active_leases: maximumActiveLeasesSchema,
+    claim_mode: claimModeSchema
+  })
+  .strict();
+
+const queueOverviewStatusErrorSchema = z
+  .string()
+  .min(1)
+  .refine((value) => new TextEncoder().encode(value).byteLength <= 1_024)
+  .refine((value) => !/\p{Cc}/u.test(value));
+
+export const queueOverviewSchema = z.union([
+  z
+    .object({
+      entry: catalogEntrySchema,
+      status: queueOverviewStatusSchema,
+      status_error: z.null()
+    })
+    .strict(),
+  z
+    .object({
+      entry: catalogEntrySchema,
+      status: z.null(),
+      status_error: queueOverviewStatusErrorSchema
+    })
+    .strict()
+]);
+
+export const queueOverviewPageSchema = z
+  .object({
+    queues: z.array(queueOverviewSchema),
+    next_before_queue_id: uuidV7.nullable()
+  })
+  .strict();
+
 export const catalogRemovalSchema = z
   .object({
     queue_id: uuidV7,
@@ -278,6 +316,9 @@ export type QueueOperation = z.infer<typeof queueOperationSchema>;
 export type CatalogOperations = z.infer<typeof catalogOperationsSchema>;
 export type CatalogEntry = z.infer<typeof catalogEntrySchema>;
 export type CatalogPage = z.infer<typeof catalogPageSchema>;
+export type QueueOverviewStatus = z.infer<typeof queueOverviewStatusSchema>;
+export type QueueOverview = z.infer<typeof queueOverviewSchema>;
+export type QueueOverviewPage = z.infer<typeof queueOverviewPageSchema>;
 export type UnitSummary = z.infer<typeof unitSummarySchema>;
 export type UnitSummaryPage = z.infer<typeof unitSummaryPageSchema>;
 export type UnitInspection = z.infer<typeof unitInspectionSchema>;

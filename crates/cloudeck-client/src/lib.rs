@@ -13,9 +13,10 @@ use std::{env, fmt, net::IpAddr, time::Duration};
 
 use cloudeck_core::{
     AcceptedCapability, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
-    CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest, ManagedPoolId,
-    ManagedPoolStatus, ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus,
-    QueueIdentity, QueueInitializationResponse, RenewLeaseRequest, RenewalOutcome,
+    CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
+    MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
+    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus, QueueIdentity,
+    QueueInitializationResponse, QueueOverviewPage, RenewLeaseRequest, RenewalOutcome,
     StoredWorkerProfile, UnitResultPage, UnitResultsRequest, WorkAction, WorkHandshakeRequest,
     WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest,
     WorkProtocolResponse, WorkQueueId, WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
@@ -394,6 +395,26 @@ impl WorkClient {
         let mut url = endpoint.url("v1/status")?;
         url.query_pairs_mut()
             .append_pair("queue_id", queue_id.as_str());
+        self.send_json::<(), _>(Method::GET, url, Some(&endpoint.credential), None)
+            .await
+    }
+
+    /// Gets one bounded page of compact queue statuses in catalog order
+    pub async fn queue_overviews(
+        &self,
+        endpoint: &ControlEndpoint,
+        limit: u16,
+        before_queue_id: Option<&WorkQueueId>,
+    ) -> Result<QueueOverviewPage, WorkClientError> {
+        endpoint.require_operator()?;
+        validate_queue_overview_limit(limit)?;
+        let mut url = endpoint.url("v1/queue-overviews")?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        if let Some(before_queue_id) = before_queue_id {
+            url.query_pairs_mut()
+                .append_pair("before_queue_id", before_queue_id.as_str());
+        }
         self.send_json::<(), _>(Method::GET, url, Some(&endpoint.credential), None)
             .await
     }
@@ -807,6 +828,11 @@ pub enum WorkClientError {
     /// Queue catalog response did not match the requested queue and label
     #[error("CloudDeck queue catalog changed the requested queue or label")]
     QueueLabelMismatch,
+    /// Queue overview page size is outside the supported 1 to 100 bound
+    #[error(
+        "CloudDeck queue overview limit must be an integer from 1 to {MAX_QUEUE_OVERVIEW_PAGE_LIMIT}"
+    )]
+    InvalidQueueOverviewLimit,
     /// Managed bootstrap URL does not identify the protocol bootstrap route
     #[error("CloudDeck managed bootstrap URL does not end with /v1/work/bootstrap")]
     InvalidBootstrapUrl,
@@ -835,6 +861,13 @@ fn validate_queue_label(label: &str) -> Result<(), WorkClientError> {
         return Err(WorkClientError::InvalidQueueLabel);
     }
     Ok(())
+}
+
+fn validate_queue_overview_limit(limit: u16) -> Result<(), WorkClientError> {
+    if (1..=MAX_QUEUE_OVERVIEW_PAGE_LIMIT).contains(&limit) {
+        return Ok(());
+    }
+    Err(WorkClientError::InvalidQueueOverviewLimit)
 }
 
 fn validate_base_url(url: &Url, allow_loopback_http: bool) -> Result<(), WorkClientError> {
@@ -925,6 +958,7 @@ fn decode_remote_error(body: &[u8]) -> Option<WorkClientError> {
 mod tests {
     use super::{
         InvalidWorkCredential, WorkClientError, WorkCredential, WorkEndpoint, validate_queue_label,
+        validate_queue_overview_limit,
     };
     use cloudeck_core::WorkQueueId;
     use url::Url;
@@ -985,6 +1019,20 @@ mod tests {
         assert!(matches!(
             validate_queue_label(&"x".repeat(81)),
             Err(WorkClientError::InvalidQueueLabel)
+        ));
+    }
+
+    #[test]
+    fn queue_overview_limits_are_bounded() {
+        assert!(validate_queue_overview_limit(1).is_ok());
+        assert!(validate_queue_overview_limit(100).is_ok());
+        assert!(matches!(
+            validate_queue_overview_limit(0),
+            Err(WorkClientError::InvalidQueueOverviewLimit)
+        ));
+        assert!(matches!(
+            validate_queue_overview_limit(101),
+            Err(WorkClientError::InvalidQueueOverviewLimit)
         ));
     }
 }

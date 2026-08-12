@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   queueClaimControlSchema,
   queueOperationSchema,
+  queueOverviewPageSchema,
   unitSummaryPageSchema,
   unitState
 } from './domain';
@@ -45,6 +46,78 @@ describe('queue operations', () => {
     });
 
     expect(parsed.success).toBe(false);
+  });
+});
+
+describe('queue overviews', () => {
+  const entry = {
+    queue_id: queueId,
+    label: 'Nightly export',
+    registered_at_unix_seconds: 1_700_000_000,
+    updated_at_unix_seconds: 1_700_000_000,
+    operations: { result_export: null, provider_cleanup: null }
+  };
+  const status = {
+    summary: {
+      queue_id: queueId,
+      state: 'active',
+      total_units: 10,
+      pending_units: 2,
+      leased_units: 1,
+      completed_units: 7,
+      failed_units: 0,
+      cancelled_units: 0,
+      reschedule_count: 0,
+      attempt_count: 8,
+      active_workers: 1,
+      stale_workers: 0,
+      aggregate_rate: 1,
+      eta_seconds: 2
+    },
+    max_active_leases: 4,
+    claim_mode: 'open'
+  };
+
+  it('accepts an available minimal status without worker details', () => {
+    const page = queueOverviewPageSchema.parse({
+      queues: [{ entry, status, status_error: null }],
+      next_before_queue_id: null
+    });
+
+    expect(page.queues[0].status).toEqual(status);
+  });
+
+  it('requires an error when an overview has no status', () => {
+    expect(
+      queueOverviewPageSchema.safeParse({
+        queues: [{ entry, status: null, status_error: null }],
+        next_before_queue_id: null
+      }).success
+    ).toBe(false);
+    expect(
+      queueOverviewPageSchema.safeParse({
+        queues: [{ entry, status, status_error: 'Status is not available.' }],
+        next_before_queue_id: null
+      }).success
+    ).toBe(false);
+  });
+
+  it('rejects control characters in status errors', () => {
+    expect(
+      queueOverviewPageSchema.safeParse({
+        queues: [{ entry, status: null, status_error: 'Status\nfailed.' }],
+        next_before_queue_id: null
+      }).success
+    ).toBe(false);
+  });
+
+  it('bounds status errors by UTF-8 bytes', () => {
+    expect(
+      queueOverviewPageSchema.safeParse({
+        queues: [{ entry, status: null, status_error: '😀'.repeat(257) }],
+        next_before_queue_id: null
+      }).success
+    ).toBe(false);
   });
 });
 

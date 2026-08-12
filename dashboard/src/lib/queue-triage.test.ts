@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CatalogEntry, OperatorStatus, QueueState } from './domain';
+import type { CatalogEntry, QueueOverviewStatus, QueueState } from './domain';
 import {
   acceptsClaimModeChange,
   attentionDetail,
@@ -23,8 +23,8 @@ function entry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
 
 function status(
   state: QueueState,
-  overrides: Partial<OperatorStatus['summary']> = {}
-): OperatorStatus {
+  overrides: Partial<QueueOverviewStatus['summary']> = {}
+): QueueOverviewStatus {
   return {
     claim_mode: 'open',
     max_active_leases: 12,
@@ -44,8 +44,7 @@ function status(
       aggregate_rate: null,
       eta_seconds: null,
       ...overrides
-    },
-    workers: []
+    }
   };
 }
 

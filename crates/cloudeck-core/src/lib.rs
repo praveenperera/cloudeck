@@ -40,8 +40,11 @@ pub use capability::{
     WorkHandshakeResult, WorkloadCapabilities, WorkloadFamily, WorkloadIdentity,
 };
 pub use control::{
-    ControlPlaneError, ManagedPoolStatus, ManagedQueueInitializationRequest, OperatorStatus,
-    QueueIdentity, QueueInitializationResponse, StoredWorkerProfile, WorkerProfilePage,
+    ControlPlaneError, MAX_QUEUE_OVERVIEW_PAGE_LIMIT, MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES,
+    ManagedPoolStatus, ManagedQueueInitializationRequest, OperatorStatus, QueueCatalogEntry,
+    QueueCatalogOperation, QueueCatalogOperations, QueueIdentity, QueueInitializationResponse,
+    QueueOverview, QueueOverviewPage, QueueOverviewStatus, QueueOverviewStatusError,
+    QueueOverviewStatusErrorError, StoredWorkerProfile, WorkerProfilePage,
 };
 pub use credential::{CredentialError, WorkerCredential, WorkerCredentialHash};
 pub use digest::{Sha256Digest, Sha256DigestError};

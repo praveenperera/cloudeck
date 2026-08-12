@@ -12,12 +12,11 @@
   import { apiRequest } from '$lib/api';
   import {
     catalogEntrySchema,
-    catalogPageSchema,
     catalogRemovalSchema,
-    operatorStatusSchema,
+    queueOverviewPageSchema,
     queueStateSchema,
     type CatalogPage,
-    type OperatorStatus,
+    type QueueOverviewStatus,
     type QueueState
   } from '$lib/domain';
   import { titleCase } from '$lib/format';
@@ -60,7 +59,7 @@
   const SEARCH_DEBOUNCE_MS = 250;
 
   let catalog = $state<CatalogPage | null>(null);
-  let statuses = $state<Record<string, OperatorStatus>>({});
+  let statuses = $state<Record<string, QueueOverviewStatus>>({});
   let statusErrors = $state<Record<string, string>>({});
   let loadError = $state<string | null>(null);
   let loading = $state(true);
@@ -154,31 +153,29 @@
   async function load(): Promise<void> {
     refreshing = true;
     try {
-      const nextCatalog = await apiRequest('/api/queues?limit=100', catalogPageSchema);
-      catalog = nextCatalog;
-      loadError = null;
-      const results = await Promise.allSettled(
-        nextCatalog.queues.map((queue) =>
-          apiRequest(`/api/queues/${queue.queue_id}/status`, operatorStatusSchema)
-        )
+      const nextOverview = await apiRequest(
+        '/api/queue-overviews?limit=100',
+        queueOverviewPageSchema
       );
-      const nextStatuses: Record<string, OperatorStatus> = {};
+      const nextStatuses: Record<string, QueueOverviewStatus> = {};
       const nextErrors: Record<string, string> = {};
-      results.forEach((result, index) => {
-        const queueId = nextCatalog.queues[index].queue_id;
-        if (result.status === 'fulfilled') {
-          nextStatuses[queueId] = result.value;
-          return;
+      nextOverview.queues.forEach((queue) => {
+        const queueId = queue.entry.queue_id;
+        if (queue.status !== null) {
+          nextStatuses[queueId] = queue.status;
+        } else if (statuses[queueId]) {
+          // retain the last good status while the batch endpoint reports an error
+          nextStatuses[queueId] = statuses[queueId];
         }
-        // the last good status stays on the card, marked as unavailable, so the
-        // queue keeps its place instead of disappearing from the list
-        const previous = statuses[queueId];
-        if (previous) nextStatuses[queueId] = previous;
-        nextErrors[queueId] =
-          result.reason instanceof Error ? result.reason.message : 'Status is not available.';
+        if (queue.status_error !== null) nextErrors[queueId] = queue.status_error;
       });
+      catalog = {
+        queues: nextOverview.queues.map((queue) => queue.entry),
+        next_before_queue_id: nextOverview.next_before_queue_id ?? null
+      };
       statuses = nextStatuses;
       statusErrors = nextErrors;
+      loadError = null;
       lastUpdatedUnixSeconds = Math.floor(Date.now() / 1000);
     } catch (error) {
       loadError = error instanceof Error ? error.message : 'Queue data is not available.';

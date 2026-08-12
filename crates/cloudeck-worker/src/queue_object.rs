@@ -70,6 +70,7 @@ impl DurableObject for QueueDurableObject {
             "/init" => self.initialize(&mut request, authority, now).await,
             "/init-managed" => self.initialize_managed(&mut request, authority, now).await,
             "/status" => self.status(&mut request, authority, now).await,
+            "/overview" => self.overview(&mut request, authority, now).await,
             "/identity" => self.identity(authority),
             "/work" => self.work(&mut request, authority, now).await,
             "/handshake" => self.handshake(&mut request, authority, now).await,
@@ -437,6 +438,31 @@ impl QueueDurableObject {
             Ok(workers) => Response::from_json(&OperatorStatus { summary, workers }),
             Err(error) => route_failure(&error),
         }
+    }
+
+    /// Returns the compact operator status used by the dashboard overview page
+    async fn overview(
+        &self,
+        _request: &mut Request,
+        authority: GatewayAuthority,
+        now: i64,
+    ) -> Result<Response> {
+        if authority != GatewayAuthority::Operator {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue overview needs operator authority",
+            );
+        }
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        let status = match QueueService::new(&mut store, now).queue_overview_status() {
+            Ok(status) => status,
+            Err(error) => return route_failure(&error),
+        };
+        Response::from_json(&status)
     }
 
     /// Serves one versioned work-protocol action

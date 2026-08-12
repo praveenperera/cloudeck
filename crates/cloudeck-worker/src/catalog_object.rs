@@ -6,7 +6,10 @@
 
 #![allow(missing_docs)]
 
-use cloudeck_core::WorkQueueId;
+use cloudeck_core::{
+    QueueCatalogEntry as CatalogEntry, QueueCatalogOperation as CatalogOperation,
+    QueueCatalogOperations as CatalogOperations, WorkQueueId,
+};
 use serde::{Deserialize, Serialize};
 use worker::{DurableObject, Env, Request, Response, Result, SqlStorage, State, durable_object};
 
@@ -84,43 +87,6 @@ pub(crate) struct CatalogOperationPutRequest {
     pub queue_id: WorkQueueId,
     pub kind: CatalogOperationKind,
     pub operation: CatalogOperationUpdate,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum CatalogOperation {
-    Running {
-        completed_items: u32,
-        total_items: u32,
-        updated_at_unix_seconds: i64,
-    },
-    Completed {
-        total_items: u32,
-        updated_at_unix_seconds: i64,
-    },
-    Failed {
-        completed_items: u32,
-        total_items: u32,
-        message: String,
-        updated_at_unix_seconds: i64,
-    },
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct CatalogOperations {
-    result_export: Option<CatalogOperation>,
-    provider_cleanup: Option<CatalogOperation>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct CatalogEntry {
-    pub queue_id: WorkQueueId,
-    pub label: Option<String>,
-    pub registered_at_unix_seconds: i64,
-    pub updated_at_unix_seconds: i64,
-    pub operations: CatalogOperations,
 }
 
 #[derive(Debug, Serialize)]
@@ -217,7 +183,7 @@ impl QueueCatalogDurableObject {
         let Some(request) = read_json::<CatalogOperationPutRequest>(request).await else {
             return route_error(400, "invalid_request", "queue operation body is not valid");
         };
-        let operation = match CatalogOperation::from_update(request.operation, now) {
+        let operation = match catalog_operation_from_update(request.operation, now) {
             Ok(operation) => operation,
             Err(message) => return route_error(400, "invalid_request", message),
         };
@@ -358,43 +324,41 @@ fn operations_for_queue(sql: &SqlStorage, queue_id: &WorkQueueId) -> Result<Cata
         .map_err(|_| worker::Error::RustError("stored queue operations are invalid".to_owned()))
 }
 
-impl CatalogOperation {
-    fn from_update(
-        update: CatalogOperationUpdate,
-        now: i64,
-    ) -> std::result::Result<Self, &'static str> {
-        match update {
-            CatalogOperationUpdate::Running {
-                completed_items,
-                total_items,
-            } if valid_progress(completed_items, total_items) => Ok(Self::Running {
-                completed_items,
+fn catalog_operation_from_update(
+    update: CatalogOperationUpdate,
+    now: i64,
+) -> std::result::Result<CatalogOperation, &'static str> {
+    match update {
+        CatalogOperationUpdate::Running {
+            completed_items,
+            total_items,
+        } if valid_progress(completed_items, total_items) => Ok(CatalogOperation::Running {
+            completed_items,
+            total_items,
+            updated_at_unix_seconds: now,
+        }),
+        CatalogOperationUpdate::Completed { total_items } if total_items > 0 => {
+            Ok(CatalogOperation::Completed {
                 total_items,
                 updated_at_unix_seconds: now,
-            }),
-            CatalogOperationUpdate::Completed { total_items } if total_items > 0 => {
-                Ok(Self::Completed {
-                    total_items,
-                    updated_at_unix_seconds: now,
-                })
-            }
-            CatalogOperationUpdate::Failed {
+            })
+        }
+        CatalogOperationUpdate::Failed {
+            completed_items,
+            total_items,
+            message,
+        } if valid_progress(completed_items, total_items) => {
+            let message = normalize_operation_message(message)?;
+            Ok(CatalogOperation::Failed {
                 completed_items,
                 total_items,
                 message,
-            } if valid_progress(completed_items, total_items) => {
-                let message = normalize_operation_message(message)?;
-                Ok(Self::Failed {
-                    completed_items,
-                    total_items,
-                    message,
-                    updated_at_unix_seconds: now,
-                })
-            }
-            _ => Err(
-                "operation progress must have a positive total and completed items at or below the total",
-            ),
+                updated_at_unix_seconds: now,
+            })
         }
+        _ => Err(
+            "operation progress must have a positive total and completed items at or below the total",
+        ),
     }
 }
 
@@ -419,7 +383,9 @@ async fn read_json<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Optio
     serde_json::from_str(&request.text().await.ok()?).ok()
 }
 
-fn list_query(request: &Request) -> std::result::Result<(Option<WorkQueueId>, u16), &'static str> {
+pub(crate) fn list_query(
+    request: &Request,
+) -> std::result::Result<(Option<WorkQueueId>, u16), &'static str> {
     let url = request.url().map_err(|_| "queue catalog URL is invalid")?;
     let mut before = None;
     let mut limit = DEFAULT_CATALOG_PAGE_LIMIT;
@@ -504,8 +470,8 @@ struct CatalogOperationsDto {
 #[cfg(test)]
 mod tests {
     use super::{
-        CatalogOperation, CatalogOperationUpdate, MAX_OPERATION_MESSAGE_BYTES,
-        MAX_QUEUE_LABEL_BYTES, normalize_label,
+        CatalogOperationUpdate, MAX_OPERATION_MESSAGE_BYTES, MAX_QUEUE_LABEL_BYTES,
+        catalog_operation_from_update, normalize_label,
     };
 
     #[test]
@@ -523,7 +489,7 @@ mod tests {
     #[test]
     fn operation_progress_rejects_impossible_counts_and_messages() {
         assert!(
-            CatalogOperation::from_update(
+            catalog_operation_from_update(
                 CatalogOperationUpdate::Running {
                     completed_items: 5,
                     total_items: 4
@@ -533,11 +499,11 @@ mod tests {
             .is_err()
         );
         assert!(
-            CatalogOperation::from_update(CatalogOperationUpdate::Completed { total_items: 0 }, 10)
+            catalog_operation_from_update(CatalogOperationUpdate::Completed { total_items: 0 }, 10)
                 .is_err()
         );
         assert!(
-            CatalogOperation::from_update(
+            catalog_operation_from_update(
                 CatalogOperationUpdate::Failed {
                     completed_items: 1,
                     total_items: 2,

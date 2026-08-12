@@ -7,12 +7,15 @@
 //! worker sent, including whitespace and key order.
 
 use cloudeck_core::{
-    ManagedPoolId, ManagedQueueInitializationRequest, QueueSummary, StoredWorkerProfile,
-    WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
-    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
-    WorkResult, WorkerCredential, WorkerProfile, WorkerProfileId,
+    MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES, ManagedPoolId, ManagedQueueInitializationRequest,
+    QueueCatalogEntry, QueueOverview, QueueOverviewPage, QueueOverviewStatus,
+    QueueOverviewStatusError, QueueSummary, StoredWorkerProfile, WORK_PROTOCOL_VERSION, WorkAction,
+    WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult,
+    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkResult,
+    WorkerCredential, WorkerProfile, WorkerProfileId,
 };
-use serde::Deserialize;
+use js_sys::{Array, Promise, futures::JsFuture};
+use serde::{Deserialize, Serialize};
 use worker::{
     Env, Headers, Method, Request, RequestInit, Response, Result, Stub, console_error,
     wasm_bindgen::JsValue,
@@ -95,6 +98,7 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
     match (request.method(), request.path().as_str()) {
         (Method::Get, "/v1/ready") => readiness(request, &env),
         (Method::Get, "/v1/queues") => list_catalog(request, &env).await,
+        (Method::Get, "/v1/queue-overviews") => queue_overviews(request, &env).await,
         (Method::Post, "/v1/queues") => initialize_queue(request, &env).await,
         (Method::Post, "/v1/managed-queues") => initialize_managed_queue(request, &env).await,
         (Method::Get, "/v1/worker-profiles") => list_worker_profiles(request, &env).await,
@@ -441,9 +445,8 @@ async fn cancel_managed_pool(
         Err(error) => return misconfigured(&error),
     };
     let authorization = header(&request, AUTHORIZATION_HEADER);
-    if authorities.classify(bearer_credential(authorization.as_deref()).as_ref())
-        != GatewayAuthority::Operator
-    {
+    let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
+    if authority != GatewayAuthority::Operator {
         return route_error(
             401,
             "unauthorized",
@@ -483,6 +486,172 @@ async fn list_catalog(request: Request, env: &Env) -> Result<Response> {
     let path = query.map_or_else(|| "/list".to_owned(), |query| format!("/list?{query}"));
     let stub = catalog_stub(env)?;
     forward(&stub, &path, GatewayAuthority::Operator, None, None).await
+}
+
+/// Returns one bounded catalog page with compact status reads in catalog order
+async fn queue_overviews(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
+        Err(error) => return misconfigured(&error),
+    };
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
+    if !may_read_queue_overviews(authority) {
+        return route_error(
+            401,
+            "unauthorized",
+            "queue overviews need the operator token",
+        );
+    }
+    let (before, limit) = match crate::catalog_object::list_query(&request) {
+        Ok(query) => query,
+        Err(message) => return route_error(400, "invalid_request", message),
+    };
+    let path = before.map_or_else(
+        || format!("/list?limit={limit}"),
+        |before| format!("/list?limit={limit}&before_queue_id={before}"),
+    );
+    let mut catalog = forward(
+        &catalog_stub(env)?,
+        &path,
+        GatewayAuthority::Operator,
+        None,
+        None,
+    )
+    .await?;
+    if catalog.status_code() >= 300 {
+        return Ok(catalog);
+    }
+    let catalog = match catalog.json::<QueueCatalogPage>().await {
+        Ok(catalog) => catalog,
+        Err(_) => {
+            return route_error(
+                503,
+                "state_unavailable",
+                "queue catalog returned invalid state",
+            );
+        }
+    };
+    let queues = read_queue_overviews(env, catalog.queues).await?;
+    Response::from_json(&QueueOverviewPage {
+        queues,
+        next_before_queue_id: catalog.next_before_queue_id,
+    })
+}
+
+fn may_read_queue_overviews(authority: GatewayAuthority) -> bool {
+    authority == GatewayAuthority::Operator
+}
+
+/// Catalog data needed to assemble one overview page
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueCatalogPage {
+    queues: Vec<QueueCatalogEntry>,
+    next_before_queue_id: Option<WorkQueueId>,
+}
+
+/// The transport value used to keep one failed queue read local to its row
+#[derive(Debug, Serialize, Deserialize)]
+enum QueueOverviewRead {
+    Available(QueueOverviewStatus),
+    Unavailable(QueueOverviewStatusError),
+}
+
+/// Reads queue status in parallel while preserving the catalog's order
+async fn read_queue_overviews(
+    env: &Env,
+    entries: Vec<QueueCatalogEntry>,
+) -> Result<Vec<QueueOverview>> {
+    let promises = Array::new();
+    for entry in &entries {
+        let stub = queue_stub(env, &entry.queue_id)?;
+        let promise = worker::wasm_bindgen_futures::future_to_promise(async move {
+            let result = read_queue_overview(&stub).await;
+            let serialized = serde_json::to_string(&result).unwrap_or_else(|_| {
+                serde_json::to_string(&QueueOverviewRead::Unavailable(generic_status_error()))
+                    .unwrap_or_default()
+            });
+            Ok(JsValue::from_str(&serialized))
+        });
+        promises.push(&promise);
+    }
+    let values = match JsFuture::from(Promise::all(promises.as_ref())).await {
+        Ok(values) => Array::from(&values),
+        Err(_) => {
+            return Ok(assemble_queue_overviews(entries, Vec::new()));
+        }
+    };
+    let reads = (0..entries.len())
+        .map(|index| {
+            values
+                .get(index as u32)
+                .as_string()
+                .and_then(|serialized| serde_json::from_str::<QueueOverviewRead>(&serialized).ok())
+        })
+        .collect();
+    Ok(assemble_queue_overviews(entries, reads))
+}
+
+fn assemble_queue_overviews(
+    entries: Vec<QueueCatalogEntry>,
+    reads: Vec<Option<QueueOverviewRead>>,
+) -> Vec<QueueOverview> {
+    entries
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, entry)| match reads.get(index).and_then(Option::as_ref) {
+                Some(QueueOverviewRead::Available(status)) => {
+                    QueueOverview::available(entry, status.clone())
+                }
+                Some(QueueOverviewRead::Unavailable(error)) => {
+                    QueueOverview::unavailable(entry, error.clone())
+                }
+                None => QueueOverview::unavailable(entry, generic_status_error()),
+            },
+        )
+        .collect()
+}
+
+/// Reads one queue's compact status without allowing a queue failure to escape
+async fn read_queue_overview(stub: &Stub) -> QueueOverviewRead {
+    let mut response =
+        match forward(stub, "/overview", GatewayAuthority::Operator, None, None).await {
+            Ok(response) => response,
+            Err(_) => return QueueOverviewRead::Unavailable(generic_status_error()),
+        };
+    if response.status_code() >= 300 {
+        return QueueOverviewRead::Unavailable(status_error_from_response(&mut response).await);
+    }
+    match response.json::<QueueOverviewStatus>().await {
+        Ok(status) => QueueOverviewRead::Available(status),
+        Err(_) => QueueOverviewRead::Unavailable(generic_status_error()),
+    }
+}
+
+/// Extracts a bounded public error from a failed queue-object response
+async fn status_error_from_response(response: &mut worker::Response) -> QueueOverviewStatusError {
+    let message = response
+        .json::<RouteError>()
+        .await
+        .ok()
+        .map(|error| error.message)
+        .unwrap_or_else(|| "queue status is not available".to_owned());
+    bounded_status_error(&message)
+}
+
+fn generic_status_error() -> QueueOverviewStatusError {
+    QueueOverviewStatusError::new("queue status is not available")
+        .expect("the fixed queue overview error is valid")
+}
+
+fn bounded_status_error(message: &str) -> QueueOverviewStatusError {
+    let mut end = message.len().min(MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    QueueOverviewStatusError::new(&message[..end]).unwrap_or_else(|_| generic_status_error())
 }
 
 #[derive(Deserialize)]
@@ -1176,9 +1345,54 @@ pub fn handshake_error_with_message(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, RequestBodyLimit, exceeds_body_limit,
+    use cloudeck_core::{
+        MaximumActiveLeases, QueueCatalogEntry, QueueCatalogOperations, QueueClaimMode,
+        QueueOverviewStatus, QueueState, QueueSummary, WorkQueueId,
     };
+
+    use super::{
+        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, QueueOverviewRead, RequestBodyLimit,
+        assemble_queue_overviews, exceeds_body_limit, may_read_queue_overviews,
+    };
+
+    fn queue_id(value: u8) -> WorkQueueId {
+        format!("01912345-6789-7abc-8def-0123456789{value:02x}")
+            .parse()
+            .unwrap()
+    }
+
+    fn entry(queue_id: WorkQueueId) -> QueueCatalogEntry {
+        QueueCatalogEntry {
+            queue_id,
+            label: None,
+            registered_at_unix_seconds: 1_700_000_000,
+            updated_at_unix_seconds: 1_700_000_000,
+            operations: QueueCatalogOperations::default(),
+        }
+    }
+
+    fn status(queue_id: WorkQueueId) -> QueueOverviewStatus {
+        QueueOverviewStatus {
+            summary: QueueSummary {
+                queue_id,
+                state: QueueState::Active,
+                total_units: 0,
+                pending_units: 0,
+                leased_units: 0,
+                completed_units: 0,
+                failed_units: 0,
+                cancelled_units: 0,
+                reschedule_count: 0,
+                attempt_count: 0,
+                active_workers: 0,
+                stale_workers: 0,
+                aggregate_rate: None,
+                eta_seconds: None,
+            },
+            max_active_leases: MaximumActiveLeases::new(4).unwrap(),
+            claim_mode: QueueClaimMode::Open,
+        }
+    }
 
     #[test]
     fn queue_creation_accepts_the_exact_eight_mib_boundary() {
@@ -1199,5 +1413,36 @@ mod tests {
             Some(MAX_REQUEST_BYTES + 1),
             MAX_REQUEST_BYTES
         ));
+    }
+
+    #[test]
+    fn queue_overviews_require_exact_operator_authority() {
+        assert!(may_read_queue_overviews(super::GatewayAuthority::Operator));
+        assert!(!may_read_queue_overviews(super::GatewayAuthority::Admin));
+        assert!(!may_read_queue_overviews(super::GatewayAuthority::Unproven));
+        assert!(!may_read_queue_overviews(
+            super::GatewayAuthority::Anonymous
+        ));
+    }
+
+    #[test]
+    fn queue_overviews_keep_catalog_order_when_one_status_read_fails() {
+        let first = queue_id(1);
+        let second = queue_id(2);
+        let error =
+            cloudeck_core::QueueOverviewStatusError::new("queue status is not available").unwrap();
+        let overviews = assemble_queue_overviews(
+            vec![entry(first.clone()), entry(second.clone())],
+            vec![
+                Some(QueueOverviewRead::Available(status(first.clone()))),
+                Some(QueueOverviewRead::Unavailable(error)),
+            ],
+        );
+
+        assert_eq!(overviews[0].entry().queue_id, first);
+        assert!(overviews[0].status().is_some());
+        assert_eq!(overviews[1].entry().queue_id, second);
+        assert!(overviews[1].status().is_none());
+        assert!(overviews[1].status_error().is_some());
     }
 }

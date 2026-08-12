@@ -148,7 +148,7 @@ pub struct Readiness {
 }
 
 /// A failure on a route outside the versioned work protocol
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct RouteError {
     /// Stable machine-readable label
     pub error: String,

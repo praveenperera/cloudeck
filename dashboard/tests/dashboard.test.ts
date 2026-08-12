@@ -2,6 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 
 const queueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e3f';
 const finishedQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e40';
+const secondQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e42';
 const now = 1_700_000_000;
 
 const status = {
@@ -34,6 +35,18 @@ const status = {
     }
   ]
 };
+
+function overviewStatus(value: {
+  claim_mode: string;
+  max_active_leases: number;
+  summary: unknown;
+}) {
+  return {
+    claim_mode: value.claim_mode,
+    max_active_leases: value.max_active_leases,
+    summary: value.summary
+  };
+}
 
 const units = {
   queue_id: queueId,
@@ -68,17 +81,40 @@ const catalogEntry = {
   }
 };
 
+const secondCatalogEntry = {
+  ...catalogEntry,
+  queue_id: secondQueueId,
+  label: 'Hourly index'
+};
+
 type MockHandlers = {
   requeue?: (route: Route) => Promise<void>;
   leaseLimit?: (route: Route) => Promise<void>;
   claimMode?: (route: Route) => Promise<void>;
   status?: typeof status;
+  overviewEntries?: Array<typeof catalogEntry>;
+  onOverview?: () => void;
+  onStatus?: () => void;
 };
 
 async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
   const statusValue = handlers.status ?? status;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname === '/api/queue-overviews' && route.request().method() === 'GET') {
+      handlers.onOverview?.();
+      await route.fulfill({
+        json: {
+          queues: (handlers.overviewEntries ?? [catalogEntry]).map((entry) => ({
+            entry,
+            status: overviewStatus(statusValue),
+            status_error: null
+          })),
+          next_before_queue_id: null
+        }
+      });
+      return;
+    }
     if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
       await route.fulfill({
         json: {
@@ -93,6 +129,7 @@ async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
       return;
     }
     if (url.pathname.endsWith('/status')) {
+      handlers.onStatus?.();
       await route.fulfill({ json: statusValue });
       return;
     }
@@ -117,21 +154,30 @@ async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
 }
 
 test('shows registered queue health', async ({ page }) => {
-  await mockApi(page);
+  let overviewRequests = 0;
+  let statusRequests = 0;
+  await mockApi(page, {
+    overviewEntries: [catalogEntry, secondCatalogEntry],
+    onOverview: () => overviewRequests++,
+    onStatus: () => statusRequests++
+  });
   const response = await page.goto('/');
 
   expect(response?.headers()['cache-control']).toBe('no-store');
   expect(response?.headers()['x-frame-options']).toBe('DENY');
   await expect(page.getByRole('heading', { name: 'CloudDeck queues' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Nightly export' })).toBeVisible();
-  await expect(page.getByText('48 of 100 units')).toBeVisible();
-  await expect(page.getByText('4.5/s')).toBeVisible();
-  await expect(page.getByText('Result export')).toBeVisible();
-  await expect(page.getByText('708 processed')).toBeVisible();
-  await expect(page.getByText('Stale', { exact: true })).toBeVisible();
-  await expect(page.getByText(/No progress update for/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Hourly index' })).toBeVisible();
+  await expect(page.getByText('48 of 100 units').first()).toBeVisible();
+  await expect(page.getByText('4.5/s').first()).toBeVisible();
+  await expect(page.getByText('Result export').first()).toBeVisible();
+  await expect(page.getByText('708 processed').first()).toBeVisible();
+  await expect(page.getByText('Stale', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/No progress update for/).first()).toBeVisible();
   // claim mode is a control on the queue page, not a second state on the list
   await expect(page.getByText('Claims open')).toBeHidden();
+  expect(overviewRequests).toBe(1);
+  expect(statusRequests).toBe(0);
 });
 
 test('rejects unsafe API requests without same-origin proof', async ({ request }) => {
@@ -173,16 +219,17 @@ test('opens on the active queues and clears only finished registrations', async 
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
-      await route.fulfill({ json: { queues: entries, next_before_queue_id: null } });
-      return;
-    }
-    if (url.pathname === `/api/queues/${queueId}/status`) {
-      await route.fulfill({ json: status });
-      return;
-    }
-    if (url.pathname === `/api/queues/${finishedQueueId}/status`) {
-      await route.fulfill({ json: finishedStatus });
+    if (url.pathname === '/api/queue-overviews' && route.request().method() === 'GET') {
+      await route.fulfill({
+        json: {
+          queues: entries.map((entry) => ({
+            entry,
+            status: overviewStatus(entry.queue_id === finishedQueueId ? finishedStatus : status),
+            status_error: null
+          })),
+          next_before_queue_id: null
+        }
+      });
       return;
     }
     if (
@@ -251,20 +298,22 @@ test('offers a bulk clear that follows the selected filter', async ({ page }) =>
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
-    if (url.pathname === '/api/queues' && method === 'GET') {
-      await route.fulfill({ json: { queues: entries, next_before_queue_id: null } });
-      return;
-    }
-    if (url.pathname === `/api/queues/${queueId}/status`) {
-      await route.fulfill({ json: status });
-      return;
-    }
-    if (url.pathname === `/api/queues/${failedQueueId}/status`) {
-      await route.fulfill({ json: statusFor(failedQueueId, 'failed') });
-      return;
-    }
-    if (url.pathname === `/api/queues/${finishedQueueId}/status`) {
-      await route.fulfill({ json: statusFor(finishedQueueId, 'completed') });
+    if (url.pathname === '/api/queue-overviews' && method === 'GET') {
+      await route.fulfill({
+        json: {
+          queues: entries.map((entry) => ({
+            entry,
+            status:
+              entry.queue_id === failedQueueId
+                ? overviewStatus(statusFor(failedQueueId, 'failed'))
+                : entry.queue_id === finishedQueueId
+                  ? overviewStatus(statusFor(finishedQueueId, 'completed'))
+                  : overviewStatus(status),
+            status_error: null
+          })),
+          next_before_queue_id: null
+        }
+      });
       return;
     }
     const removal = /^\/api\/queues\/([0-9a-f-]+)$/.exec(url.pathname);
@@ -300,30 +349,29 @@ test('offers a bulk clear that follows the selected filter', async ({ page }) =>
 
 test('does not classify a queue from a stale status', async ({ page }) => {
   const healthyStatus = { ...status, summary: { ...status.summary, failed_units: 0 } };
+  let overviewRequests = 0;
   let statusRequests = 0;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/queues') {
-      await route.fulfill({ json: { queues: [catalogEntry], next_before_queue_id: null } });
+    if (url.pathname === '/api/queue-overviews') {
+      overviewRequests += 1;
+      await route.fulfill({
+        json: {
+          queues: [
+            overviewRequests === 1
+              ? { entry: catalogEntry, status: overviewStatus(healthyStatus), status_error: null }
+              : {
+                  entry: catalogEntry,
+                  status: null,
+                  status_error: 'Queue status is not available.'
+                }
+          ],
+          next_before_queue_id: null
+        }
+      });
       return;
     }
-    if (url.pathname === `/api/queues/${queueId}/status`) {
-      statusRequests += 1;
-      if (statusRequests === 1) {
-        await route.fulfill({ json: healthyStatus });
-      } else {
-        await route.fulfill({
-          status: 503,
-          json: {
-            error: 'upstream_unavailable',
-            message: 'Queue status is not available.',
-            retryable: true,
-            outcome_unknown: false
-          }
-        });
-      }
-      return;
-    }
+    if (url.pathname.endsWith('/status')) statusRequests += 1;
     await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
   });
   await page.goto('/');
@@ -336,6 +384,8 @@ test('does not classify a queue from a stale status', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Needs attention' })).toBeVisible();
   await page.getByRole('link', { name: /Finished/ }).click();
   await expect(page.getByText('Nightly export')).toBeHidden();
+  expect(overviewRequests).toBe(2);
+  expect(statusRequests).toBe(0);
 });
 
 test('shows when new claims are paused', async ({ page }) => {

@@ -275,8 +275,9 @@ The dashboard shows registered queues, queue health, workers, unit pages, unit
 event details, and whether claims are open or paused. It can show only active
 queues and clear finished queue registrations without deleting their results.
 It also supports the active lease limit, queue cancellation, and failed-unit
-requeue. Status polling pauses while the browser tab is hidden, and the last
-successful data stays visible when a later request fails.
+requeue. The queue list reads one bounded overview page instead of issuing a
+browser request for every queue. Status polling pauses while the browser tab is
+hidden, and the last successful data stays visible when a later request fails.
 
 The queue transitions are plain synchronous functions over a storage trait, so
 `just test` exercises them on the host without the Workers runtime.
@@ -391,6 +392,7 @@ path, and provider ids are intentionally configured.
 | `GET /v1/ready` | admin or operator | deployment configuration check |
 | `POST /v1/queues` | admin | create one queue |
 | `GET /v1/queues` | operator | list registered queues |
+| `GET /v1/queue-overviews` | operator | list registered queues with compact status and controls |
 | `GET /v1/queues/{queue_id}` | operator | read one queue catalog entry and its external operations |
 | `GET /v1/queues/{queue_id}/identity` | admin or operator | read the immutable queue identity |
 | `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
@@ -410,6 +412,12 @@ path, and provider ids are intentionally configured.
 Admin, operator, and worker credentials travel in the `Authorization` header as
 `Bearer <token>`. The managed bootstrap route receives its signed, expiring,
 one-time token in the strict request body.
+
+`GET /v1/queue-overviews` accepts the same `limit` and
+`before_queue_id` paging fields as the queue catalog. Each ordered entry has
+either a compact `status` with its summary, active lease limit, and claim mode,
+or a bounded `status_error`. One unavailable queue does not fail the page. Use
+`GET /v1/status` when one queue needs its complete worker list.
 
 There are three separate authorities.
 

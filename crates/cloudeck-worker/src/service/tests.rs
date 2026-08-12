@@ -1642,6 +1642,22 @@ fn the_queue_summary_counts_states_and_estimates_from_fresh_rates_only() {
 }
 
 #[test]
+fn queue_overview_status_combines_summary_and_controls() {
+    let mut harness = Harness::new(2);
+    harness.execute(set_max_active_leases(1, 4)).unwrap();
+    harness
+        .execute(set_queue_claim_mode(2, QueueClaimMode::Paused))
+        .unwrap();
+
+    let status = harness.service().queue_overview_status().unwrap();
+
+    assert_eq!(status.summary.queue_id, queue_id());
+    assert_eq!(status.summary.total_units, 2);
+    assert_eq!(status.max_active_leases.get(), 4);
+    assert_eq!(status.claim_mode, QueueClaimMode::Paused);
+}
+
+#[test]
 fn worker_summaries_report_freshness_and_the_lease_each_worker_holds() {
     let mut harness = Harness::new(2);
     let assignment = harness.claim("worker-a", 1).unwrap();

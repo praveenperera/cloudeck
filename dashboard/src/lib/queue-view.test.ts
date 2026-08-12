@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CatalogEntry, OperatorStatus, QueueState } from './domain';
+import type { CatalogEntry, QueueOverviewStatus, QueueState } from './domain';
 import { triageQueues, type QueueRow, type TriagedQueue } from './queue-triage';
 import {
   DEFAULT_QUEUE_VIEW,
@@ -38,7 +38,7 @@ function row(
     updated_at_unix_seconds: overrides.updatedAt ?? 1_700_000_000,
     operations: { result_export: null, provider_cleanup: null }
   };
-  const status: OperatorStatus = {
+  const status: QueueOverviewStatus = {
     claim_mode: 'open',
     max_active_leases: 12,
     summary: {
@@ -56,8 +56,7 @@ function row(
       stale_workers: 0,
       aggregate_rate: null,
       eta_seconds: null
-    },
-    workers: []
+    }
   };
 
   return { entry, status, statusError: overrides.statusError ?? null };

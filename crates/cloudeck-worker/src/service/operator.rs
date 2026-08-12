@@ -3,8 +3,8 @@
 use cloudeck_core::{
     CancelQueueRequest, CompletedUnitResult, MAX_UNIT_RESULT_PAGE_BYTES, MaxActiveLeasesSetOutcome,
     MaximumActiveLeases, MutationReceipt, QueueClaimControl, QueueClaimMode,
-    QueueClaimModeSetOutcome, QueueControls, QueueState, QueueSummary, RequeueOutcome,
-    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
+    QueueClaimModeSetOutcome, QueueControls, QueueOverviewStatus, QueueState, QueueSummary,
+    RequeueOutcome, RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
     UnitInspectionRequest, UnitResultPage, UnitResultsRequest, UnitSummariesRequest,
     UnitSummaryPage, WorkProgress, WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection,
     WorkUnitState, WorkUnitSummary, WorkUnitSummaryStatus, WorkerState, WorkerSummary,
@@ -17,6 +17,18 @@ use super::{
 use crate::store::{NewUnitEvent, QueueStore, UnitEventKind};
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
+    /// Returns the compact operator status used by the queue overview page
+    pub fn queue_overview_status(&self) -> Result<QueueOverviewStatus, ServiceError> {
+        let summary = self.queue_summary()?;
+        let queue = self.require_queue()?;
+
+        Ok(QueueOverviewStatus {
+            summary,
+            max_active_leases: queue.controls.max_active_leases,
+            claim_mode: queue.controls.claim_mode,
+        })
+    }
+
     /// Returns the mutable controls that govern new queue work
     pub fn queue_controls(&self) -> Result<QueueControls, ServiceError> {
         let queue = self.require_queue()?;

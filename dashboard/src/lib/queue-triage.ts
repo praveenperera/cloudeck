@@ -1,4 +1,4 @@
-import type { CatalogEntry, OperatorStatus, QueueState } from '$lib/domain';
+import type { CatalogEntry, QueueOverviewStatus, QueueState } from '$lib/domain';
 
 // a terminal queue cannot issue a lease, whatever the claim mode is
 const TERMINAL_QUEUE_STATES = new Set<QueueState>([
@@ -20,7 +20,7 @@ export function acceptsClaimModeChange(state: QueueState): boolean {
 
 export type QueueRow = {
   entry: CatalogEntry;
-  status: OperatorStatus | null;
+  status: QueueOverviewStatus | null;
   statusError: string | null;
 };
 
