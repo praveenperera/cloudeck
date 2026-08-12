@@ -24,9 +24,13 @@
   import { queueGroupLabel, triageQueues, type QueueGroup } from '$lib/queue-triage';
   import {
     DEFAULT_QUEUE_VIEW,
-    filterQueues,
     groupQueues,
     parseQueueView,
+    queueClear,
+    queueClearConfirmLabel,
+    queueClearDescription,
+    queueClearLabel,
+    queueClearTitle,
     queueFilterCounts,
     queueFilterDescription,
     queueFilterEmptyMessage,
@@ -36,6 +40,7 @@
     queueSortSchema,
     queueViewSearch,
     selectQueues,
+    type QueueClear,
     type QueueView
   } from '$lib/queue-view';
   import { cn } from '$lib/utils';
@@ -87,9 +92,7 @@
   const visibleCount = $derived(
     sections.attention.length + sections.active.length + sections.finished.length
   );
-  // clearing follows the search and the state so the operator never removes a
-  // registration that the current view hides
-  const clearable = $derived(filterQueues(triaged, { ...view, filter: 'finished' }));
+  const clear = $derived(queueClear(triaged, view));
   const cardSections: QueueGroup[] = ['attention', 'active'];
 
   function viewHref(next: QueueView): string {
@@ -232,9 +235,9 @@
     }
   }
 
-  async function clearFinished(): Promise<void> {
-    const queueIds = clearable.map((queue) => queue.entry.queue_id);
-    if (queueIds.length === 0) return;
+  async function clearQueues(target: QueueClear): Promise<void> {
+    const queueIds = target.queues.map((queue) => queue.entry.queue_id);
+    if (clearing || queueIds.length === 0) return;
 
     clearing = true;
     clearError = null;
@@ -253,7 +256,7 @@
 
     dropQueues(removed);
     if (failures.length > 0) {
-      clearError = `${failures.length} finished ${failures.length === 1 ? 'queue was' : 'queues were'} not cleared. ${failures[0]}`;
+      clearError = `${failures.length} ${target.scope} ${failures.length === 1 ? 'queue was' : 'queues were'} not cleared. ${failures[0]}`;
     }
     clearing = false;
     await load();
@@ -434,38 +437,31 @@
             {/each}
           </Select.Content>
         </Select.Root>
-        <AlertDialog.Root>
-          <AlertDialog.Trigger>
-            {#snippet child({ props })}
-              <Button
-                {...props}
-                variant="outline"
-                class="ml-auto"
-                disabled={clearing || clearable.length === 0}
-              >
-                <Trash2 aria-hidden="true" />
-                {clearing ? 'Clearing…' : `Clear finished (${clearable.length})`}
-              </Button>
-            {/snippet}
-          </AlertDialog.Trigger>
-          <AlertDialog.Content>
-            <AlertDialog.Header>
-              <AlertDialog.Title>Clear finished queues?</AlertDialog.Title>
-              <AlertDialog.Description>
-                This removes {clearable.length} finished queue
-                {clearable.length === 1 ? ' registration' : ' registrations'} from this console. Queue
-                results remain in storage.
-              </AlertDialog.Description>
-            </AlertDialog.Header>
-            <AlertDialog.Footer>
-              <AlertDialog.Cancel>Keep queues</AlertDialog.Cancel>
-              <AlertDialog.Action onclick={() => void clearFinished()}>
-                Clear {clearable.length}
-                {clearable.length === 1 ? 'queue' : 'queues'}
-              </AlertDialog.Action>
-            </AlertDialog.Footer>
-          </AlertDialog.Content>
-        </AlertDialog.Root>
+        {#if clear}
+          {@const pending = clear}
+          <AlertDialog.Root>
+            <AlertDialog.Trigger>
+              {#snippet child({ props })}
+                <Button {...props} variant="outline" class="ml-auto" disabled={clearing}>
+                  <Trash2 aria-hidden="true" />
+                  {clearing ? 'Clearing…' : queueClearLabel(pending)}
+                </Button>
+              {/snippet}
+            </AlertDialog.Trigger>
+            <AlertDialog.Content>
+              <AlertDialog.Header>
+                <AlertDialog.Title>{queueClearTitle(pending)}</AlertDialog.Title>
+                <AlertDialog.Description>{queueClearDescription(pending)}</AlertDialog.Description>
+              </AlertDialog.Header>
+              <AlertDialog.Footer>
+                <AlertDialog.Cancel>Keep queues</AlertDialog.Cancel>
+                <AlertDialog.Action onclick={() => void clearQueues(pending)}>
+                  {queueClearConfirmLabel(pending)}
+                </AlertDialog.Action>
+              </AlertDialog.Footer>
+            </AlertDialog.Content>
+          </AlertDialog.Root>
+        {/if}
       </div>
     </div>
   {/if}

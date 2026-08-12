@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { queueStateSchema, type QueueState } from '$lib/domain';
-import type { QueueGroup, TriagedQueue } from '$lib/queue-triage';
+import { isTerminalQueueState, type QueueGroup, type TriagedQueue } from '$lib/queue-triage';
 
 // the filter answers one operator question at a time: what still runs, what
 // needs intervention, what is done, or everything
@@ -188,6 +188,55 @@ export function sortQueues(queues: TriagedQueue[], sort: QueueSort): TriagedQueu
 
 export function selectQueues(queues: TriagedQueue[], view: QueueView): TriagedQueue[] {
   return sortQueues(filterQueues(queues, view), view.sort);
+}
+
+// the console clears registrations, not queue data, so a queue is removable
+// only when it reached a final state and the last status request succeeded: a
+// stale status can still report "completed" for a queue that runs again
+function isRemovable(queue: TriagedQueue): boolean {
+  const state = queue.status?.summary.state;
+
+  return queue.statusError === null && state !== undefined && isTerminalQueueState(state);
+}
+
+// "finished" names a set that holds only the queues of the finished group, and
+// "ended" names a set that also holds failed or deadline-exceeded queues
+export type QueueClearScope = 'finished' | 'ended';
+
+// the absence of this value is the absence of the control: a context without a
+// removable queue offers no destructive action at all
+export type QueueClear = { scope: QueueClearScope; queues: TriagedQueue[] };
+
+// the bulk clear follows the whole view - filter, search, and state - so the
+// operator never removes a registration that the current context hides
+export function queueClear(queues: TriagedQueue[], view: QueueView): QueueClear | null {
+  const removable = filterQueues(queues, view).filter(isRemovable);
+  if (removable.length === 0) return null;
+
+  const finishedOnly = removable.every((queue) => queue.triage.group === 'finished');
+
+  return { scope: finishedOnly ? 'finished' : 'ended', queues: removable };
+}
+
+export function queueClearLabel(clear: QueueClear): string {
+  return `Clear ${clear.scope} (${clear.queues.length})`;
+}
+
+export function queueClearTitle(clear: QueueClear): string {
+  return `Clear the ${clear.scope} queues in this view?`;
+}
+
+export function queueClearDescription(clear: QueueClear): string {
+  const count = clear.queues.length;
+  const registrations = count === 1 ? 'registration' : 'registrations';
+
+  return `This removes ${count} ${clear.scope} queue ${registrations} from this console. Queues that can still run stay in the list. Queue results remain in storage.`;
+}
+
+export function queueClearConfirmLabel(clear: QueueClear): string {
+  const count = clear.queues.length;
+
+  return `Clear ${count} ${count === 1 ? 'queue' : 'queues'}`;
 }
 
 // the page keeps the triage order whatever the sort is: broken queues first,

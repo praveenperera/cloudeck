@@ -214,6 +214,90 @@ test('opens on the active queues and clears only finished registrations', async 
   await expect(page.getByText('Old export')).toBeHidden();
 });
 
+test('offers a bulk clear that follows the selected filter', async ({ page }) => {
+  const failedQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e41';
+  const entryFor = (id: string, label: string) => ({
+    ...catalogEntry,
+    queue_id: id,
+    label,
+    operations: { result_export: null, provider_cleanup: null }
+  });
+  const statusFor = (id: string, state: string) => ({
+    claim_mode: 'open',
+    max_active_leases: 12,
+    summary: {
+      ...status.summary,
+      queue_id: id,
+      state,
+      pending_units: 0,
+      leased_units: 0,
+      completed_units: 100,
+      failed_units: state === 'failed' ? 4 : 0,
+      active_workers: 0,
+      stale_workers: 0,
+      aggregate_rate: null,
+      eta_seconds: null
+    },
+    workers: []
+  });
+  // the running queue has failed units, so it needs an operator and still runs
+  let entries = [
+    catalogEntry,
+    entryFor(failedQueueId, 'Import backfill'),
+    entryFor(finishedQueueId, 'Old export')
+  ];
+  const removedQueueIds: string[] = [];
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    if (url.pathname === '/api/queues' && method === 'GET') {
+      await route.fulfill({ json: { queues: entries, next_before_queue_id: null } });
+      return;
+    }
+    if (url.pathname === `/api/queues/${queueId}/status`) {
+      await route.fulfill({ json: status });
+      return;
+    }
+    if (url.pathname === `/api/queues/${failedQueueId}/status`) {
+      await route.fulfill({ json: statusFor(failedQueueId, 'failed') });
+      return;
+    }
+    if (url.pathname === `/api/queues/${finishedQueueId}/status`) {
+      await route.fulfill({ json: statusFor(finishedQueueId, 'completed') });
+      return;
+    }
+    const removal = /^\/api\/queues\/([0-9a-f-]+)$/.exec(url.pathname);
+    if (removal && method === 'DELETE') {
+      const removedId = removal[1];
+      removedQueueIds.push(removedId);
+      entries = entries.filter((entry) => entry.queue_id !== removedId);
+      await route.fulfill({ json: { queue_id: removedId, removed: true } });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
+  });
+  await page.goto('/');
+
+  // a running queue cannot be cleared, so the active view offers no bulk action
+  await expect(page.getByRole('link', { name: 'Nightly export' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Clear/ })).toHaveCount(0);
+
+  await page.getByRole('link', { name: /Needs attention/ }).click();
+  await expect(page.getByRole('link', { name: 'Import backfill' })).toBeVisible();
+  await page.getByRole('button', { name: 'Clear ended (1)' }).click();
+  await expect(page.getByText('1 ended queue registration')).toBeVisible();
+  await page.getByRole('button', { name: 'Clear 1 queue' }).click();
+
+  // the failed queue goes; the running queue beside it stays
+  await expect.poll(() => removedQueueIds).toEqual([failedQueueId]);
+  await expect(page.getByRole('button', { name: /^Clear/ })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Nightly export' })).toBeVisible();
+
+  await page.getByRole('link', { name: /Finished/ }).click();
+  await expect(page.getByRole('button', { name: 'Clear finished (1)' })).toBeVisible();
+});
+
 test('does not classify a queue from a stale status', async ({ page }) => {
   const healthyStatus = { ...status, summary: { ...status.summary, failed_units: 0 } };
   let statusRequests = 0;

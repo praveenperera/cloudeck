@@ -4,6 +4,10 @@ import { triageQueues, type QueueRow, type TriagedQueue } from './queue-triage';
 import {
   DEFAULT_QUEUE_VIEW,
   parseQueueView,
+  queueClear,
+  queueClearConfirmLabel,
+  queueClearDescription,
+  queueClearLabel,
   queueFilterCounts,
   queueViewSearch,
   selectQueues,
@@ -13,7 +17,8 @@ import {
 const queueIds = {
   active: '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e01',
   failed: '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e02',
-  completed: '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e03'
+  completed: '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e03',
+  unreadable: '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e04'
 };
 
 function row(
@@ -159,5 +164,64 @@ describe('queue selection', () => {
       finished: 1,
       all: 1
     });
+  });
+});
+
+describe('bulk clear', () => {
+  // a status request that failed leaves the last known state on the card, and
+  // that state is too old to authorize a removal
+  const stale = triageQueues([
+    ...queues,
+    row(queueIds.unreadable, 'Stale export', 'completed', {
+      statusError: 'Status is not available.'
+    })
+  ]);
+
+  it('offers no destructive action while the view holds no ended queue', () => {
+    expect(queueClear(queues, view())).toBe(null);
+    expect(queueClear(queues, view({ filter: 'all', search: 'nightly' }))).toBe(null);
+    expect(queueClear([], view({ filter: 'all' }))).toBe(null);
+  });
+
+  it('clears the finished queues under the finished filter', () => {
+    const clear = queueClear(queues, view({ filter: 'finished' }));
+
+    expect(clear && ids(clear.queues)).toEqual([queueIds.completed]);
+    expect(clear && queueClearLabel(clear)).toBe('Clear finished (1)');
+    expect(clear && queueClearConfirmLabel(clear)).toBe('Clear 1 queue');
+  });
+
+  it('clears only the ended queues under the attention filter', () => {
+    const clear = queueClear(queues, view({ filter: 'attention' }));
+
+    // the failed queue ends; a queue that needs an operator but still runs stays
+    expect(clear && ids(clear.queues)).toEqual([queueIds.failed]);
+    expect(clear && queueClearLabel(clear)).toBe('Clear ended (1)');
+  });
+
+  it('names the mixed set of ended queues under the all filter', () => {
+    const clear = queueClear(queues, view({ filter: 'all' }));
+
+    expect(clear && ids(clear.queues)).toEqual([queueIds.failed, queueIds.completed]);
+    expect(clear && queueClearLabel(clear)).toBe('Clear ended (2)');
+    expect(clear && queueClearConfirmLabel(clear)).toBe('Clear 2 queues');
+    expect(clear && queueClearDescription(clear)).toContain('2 ended queue registrations');
+  });
+
+  it('follows the search and the state scope of the current view', () => {
+    const searched = queueClear(queues, view({ filter: 'all', search: 'backfill' }));
+    const scoped = queueClear(queues, view({ filter: 'all', state: 'completed' }));
+
+    expect(searched && ids(searched.queues)).toEqual([queueIds.failed]);
+    expect(scoped && ids(scoped.queues)).toEqual([queueIds.completed]);
+    expect(scoped && queueClearLabel(scoped)).toBe('Clear finished (1)');
+    expect(queueClear(queues, view({ filter: 'all', state: 'active' }))).toBe(null);
+  });
+
+  it('keeps a queue whose last status request failed', () => {
+    const clear = queueClear(stale, view({ filter: 'all' }));
+
+    expect(clear && ids(clear.queues)).not.toContain(queueIds.unreadable);
+    expect(queueClear(stale, view({ filter: 'all', search: 'stale' }))).toBe(null);
   });
 });
