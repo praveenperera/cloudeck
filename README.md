@@ -102,8 +102,9 @@ Managed pools also need the bootstrap signing key, public CloudDeck URL, Modal a
 adapter token. See [Managed worker pools](docs/managed-worker-pools.md#configure-managed-pools).
 
 If either secret is missing, malformed, or equal to the other, the deployment
-answers `GET /v1/ready` with 503 and rejects every other route. The reason goes
-to the Worker log only; the response body never says which secret is wrong.
+answers an authenticated `GET /v1/ready` with 503 and rejects every other route.
+The reason goes to the Worker log only; the response body never says which
+secret is wrong.
 
 ### Deploy
 
@@ -259,12 +260,11 @@ Cloudflare Access protects the dashboard Worker at the edge. The server verifier
 is a second check and automatically follows Access signing-key rotation. Do not
 add an Access bypass for `/api`; those routes can inspect and control queues.
 
-The separate `cloudeck` Worker remains a machine API. It rejects protected
-operations unless the caller presents the required admin, operator, queue-scoped
-worker, or signed bootstrap credential. Do not put an interactive Access login
-in front of the complete machine API because that would block workers, managed
-bootstrap, and the operator CLI. `GET /v1/ready` is its only anonymous route and
-returns only deployment readiness.
+The separate `cloudeck` Worker remains a machine API. It rejects every operation
+unless the caller presents the required admin, operator, queue-scoped worker, or
+signed bootstrap credential. Do not put an interactive Access login in front of
+the complete machine API because that would block workers, managed bootstrap,
+and the operator CLI.
 
 The dashboard shows registered queues, queue health, workers, unit pages, unit
 event details, and whether claims are open or paused. It can show only active
@@ -383,23 +383,34 @@ path, and provider ids are intentionally configured.
 
 | Route | Authority | Purpose |
 | --- | --- | --- |
-| `GET /v1/ready` | none | deployment configuration check |
+| `GET /v1/ready` | admin or operator | deployment configuration check |
 | `POST /v1/queues` | admin | create one queue |
 | `GET /v1/queues` | operator | list registered queues |
 | `GET /v1/queues/{queue_id}` | operator | read one queue catalog entry and its external operations |
+| `GET /v1/queues/{queue_id}/identity` | admin or operator | read the immutable queue identity |
 | `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
 | `DELETE /v1/queues/{queue_id}` | operator | remove a terminal queue registration without deleting queue data |
 | `PUT /v1/queues/{queue_id}/operations/{kind}` | operator | report result-export or provider-cleanup progress |
+| `POST /v1/managed-queues` | admin | create one managed queue and pool |
+| `GET /v1/managed-pools/{pool_id}` | admin or operator | read managed-pool status |
+| `POST /v1/managed-pools/{pool_id}/cancel` | operator | cancel a managed pool |
+| `GET /v1/worker-profiles` | admin or operator | list worker profiles |
+| `GET /v1/worker-profiles/{profile_id}` | admin or operator | read one worker profile |
+| `POST /v1/worker-profiles` | admin | create one immutable worker profile |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
 | `POST /v1/work` | worker or operator, per action | protocol v1 actions |
 | `POST /v1/work/handshake` | worker | capability negotiation |
+| `POST /v1/work/bootstrap` | signed, live, unspent bootstrap token | exchange for managed-worker authority |
 
-Credentials travel in the `Authorization` header as `Bearer <token>`.
+Admin, operator, and worker credentials travel in the `Authorization` header as
+`Bearer <token>`. The managed bootstrap route receives its signed, expiring,
+one-time token in the strict request body.
 
 There are three separate authorities.
 
-**Admin** (`CLOUDECK_ADMIN_TOKEN`) creates queues, and nothing else. It cannot
-read status and cannot run any work action.
+**Admin** (`CLOUDECK_ADMIN_TOKEN`) owns deployment setup. It creates queues and
+worker profiles, reads immutable setup records and managed-pool status, and
+checks readiness. It cannot read queue status or run a work action.
 
 **Operator** (`CLOUDECK_OPERATOR_TOKEN`) reads full status for any queue in the
 deployment and runs the intervention and deep-inspection actions:
@@ -424,7 +435,9 @@ the same data is `GET /v1/status`.
 ### Readiness
 
 ```sh
-curl -s https://cloudeck.example.workers.dev/v1/ready
+curl -s \
+  -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
+  https://cloudeck.example.workers.dev/v1/ready
 ```
 
 ```json

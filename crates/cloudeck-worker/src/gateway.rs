@@ -93,7 +93,7 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
         }
     }
     match (request.method(), request.path().as_str()) {
-        (Method::Get, "/v1/ready") => readiness(&env),
+        (Method::Get, "/v1/ready") => readiness(request, &env),
         (Method::Get, "/v1/queues") => list_catalog(request, &env).await,
         (Method::Post, "/v1/queues") => initialize_queue(request, &env).await,
         (Method::Post, "/v1/managed-queues") => initialize_managed_queue(request, &env).await,
@@ -215,17 +215,30 @@ fn operator_or_admin(
 /// Reports whether the deployment can authenticate requests at all
 ///
 /// The reason stays out of the response body: a misconfiguration message would
-/// tell an anonymous caller which secret is wrong.
-fn readiness(env: &Env) -> Result<Response> {
-    let ready = match authorities(env) {
-        Ok(_) => true,
+/// reveal which secret is wrong.
+fn readiness(request: Request, env: &Env) -> Result<Response> {
+    let authorities = match authorities(env) {
+        Ok(authorities) => authorities,
         Err(error) => {
             console_error!("cloudeck: gateway is not configured: {error}");
-            false
+            return Response::from_json(&Readiness { ready: false })
+                .map(|response| response.with_status(503));
         }
     };
-    Response::from_json(&Readiness { ready })
-        .map(|response| response.with_status(if ready { 200 } else { 503 }))
+    let authorization = header(&request, AUTHORIZATION_HEADER);
+    let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
+    if !matches!(
+        authority,
+        GatewayAuthority::Admin | GatewayAuthority::Operator
+    ) {
+        return route_error(
+            401,
+            "unauthorized",
+            "readiness needs administrator or operator authority",
+        );
+    }
+
+    Response::from_json(&Readiness { ready: true })
 }
 
 /// Creates one queue, or confirms that the identical queue already exists
