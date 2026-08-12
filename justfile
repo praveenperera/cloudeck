@@ -26,7 +26,7 @@ dashboard-test:
     pnpm --dir dashboard test:e2e
 
 dashboard:
-    pnpm --dir dashboard dev
+    pnpm --dir dashboard dev --host
 
 dashboard-deploy:
     pnpm --dir dashboard deploy

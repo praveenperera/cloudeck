@@ -196,8 +196,9 @@ Copy `.dev.vars.example` to `.dev.vars` and replace the token values and Access
 placeholders. The local dashboard uses the deployed CloudDeck API by default. Set
 `CLOUDECK_API_BASE_URL=http://127.0.0.1:8787` when you need the local Wrangler
 store. The SvelteKit dashboard reads the operator token only on its server. It
-does not send the token to the browser. The development server binds to
-loopback, so the local console needs no separate sign-in.
+does not send the token to the browser. The Vite development server listens on
+the LAN and permits unauthenticated HTTP only from loopback and private-network
+addresses. Production builds do not include the private-network exception.
 
 ### Dashboard access and deployment
 

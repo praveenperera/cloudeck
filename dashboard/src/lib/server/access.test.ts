@@ -8,7 +8,7 @@ import {
   type JSONWebKeySet,
   type JWTVerifyGetKey
 } from 'jose';
-import { beforeAll, describe, expect, test } from 'vitest';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { authorizeDashboardRequest } from './access';
 
 const audience = 'a'.repeat(64);
@@ -18,6 +18,8 @@ const keyId = 'access-test-key';
 
 let privateKey: CryptoKey;
 let trustedKeys: JWTVerifyGetKey;
+
+afterEach(() => vi.unstubAllEnvs());
 
 beforeAll(async () => {
   const generated = await generateKeyPair('RS256');
@@ -156,6 +158,68 @@ describe('dashboard Access authorization', () => {
       );
 
       expect(response).toBeNull();
+    }
+  );
+
+  test.each([
+    'http://10.0.0.2:5173/',
+    'http://100.64.0.2:5173/',
+    'http://172.16.0.2:5173/',
+    'http://192.168.1.2:5173/',
+    'http://[fd00::2]:5173/',
+    'http://[fe80::2]:5173/'
+  ])('allows Vite development from the private network at %s', async (url) => {
+    const response = await authorizeDashboardRequest(
+      event(
+        undefined,
+        {
+          CLOUDECK_ACCESS_AUD: undefined,
+          CLOUDECK_ACCESS_EMAIL: undefined,
+          CLOUDECK_ACCESS_TEAM_DOMAIN: undefined
+        },
+        url
+      ),
+      () => trustedKeys
+    );
+
+    expect(response).toBeNull();
+  });
+
+  test('does not allow insecure Vite development from a public address', async () => {
+    const response = await authorizeDashboardRequest(
+      event(
+        undefined,
+        {
+          CLOUDECK_ACCESS_AUD: undefined,
+          CLOUDECK_ACCESS_EMAIL: undefined,
+          CLOUDECK_ACCESS_TEAM_DOMAIN: undefined
+        },
+        'http://203.0.113.2:5173/'
+      ),
+      () => trustedKeys
+    );
+
+    expect(response?.status).toBe(503);
+  });
+
+  test.each(['http://127.0.0.1:4173/', 'http://192.168.1.2:5173/'])(
+    'does not include the insecure development exception in production at %s',
+    async (url) => {
+      vi.stubEnv('DEV', false);
+      const response = await authorizeDashboardRequest(
+        event(
+          undefined,
+          {
+            CLOUDECK_ACCESS_AUD: undefined,
+            CLOUDECK_ACCESS_EMAIL: undefined,
+            CLOUDECK_ACCESS_TEAM_DOMAIN: undefined
+          },
+          url
+        ),
+        () => trustedKeys
+      );
+
+      expect(response?.status).toBe(503);
     }
   );
 

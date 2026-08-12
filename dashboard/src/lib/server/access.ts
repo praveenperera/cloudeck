@@ -43,6 +43,38 @@ const INVALID_CREDENTIAL_CODES = new Set([
   'ERR_JWKS_NO_MATCHING_KEY'
 ]);
 
+function isPrivateIpv4(hostname: string): boolean {
+  const segments = hostname.split('.');
+  if (
+    segments.length !== 4 ||
+    segments.some((segment) => !/^\d{1,3}$/.test(segment) || Number(segment) > 255)
+  ) {
+    return false;
+  }
+
+  const octets = segments.map(Number);
+  const [first, second] = octets;
+  return (
+    first === 10 ||
+    (first === 100 && second >= 64 && second <= 127) ||
+    (first === 169 && second === 254) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168)
+  );
+}
+
+function isPrivateIpv6(hostname: string): boolean {
+  const address = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return /^f[cd]/.test(address) || /^fe[89ab]/.test(address);
+}
+
+function isInsecureDevelopmentUrl(url: URL): boolean {
+  if (!import.meta.env.DEV || url.protocol !== 'http:') return false;
+  if (LOOPBACK_HOSTS.has(url.hostname)) return true;
+
+  return isPrivateIpv4(url.hostname) || isPrivateIpv6(url.hostname);
+}
+
 function bindings(event: AccessEvent): AccessBindings {
   return {
     CLOUDECK_ACCESS_AUD: event.platform?.env?.CLOUDECK_ACCESS_AUD ?? env.CLOUDECK_ACCESS_AUD,
@@ -53,9 +85,7 @@ function bindings(event: AccessEvent): AccessBindings {
 }
 
 function configuration(event: AccessEvent): AccessConfiguration {
-  if (event.url.protocol === 'http:' && LOOPBACK_HOSTS.has(event.url.hostname)) {
-    return { kind: 'local' };
-  }
+  if (isInsecureDevelopmentUrl(event.url)) return { kind: 'local' };
 
   const access = bindings(event);
   const audience = access.CLOUDECK_ACCESS_AUD?.trim();
