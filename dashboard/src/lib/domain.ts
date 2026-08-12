@@ -253,6 +253,9 @@ export const requeueOutcomeSchema = z
 export const maxActiveLeasesSetOutcomeSchema = z
   .object({ mutation_id: uuidV7, max_active_leases: maximumActiveLeasesSchema })
   .strict();
+export const claimModeSetOutcomeSchema = z
+  .object({ mutation_id: uuidV7, claim_mode: claimModeSchema })
+  .strict();
 
 export const dashboardErrorSchema = z
   .object({

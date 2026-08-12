@@ -28,6 +28,33 @@ export function formatTime(seconds: number): string {
   }).format(new Date(seconds * 1000));
 }
 
+export function formatTimestamp(seconds: number): string {
+  return new Date(seconds * 1000).toISOString();
+}
+
+// steps are ordered by size so the first match owns the unit that reads best
+const RELATIVE_STEPS: Array<{ limit: number; divisor: number; unit: Intl.RelativeTimeFormatUnit }> =
+  [
+    { limit: 3_600, divisor: 60, unit: 'minute' },
+    { limit: 86_400, divisor: 3_600, unit: 'hour' },
+    { limit: 2_592_000, divisor: 86_400, unit: 'day' },
+    { limit: 31_536_000, divisor: 2_592_000, unit: 'month' },
+    { limit: Number.POSITIVE_INFINITY, divisor: 31_536_000, unit: 'year' }
+  ];
+
+export function formatRelativeTime(seconds: number, nowUnixSeconds: number): string {
+  const elapsed = nowUnixSeconds - seconds;
+  if (Math.abs(elapsed) < 45) return 'just now';
+
+  const step = RELATIVE_STEPS.find((candidate) => Math.abs(elapsed) < candidate.limit);
+  if (!step) return 'just now';
+
+  return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(
+    -Math.round(elapsed / step.divisor),
+    step.unit
+  );
+}
+
 export function titleCase(value: string): string {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 }

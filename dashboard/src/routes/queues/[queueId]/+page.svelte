@@ -5,6 +5,8 @@
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import CirclePause from '@lucide/svelte/icons/circle-pause';
+  import CirclePlay from '@lucide/svelte/icons/circle-play';
   import Gauge from '@lucide/svelte/icons/gauge';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
@@ -14,6 +16,7 @@
   import { ApiFailure, apiRequest } from '$lib/api';
   import {
     catalogEntrySchema,
+    claimModeSetOutcomeSchema,
     maxActiveLeasesSetOutcomeSchema,
     mutationReceiptSchema,
     operatorStatusSchema,
@@ -23,7 +26,6 @@
     type CatalogEntry,
     type ClaimMode,
     type OperatorStatus,
-    type QueueState,
     type UnitInspection,
     type UnitState,
     type UnitSummary,
@@ -38,6 +40,7 @@
     type MutationIntent,
     type PendingMutation
   } from '$lib/pending-mutation';
+  import { acceptsClaimModeChange, isTerminalQueueState } from '$lib/queue-triage';
   import {
     formatCount,
     formatDuration,
@@ -58,7 +61,9 @@
   import { Separator } from '$lib/components/ui/separator';
   import * as Sheet from '$lib/components/ui/sheet';
   import { Skeleton } from '$lib/components/ui/skeleton';
+  import CopyIdButton from '$lib/components/copy-id-button.svelte';
   import QueueOperations from '$lib/components/queue-operations.svelte';
+  import QueueStateBadge from '$lib/components/queue-state-badge.svelte';
   import * as Table from '$lib/components/ui/table';
 
   const queueId = page.params.queueId as string;
@@ -88,17 +93,6 @@
   let leaseLimitOpen = $state(false);
   let leaseLimitValue = $state(1);
 
-  function queueVariant(state: QueueState): BadgeVariant {
-    if (state === 'active') return 'default';
-    if (state === 'completed') return 'secondary';
-    if (state === 'failed' || state === 'deadline_exceeded') return 'destructive';
-    return 'outline';
-  }
-
-  function claimModeVariant(mode: ClaimMode): BadgeVariant {
-    return mode === 'paused' ? 'secondary' : 'default';
-  }
-
   function unitVariant(state: UnitState): BadgeVariant {
     if (state === 'failed') return 'destructive';
     if (state === 'completed') return 'secondary';
@@ -111,8 +105,33 @@
     return (status.summary.completed_units / status.summary.total_units) * 100;
   }
 
-  function leaseLimitIsEditable(): boolean {
-    return status?.summary.state === 'active' || status?.summary.state === 'failed';
+  // CloudDeck stores the claim mode and the lease limit only while a queue can
+  // still run work: an active queue, or a failed queue that a requeue revives
+  function controlsAreEditable(): boolean {
+    return status !== null && acceptsClaimModeChange(status.summary.state);
+  }
+
+  // a terminal queue that no requeue can revive has no claim to control, so the
+  // page states the mode instead of offering a control with no effect
+  function claimControlIsUseful(): boolean {
+    return (
+      status !== null && (!isTerminalQueueState(status.summary.state) || controlsAreEditable())
+    );
+  }
+
+  function claimModeHint(): string {
+    if (status === null) return '';
+    if (status.summary.state === 'cancelling') {
+      return 'CloudDeck is cancelling this queue. New claims cannot start work.';
+    }
+    if (status.summary.state === 'failed') {
+      return 'This queue is failed. The mode applies after you requeue failed units.';
+    }
+    if (status.claim_mode === 'paused') {
+      return 'New claims wait. Leases already in progress continue.';
+    }
+
+    return 'Workers can claim work up to the active lease limit.';
   }
 
   function leaseLimitIsValid(): boolean {
@@ -250,6 +269,9 @@
         case 'set_max_active_leases':
           await apiRequest(path, maxActiveLeasesSetOutcomeSchema, init);
           break;
+        case 'set_claim_mode':
+          await apiRequest(path, claimModeSetOutcomeSchema, init);
+          break;
       }
       sessionStorage.removeItem(pendingKey);
       return true;
@@ -308,6 +330,12 @@
     await refresh();
   }
 
+  async function setClaimMode(claimMode: ClaimMode): Promise<void> {
+    if (!(await runMutation({ action: 'set_claim_mode', claim_mode: claimMode }))) return;
+
+    await loadStatus();
+  }
+
   async function setLeaseLimit(): Promise<void> {
     if (!leaseLimitIsValid()) return;
     if (
@@ -345,7 +373,7 @@
 </script>
 
 <svelte:head>
-  <title>{shortId(queueId)} · CloudDeck</title>
+  <title>{catalogEntry?.label ?? shortId(queueId)} · CloudDeck</title>
   <meta name="description" content="Inspect a CloudDeck queue, workers, and work units." />
 </svelte:head>
 
@@ -355,19 +383,25 @@
     <div class="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
       <div class="min-w-0">
         <div class="flex items-center gap-3">
-          <h1 class="truncate text-3xl font-semibold tracking-tight">Queue</h1>
+          <h1 class="truncate text-3xl font-semibold tracking-tight">
+            {catalogEntry?.label ?? 'Queue'}
+          </h1>
           {#if status}
-            <div class="flex flex-wrap gap-2">
-              <Badge variant={queueVariant(status.summary.state)}>
-                {titleCase(status.summary.state)}
-              </Badge>
-              <Badge variant={claimModeVariant(status.claim_mode)}>
-                Claims {status.claim_mode}
-              </Badge>
-            </div>
+            <QueueStateBadge state={status.summary.state} />
           {/if}
         </div>
-        <p class="text-muted-foreground mt-2 font-mono text-xs break-all">{queueId}</p>
+        <div class="mt-2 flex items-center gap-1">
+          <p class="text-muted-foreground font-mono text-xs break-all">{queueId}</p>
+          <CopyIdButton value={queueId} />
+        </div>
+        {#if status && claimControlIsUseful()}
+          <p class="mt-2 text-xs">
+            <span class="font-medium">
+              {status.claim_mode === 'paused' ? 'Claims paused' : 'Claims open'}
+            </span>
+            <span class="text-muted-foreground">· {claimModeHint()}</span>
+          </p>
+        {/if}
         <p class="text-muted-foreground mt-2 text-xs">
           {lastUpdated
             ? `Status updated ${lastUpdated.toLocaleTimeString()}`
@@ -378,10 +412,25 @@
         <Button variant="outline" onclick={() => void refresh()} disabled={refreshing}>
           <RefreshCw class={refreshing ? 'animate-spin' : undefined} /> Refresh
         </Button>
+        {#if status && claimControlIsUseful()}
+          {@const nextClaimMode = status.claim_mode === 'paused' ? 'open' : 'paused'}
+          <Button
+            variant="outline"
+            onclick={() => void setClaimMode(nextClaimMode)}
+            disabled={!controlsAreEditable() || mutating}
+            title={claimModeHint()}
+          >
+            {#if nextClaimMode === 'open'}
+              <CirclePlay /> Resume claims
+            {:else}
+              <CirclePause /> Pause claims
+            {/if}
+          </Button>
+        {/if}
         <Button
           variant="outline"
           onclick={openLeaseLimit}
-          disabled={!leaseLimitIsEditable() || mutating}
+          disabled={!controlsAreEditable() || mutating}
         >
           <Gauge /> Lease limit: {status?.max_active_leases ?? '—'}
         </Button>

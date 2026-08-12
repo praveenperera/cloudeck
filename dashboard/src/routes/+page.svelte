@@ -1,8 +1,12 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import ArrowRight from '@lucide/svelte/icons/arrow-right';
+  import { onMount, untrack } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { resolve } from '$app/paths';
+  import { page } from '$app/state';
+  import Check from '@lucide/svelte/icons/check';
   import Plus from '@lucide/svelte/icons/plus';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import Search from '@lucide/svelte/icons/search';
   import ServerCog from '@lucide/svelte/icons/server-cog';
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import { apiRequest } from '$lib/api';
@@ -11,30 +15,44 @@
     catalogPageSchema,
     catalogRemovalSchema,
     operatorStatusSchema,
+    queueStateSchema,
     type CatalogPage,
-    type ClaimMode,
     type OperatorStatus,
     type QueueState
   } from '$lib/domain';
+  import { titleCase } from '$lib/format';
+  import { queueGroupLabel, triageQueues, type QueueGroup } from '$lib/queue-triage';
   import {
-    formatCount,
-    formatDuration,
-    formatRate,
-    formatTime,
-    shortId,
-    titleCase
-  } from '$lib/format';
+    DEFAULT_QUEUE_VIEW,
+    filterQueues,
+    groupQueues,
+    parseQueueView,
+    queueFilterCounts,
+    queueFilterDescription,
+    queueFilterEmptyMessage,
+    queueFilterLabel,
+    queueFilterSchema,
+    queueSortLabel,
+    queueSortSchema,
+    queueViewSearch,
+    selectQueues,
+    type QueueView
+  } from '$lib/queue-view';
+  import { cn } from '$lib/utils';
   import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert';
   import * as AlertDialog from '$lib/components/ui/alert-dialog';
-  import { Badge, type BadgeVariant } from '$lib/components/ui/badge';
   import { Button } from '$lib/components/ui/button';
   import * as Card from '$lib/components/ui/card';
-  import { Checkbox } from '$lib/components/ui/checkbox';
   import * as Dialog from '$lib/components/ui/dialog';
   import { Input } from '$lib/components/ui/input';
-  import { Progress } from '$lib/components/ui/progress';
+  import * as Select from '$lib/components/ui/select';
   import { Skeleton } from '$lib/components/ui/skeleton';
-  import QueueOperations from '$lib/components/queue-operations.svelte';
+  import FinishedQueueTable from '$lib/components/finished-queue-table.svelte';
+  import QueueCard from '$lib/components/queue-card.svelte';
+  import RelativeTime from '$lib/components/relative-time.svelte';
+
+  const ANY_STATE = 'any';
+  const SEARCH_DEBOUNCE_MS = 250;
 
   let catalog = $state<CatalogPage | null>(null);
   let statuses = $state<Record<string, OperatorStatus>>({});
@@ -42,53 +60,92 @@
   let loadError = $state<string | null>(null);
   let loading = $state(true);
   let refreshing = $state(false);
-  let lastUpdated = $state<Date | null>(null);
+  let lastUpdatedUnixSeconds = $state<number | null>(null);
   let registerOpen = $state(false);
   let registerQueueId = $state('');
   let registerLabel = $state('');
   let registerError = $state<string | null>(null);
   let registering = $state(false);
-  let activeOnly = $state(false);
+  let removingQueueIds = $state<string[]>([]);
   let clearing = $state(false);
   let clearError = $state<string | null>(null);
+  let searchDraft = $state('');
+  let searchTimer: number | undefined;
 
-  const finishedQueues = $derived(
-    (catalog?.queues ?? []).filter((queue) => {
-      if (statusErrors[queue.queue_id]) return false;
-      const state = statuses[queue.queue_id]?.summary.state;
-      return (
-        state === 'completed' ||
-        state === 'failed' ||
-        state === 'cancelled' ||
-        state === 'deadline_exceeded'
-      );
-    })
+  const view = $derived(parseQueueView(page.url.searchParams));
+  const triaged = $derived(
+    triageQueues(
+      (catalog?.queues ?? []).map((entry) => ({
+        entry,
+        status: statuses[entry.queue_id] ?? null,
+        statusError: statusErrors[entry.queue_id] ?? null
+      }))
+    )
   );
-
-  const visibleQueues = $derived(
-    activeOnly
-      ? (catalog?.queues ?? []).filter((queue) => {
-          if (statusErrors[queue.queue_id]) return false;
-          const state = statuses[queue.queue_id]?.summary.state;
-          return state === 'active' || state === 'cancelling';
-        })
-      : (catalog?.queues ?? [])
+  const counts = $derived(queueFilterCounts(triaged, view));
+  const sections = $derived(groupQueues(selectQueues(triaged, view)));
+  const visibleCount = $derived(
+    sections.attention.length + sections.active.length + sections.finished.length
   );
+  // clearing follows the search and the state so the operator never removes a
+  // registration that the current view hides
+  const clearable = $derived(filterQueues(triaged, { ...view, filter: 'finished' }));
+  const cardSections: QueueGroup[] = ['attention', 'active'];
 
-  function stateVariant(state: QueueState): BadgeVariant {
-    if (state === 'active') return 'default';
-    if (state === 'completed') return 'secondary';
-    if (state === 'failed' || state === 'deadline_exceeded') return 'destructive';
-    return 'outline';
+  function viewHref(next: QueueView): string {
+    const search = queueViewSearch(next);
+    const path = resolve('/');
+
+    return search === '' ? path : `${path}?${search}`;
   }
 
-  function claimModeVariant(mode: ClaimMode): BadgeVariant {
-    return mode === 'paused' ? 'secondary' : 'default';
+  function applyView(next: QueueView, replaceState = false): void {
+    void goto(viewHref(next), { replaceState, keepFocus: true, noScroll: true });
   }
 
-  function completion(status: OperatorStatus): number {
-    const { completed_units: complete, total_units: total } = status.summary;
-    return total === 0 ? 0 : (complete / total) * 100;
+  function updateSearch(value: string): void {
+    searchDraft = value;
+    if (searchTimer !== undefined) window.clearTimeout(searchTimer);
+    // typing replaces the entry instead of filling the history with keystrokes
+    searchTimer = window.setTimeout(() => {
+      searchTimer = undefined;
+      applyView({ ...view, search: value }, true);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  function selectState(value: string): void {
+    const parsed = queueStateSchema.safeParse(value);
+    applyView({ ...view, state: parsed.success ? parsed.data : null });
+  }
+
+  function selectSort(value: string): void {
+    const parsed = queueSortSchema.safeParse(value);
+    applyView({ ...view, sort: parsed.success ? parsed.data : DEFAULT_QUEUE_VIEW.sort });
+  }
+
+  function stateLabel(state: QueueState | null): string {
+    return state === null ? 'Any state' : titleCase(state);
+  }
+
+  function queueName(queueId: string): string {
+    const entry = catalog?.queues.find((queue) => queue.queue_id === queueId);
+
+    return entry?.label ?? queueId;
+  }
+
+  function dropQueues(queueIds: string[]): void {
+    if (!catalog || queueIds.length === 0) return;
+
+    catalog = {
+      ...catalog,
+      queues: catalog.queues.filter((queue) => !queueIds.includes(queue.queue_id))
+    };
+    statuses = Object.fromEntries(
+      Object.entries(statuses).filter(([queueId]) => !queueIds.includes(queueId))
+    );
+    statusErrors = Object.fromEntries(
+      Object.entries(statusErrors).filter(([queueId]) => !queueIds.includes(queueId))
+    );
   }
 
   async function load(): Promise<void> {
@@ -98,23 +155,28 @@
       catalog = nextCatalog;
       loadError = null;
       const results = await Promise.allSettled(
-        nextCatalog.queues.map(async (queue) => ({
-          queueId: queue.queue_id,
-          status: await apiRequest(`/api/queues/${queue.queue_id}/status`, operatorStatusSchema)
-        }))
+        nextCatalog.queues.map((queue) =>
+          apiRequest(`/api/queues/${queue.queue_id}/status`, operatorStatusSchema)
+        )
       );
+      const nextStatuses: Record<string, OperatorStatus> = {};
       const nextErrors: Record<string, string> = {};
-      for (const result of results) {
+      results.forEach((result, index) => {
+        const queueId = nextCatalog.queues[index].queue_id;
         if (result.status === 'fulfilled') {
-          statuses[result.value.queueId] = result.value.status;
-          continue;
+          nextStatuses[queueId] = result.value;
+          return;
         }
-        const queue = nextCatalog.queues[results.indexOf(result)];
-        nextErrors[queue.queue_id] =
+        // the last good status stays on the card, marked as unavailable, so the
+        // queue keeps its place instead of disappearing from the list
+        const previous = statuses[queueId];
+        if (previous) nextStatuses[queueId] = previous;
+        nextErrors[queueId] =
           result.reason instanceof Error ? result.reason.message : 'Status is not available.';
-      }
+      });
+      statuses = nextStatuses;
       statusErrors = nextErrors;
-      lastUpdated = new Date();
+      lastUpdatedUnixSeconds = Math.floor(Date.now() / 1000);
     } catch (error) {
       loadError = error instanceof Error ? error.message : 'Queue data is not available.';
     } finally {
@@ -152,8 +214,26 @@
     }
   }
 
+  async function removeQueue(queueId: string): Promise<void> {
+    removingQueueIds = [...removingQueueIds, queueId];
+    clearError = null;
+    try {
+      await apiRequest(`/api/queues/${encodeURIComponent(queueId)}`, catalogRemovalSchema, {
+        method: 'DELETE'
+      });
+      dropQueues([queueId]);
+    } catch (error) {
+      clearError = `${queueName(queueId)} was not removed. ${
+        error instanceof Error ? error.message : 'The queue could not be removed.'
+      }`;
+    } finally {
+      removingQueueIds = removingQueueIds.filter((current) => current !== queueId);
+      await load();
+    }
+  }
+
   async function clearFinished(): Promise<void> {
-    const queueIds = finishedQueues.map((queue) => queue.queue_id);
+    const queueIds = clearable.map((queue) => queue.entry.queue_id);
     if (queueIds.length === 0) return;
 
     clearing = true;
@@ -171,21 +251,22 @@
       }
     }
 
-    if (catalog && removed.length > 0) {
-      catalog = {
-        ...catalog,
-        queues: catalog.queues.filter((queue) => !removed.includes(queue.queue_id))
-      };
-      statuses = Object.fromEntries(
-        Object.entries(statuses).filter(([queueId]) => !removed.includes(queueId))
-      );
-    }
+    dropQueues(removed);
     if (failures.length > 0) {
       clearError = `${failures.length} finished ${failures.length === 1 ? 'queue was' : 'queues were'} not cleared. ${failures[0]}`;
     }
     clearing = false;
     await load();
   }
+
+  // a back or forward step owns the search box again, but only when the
+  // operator is not in the middle of typing
+  $effect(() => {
+    const search = page.url.searchParams.get('search') ?? '';
+    untrack(() => {
+      if (searchTimer === undefined && search !== searchDraft) searchDraft = search;
+    });
+  });
 
   onMount(() => {
     void load();
@@ -198,6 +279,7 @@
     document.addEventListener('visibilitychange', refreshVisible);
     return () => {
       window.clearInterval(timer);
+      if (searchTimer !== undefined) window.clearTimeout(searchTimer);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
   });
@@ -209,16 +291,16 @@
 </svelte:head>
 
 <main class="mx-auto min-h-screen max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-  <header class="mb-8 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
+  <header class="mb-6 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
     <div>
       <div class="text-muted-foreground mb-2 flex items-center gap-2 text-sm font-medium">
-        <ServerCog class="size-4" />
+        <ServerCog class="size-4" aria-hidden="true" />
         Local operator console
       </div>
       <h1 class="text-3xl font-semibold tracking-tight">CloudDeck queues</h1>
       <p class="text-muted-foreground mt-2 text-sm">
-        {#if lastUpdated}
-          Updated {lastUpdated.toLocaleTimeString()}
+        {#if lastUpdatedUnixSeconds !== null}
+          <RelativeTime prefix="Updated" unixSeconds={lastUpdatedUnixSeconds} />
         {:else}
           Waiting for queue data
         {/if}
@@ -226,12 +308,12 @@
     </div>
     <div class="flex gap-2">
       <Button variant="outline" onclick={() => void load()} disabled={refreshing}>
-        <RefreshCw class={refreshing ? 'animate-spin' : undefined} /> Refresh
+        <RefreshCw class={refreshing ? 'animate-spin' : undefined} aria-hidden="true" /> Refresh
       </Button>
       <Dialog.Root bind:open={registerOpen}>
         <Dialog.Trigger>
           {#snippet child({ props })}
-            <Button {...props}><Plus /> Add queue</Button>
+            <Button {...props}><Plus aria-hidden="true" /> Add queue</Button>
           {/snippet}
         </Dialog.Trigger>
         <Dialog.Content class="sm:max-w-md">
@@ -280,46 +362,111 @@
 
   {#if clearError}
     <Alert variant="destructive" class="mb-6">
-      <AlertTitle>Some queues were not cleared</AlertTitle>
+      <AlertTitle>Some queues were not removed</AlertTitle>
       <AlertDescription>{clearError}</AlertDescription>
     </Alert>
   {/if}
 
   {#if !loading && (catalog?.queues.length ?? 0) > 0}
-    <div
-      class="bg-muted/40 mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3"
-    >
-      <label class="flex cursor-pointer items-center gap-2 text-sm font-medium">
-        <Checkbox checked={activeOnly} onclick={() => (activeOnly = !activeOnly)} />
-        Active only
-      </label>
-      <AlertDialog.Root>
-        <AlertDialog.Trigger>
-          {#snippet child({ props })}
-            <Button {...props} variant="outline" disabled={clearing || finishedQueues.length === 0}>
-              <Trash2 />
-              {clearing ? 'Clearing…' : `Clear finished (${finishedQueues.length})`}
-            </Button>
-          {/snippet}
-        </AlertDialog.Trigger>
-        <AlertDialog.Content>
-          <AlertDialog.Header>
-            <AlertDialog.Title>Clear finished queues?</AlertDialog.Title>
-            <AlertDialog.Description>
-              This removes {finishedQueues.length} finished queue
-              {finishedQueues.length === 1 ? ' registration' : ' registrations'} from this console. Queue
-              results remain in storage.
-            </AlertDialog.Description>
-          </AlertDialog.Header>
-          <AlertDialog.Footer>
-            <AlertDialog.Cancel>Keep queues</AlertDialog.Cancel>
-            <AlertDialog.Action onclick={() => void clearFinished()}>
-              Clear {finishedQueues.length}
-              {finishedQueues.length === 1 ? 'queue' : 'queues'}
-            </AlertDialog.Action>
-          </AlertDialog.Footer>
-        </AlertDialog.Content>
-      </AlertDialog.Root>
+    <div class="bg-muted/40 mb-6 grid gap-3 rounded-xl border p-3">
+      <nav class="flex flex-wrap gap-2" aria-label="Queue filter">
+        {#each queueFilterSchema.options as option (option)}
+          {@const selected = view.filter === option}
+          <a
+            href={viewHref({ ...view, filter: option })}
+            aria-current={selected ? 'page' : undefined}
+            title={queueFilterDescription(option)}
+            class={cn(
+              'focus-visible:ring-ring/50 inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium transition-colors focus-visible:ring-3 focus-visible:outline-none',
+              selected
+                ? 'border-primary bg-primary text-primary-foreground'
+                : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground'
+            )}
+          >
+            {#if selected}
+              <Check class="size-3.5" aria-hidden="true" />
+            {/if}
+            {queueFilterLabel(option)}
+            <span
+              class={cn(
+                'rounded-full px-1.5 text-xs tabular-nums',
+                selected ? 'bg-primary-foreground/20' : 'bg-muted'
+              )}
+            >
+              {counts[option]}
+            </span>
+          </a>
+        {/each}
+      </nav>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative min-w-56 flex-1">
+          <Search
+            class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
+            aria-hidden="true"
+          />
+          <Input
+            class="bg-background pl-8"
+            type="search"
+            aria-label="Search queues by label or ID"
+            placeholder="Search label or ID"
+            value={searchDraft}
+            oninput={(event) => updateSearch(event.currentTarget.value)}
+          />
+        </div>
+        <Select.Root type="single" value={view.state ?? ANY_STATE} onValueChange={selectState}>
+          <Select.Trigger class="bg-background" aria-label="Filter by queue state">
+            {stateLabel(view.state)}
+          </Select.Trigger>
+          <Select.Content>
+            <Select.Item value={ANY_STATE} label="Any state" />
+            {#each queueStateSchema.options as state (state)}
+              <Select.Item value={state} label={titleCase(state)} />
+            {/each}
+          </Select.Content>
+        </Select.Root>
+        <Select.Root type="single" value={view.sort} onValueChange={selectSort}>
+          <Select.Trigger class="bg-background" aria-label="Sort queues">
+            Sort: {queueSortLabel(view.sort)}
+          </Select.Trigger>
+          <Select.Content>
+            {#each queueSortSchema.options as sort (sort)}
+              <Select.Item value={sort} label={queueSortLabel(sort)} />
+            {/each}
+          </Select.Content>
+        </Select.Root>
+        <AlertDialog.Root>
+          <AlertDialog.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="outline"
+                class="ml-auto"
+                disabled={clearing || clearable.length === 0}
+              >
+                <Trash2 aria-hidden="true" />
+                {clearing ? 'Clearing…' : `Clear finished (${clearable.length})`}
+              </Button>
+            {/snippet}
+          </AlertDialog.Trigger>
+          <AlertDialog.Content>
+            <AlertDialog.Header>
+              <AlertDialog.Title>Clear finished queues?</AlertDialog.Title>
+              <AlertDialog.Description>
+                This removes {clearable.length} finished queue
+                {clearable.length === 1 ? ' registration' : ' registrations'} from this console. Queue
+                results remain in storage.
+              </AlertDialog.Description>
+            </AlertDialog.Header>
+            <AlertDialog.Footer>
+              <AlertDialog.Cancel>Keep queues</AlertDialog.Cancel>
+              <AlertDialog.Action onclick={() => void clearFinished()}>
+                Clear {clearable.length}
+                {clearable.length === 1 ? 'queue' : 'queues'}
+              </AlertDialog.Action>
+            </AlertDialog.Footer>
+          </AlertDialog.Content>
+        </AlertDialog.Root>
+      </div>
     </div>
   {/if}
 
@@ -332,111 +479,79 @@
   {:else if catalog?.queues.length === 0}
     <Card.Root class="border-dashed">
       <Card.Content class="flex min-h-72 flex-col items-center justify-center text-center">
-        <ServerCog class="text-muted-foreground mb-4 size-10" />
+        <ServerCog class="text-muted-foreground mb-4 size-10" aria-hidden="true" />
         <Card.Title>No queues are registered</Card.Title>
         <Card.Description class="mt-2 max-w-md">
           New queues appear after initialization. You can also register an existing queue by ID.
         </Card.Description>
-        <Button class="mt-5" onclick={() => (registerOpen = true)}><Plus /> Add queue</Button>
+        <Button class="mt-5" onclick={() => (registerOpen = true)}>
+          <Plus aria-hidden="true" /> Add queue
+        </Button>
       </Card.Content>
     </Card.Root>
-  {:else if visibleQueues.length === 0}
+  {:else if visibleCount === 0}
     <Card.Root class="border-dashed">
       <Card.Content class="flex min-h-72 flex-col items-center justify-center text-center">
-        <ServerCog class="text-muted-foreground mb-4 size-10" />
-        <Card.Title>No active queues</Card.Title>
-        <Card.Description class="mt-2"
-          >Finished queues are hidden by the active filter.</Card.Description
+        <ServerCog class="text-muted-foreground mb-4 size-10" aria-hidden="true" />
+        <Card.Title>No queues match this view</Card.Title>
+        <Card.Description class="mt-2">{queueFilterEmptyMessage(view.filter)}</Card.Description>
+        <Button class="mt-5" variant="outline" href={viewHref({ ...DEFAULT_QUEUE_VIEW })}>
+          Show active queues
+        </Button>
+        <Button
+          class="mt-2"
+          variant="ghost"
+          href={viewHref({ ...DEFAULT_QUEUE_VIEW, filter: 'all' })}
         >
-        <Button class="mt-5" variant="outline" onclick={() => (activeOnly = false)}>
           Show all queues
         </Button>
       </Card.Content>
     </Card.Root>
   {:else}
-    <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-      {#each visibleQueues as queue (queue.queue_id)}
-        {@const status = statuses[queue.queue_id]}
-        <Card.Root class="flex min-h-64 flex-col">
-          <Card.Header>
-            <div class="flex items-start justify-between gap-3">
-              <div class="min-w-0">
-                <Card.Title class="truncate">{queue.label ?? shortId(queue.queue_id)}</Card.Title>
-                <Card.Description class="mt-1 font-mono text-xs" title={queue.queue_id}>
-                  {shortId(queue.queue_id)}
-                </Card.Description>
-              </div>
-              {#if status}
-                <div class="flex flex-wrap justify-end gap-2">
-                  <Badge variant={stateVariant(status.summary.state)}>
-                    {titleCase(status.summary.state)}
-                  </Badge>
-                  <Badge variant={claimModeVariant(status.claim_mode)}>
-                    Claims {status.claim_mode}
-                  </Badge>
-                </div>
-              {/if}
+    <div class="grid gap-8">
+      {#each cardSections as group (group)}
+        {#if sections[group].length > 0}
+          <section aria-labelledby={`${group}-heading`}>
+            <div class="mb-3 flex items-baseline gap-2">
+              <h2 id={`${group}-heading`} class="text-lg font-semibold tracking-tight">
+                {queueGroupLabel(group)}
+              </h2>
+              <span class="text-muted-foreground text-sm tabular-nums">
+                {sections[group].length}
+              </span>
             </div>
-          </Card.Header>
-          <Card.Content class="flex-1">
-            {#if status}
-              <div class="mb-5">
-                <div class="mb-2 flex justify-between text-sm">
-                  <span>{formatCount(status.summary.completed_units)} completed</span>
-                  <span class="text-muted-foreground"
-                    >{formatCount(status.summary.total_units)} total</span
-                  >
-                </div>
-                <Progress value={completion(status)} />
-              </div>
-              <dl class="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
-                <div>
-                  <dt class="text-muted-foreground">Workers</dt>
-                  <dd class="mt-0.5 font-medium">{status.summary.active_workers} active</dd>
-                </div>
-                <div>
-                  <dt class="text-muted-foreground">Rate</dt>
-                  <dd class="mt-0.5 font-medium">{formatRate(status.summary.aggregate_rate)}</dd>
-                </div>
-                <div>
-                  <dt class="text-muted-foreground">Remaining</dt>
-                  <dd class="mt-0.5 font-medium">
-                    {formatCount(status.summary.pending_units + status.summary.leased_units)}
-                  </dd>
-                </div>
-                <div>
-                  <dt class="text-muted-foreground">ETA</dt>
-                  <dd class="mt-0.5 font-medium">{formatDuration(status.summary.eta_seconds)}</dd>
-                </div>
-              </dl>
-              <div class="mt-5">
-                <QueueOperations operations={queue.operations} />
-              </div>
-              {#if statusErrors[queue.queue_id]}
-                <Alert variant="destructive" class="mt-5">
-                  <AlertTitle>Queue status is stale</AlertTitle>
-                  <AlertDescription>{statusErrors[queue.queue_id]}</AlertDescription>
-                </Alert>
-              {/if}
-            {:else}
-              <Alert variant="destructive">
-                <AlertTitle>Status is not available</AlertTitle>
-                <AlertDescription
-                  >{statusErrors[queue.queue_id] ?? 'Try again soon.'}</AlertDescription
-                >
-              </Alert>
-            {/if}
-          </Card.Content>
-          <Card.Footer class="justify-between border-t">
-            <span class="text-muted-foreground text-xs">
-              Added {formatTime(queue.registered_at_unix_seconds)}
-            </span>
-            <Button variant="ghost" href={`/queues/${queue.queue_id}`}>
-              Open <ArrowRight />
-            </Button>
-          </Card.Footer>
-        </Card.Root>
+            <div class="grid items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {#each sections[group] as queue (queue.entry.queue_id)}
+                <QueueCard
+                  {queue}
+                  removing={removingQueueIds.includes(queue.entry.queue_id)}
+                  onRemove={(queueId) => void removeQueue(queueId)}
+                />
+              {/each}
+            </div>
+          </section>
+        {/if}
       {/each}
+
+      {#if sections.finished.length > 0}
+        <section aria-labelledby="finished-heading">
+          <div class="mb-3 flex items-baseline gap-2">
+            <h2 id="finished-heading" class="text-lg font-semibold tracking-tight">
+              {queueGroupLabel('finished')}
+            </h2>
+            <span class="text-muted-foreground text-sm tabular-nums">
+              {sections.finished.length}
+            </span>
+          </div>
+          <Card.Root class="overflow-hidden py-0">
+            <FinishedQueueTable
+              queues={sections.finished}
+              {removingQueueIds}
+              onRemove={(queueId) => void removeQueue(queueId)}
+            />
+          </Card.Root>
+        </section>
+      {/if}
     </div>
   {/if}
 </main>

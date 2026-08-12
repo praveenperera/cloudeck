@@ -11,7 +11,7 @@ export default ts.config(
   prettier,
   ...svelte.configs.prettier,
   {
-    files: ['**/*.svelte'],
+    files: ['**/*.svelte', '**/*.svelte.ts'],
     languageOptions: { parserOptions: { parser: ts.parser } }
   },
   {
@@ -20,6 +20,12 @@ export default ts.config(
   },
   {
     files: ['src/lib/components/ui/button/button.svelte'],
+    rules: { 'svelte/no-navigation-without-resolve': 'off' }
+  },
+  {
+    // the queue list keeps its filter state in the query string, which
+    // resolve() cannot express; viewHref() resolves the route itself
+    files: ['src/routes/+page.svelte'],
     rules: { 'svelte/no-navigation-without-resolve': 'off' }
   },
   {

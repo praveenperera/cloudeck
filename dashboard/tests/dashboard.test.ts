@@ -68,12 +68,15 @@ const catalogEntry = {
   }
 };
 
-async function mockApi(
-  page: Page,
-  mutation?: (route: Route) => Promise<void>,
-  leaseLimitMutation?: (route: Route) => Promise<void>,
-  statusValue = status
-): Promise<void> {
+type MockHandlers = {
+  requeue?: (route: Route) => Promise<void>;
+  leaseLimit?: (route: Route) => Promise<void>;
+  claimMode?: (route: Route) => Promise<void>;
+  status?: typeof status;
+};
+
+async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
+  const statusValue = handlers.status ?? status;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/queues' && route.request().method() === 'GET') {
@@ -97,12 +100,16 @@ async function mockApi(
       await route.fulfill({ json: units });
       return;
     }
-    if (url.pathname.endsWith('/requeue') && mutation) {
-      await mutation(route);
+    if (url.pathname.endsWith('/requeue') && handlers.requeue) {
+      await handlers.requeue(route);
       return;
     }
-    if (url.pathname.endsWith('/max-active-leases') && leaseLimitMutation) {
-      await leaseLimitMutation(route);
+    if (url.pathname.endsWith('/max-active-leases') && handlers.leaseLimit) {
+      await handlers.leaseLimit(route);
+      return;
+    }
+    if (url.pathname.endsWith('/claim-mode') && handlers.claimMode) {
+      await handlers.claimMode(route);
       return;
     }
     await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
@@ -116,14 +123,15 @@ test('shows registered queue health', async ({ page }) => {
   expect(response?.headers()['cache-control']).toBe('no-store');
   expect(response?.headers()['x-frame-options']).toBe('DENY');
   await expect(page.getByRole('heading', { name: 'CloudDeck queues' })).toBeVisible();
-  await expect(page.getByText('Nightly export')).toBeVisible();
-  await expect(page.getByText('Claims open')).toBeVisible();
-  await expect(page.getByText('48 completed')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Nightly export' })).toBeVisible();
+  await expect(page.getByText('48 of 100 units')).toBeVisible();
   await expect(page.getByText('4.5/s')).toBeVisible();
   await expect(page.getByText('Result export')).toBeVisible();
   await expect(page.getByText('708 processed')).toBeVisible();
-  await expect(page.getByText('Stale')).toBeVisible();
+  await expect(page.getByText('Stale', { exact: true })).toBeVisible();
   await expect(page.getByText(/No progress update for/)).toBeVisible();
+  // claim mode is a control on the queue page, not a second state on the list
+  await expect(page.getByText('Claims open')).toBeHidden();
 });
 
 test('rejects unsafe API requests without same-origin proof', async ({ request }) => {
@@ -136,7 +144,7 @@ test('rejects unsafe API requests without same-origin proof', async ({ request }
   expect(response.headers()['cache-control']).toBe('no-store');
 });
 
-test('filters active queues and clears only finished registrations', async ({ page }) => {
+test('opens on the active queues and clears only finished registrations', async ({ page }) => {
   const finishedEntry = {
     ...catalogEntry,
     queue_id: finishedQueueId,
@@ -190,12 +198,14 @@ test('filters active queues and clears only finished registrations', async ({ pa
   });
   await page.goto('/');
 
-  await expect(page.getByText('Old export')).toBeVisible();
-  await page.getByText('Active only', { exact: true }).click();
+  // the plain address keeps finished work out of the way
+  await expect(page.getByRole('link', { name: 'Nightly export' })).toBeVisible();
   await expect(page.getByText('Old export')).toBeHidden();
-  await expect(page.getByText('Nightly export')).toBeVisible();
 
-  await page.getByText('Active only', { exact: true }).click();
+  await page.getByRole('link', { name: /All queues/ }).click();
+  await expect(page).toHaveURL(/filter=all/);
+  await expect(page.getByRole('link', { name: 'Old export' })).toBeVisible();
+
   await page.getByRole('button', { name: 'Clear finished (1)' }).click();
   await expect(page.getByText('Queue results remain in storage.')).toBeVisible();
   await page.getByRole('button', { name: 'Clear 1 queue' }).click();
@@ -205,6 +215,7 @@ test('filters active queues and clears only finished registrations', async ({ pa
 });
 
 test('does not classify a queue from a stale status', async ({ page }) => {
+  const healthyStatus = { ...status, summary: { ...status.summary, failed_units: 0 } };
   let statusRequests = 0;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
@@ -215,7 +226,7 @@ test('does not classify a queue from a stale status', async ({ page }) => {
     if (url.pathname === `/api/queues/${queueId}/status`) {
       statusRequests += 1;
       if (statusRequests === 1) {
-        await route.fulfill({ json: status });
+        await route.fulfill({ json: healthyStatus });
       } else {
         await route.fulfill({
           status: 503,
@@ -232,29 +243,79 @@ test('does not classify a queue from a stale status', async ({ page }) => {
     await route.fulfill({ status: 404, json: { error: 'not_found', message: 'Not found' } });
   });
   await page.goto('/');
-  await expect(page.getByText('48 completed')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Active', exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'Refresh' }).click();
 
-  await expect(page.getByText('Queue status is stale')).toBeVisible();
-  await page.getByText('Active only', { exact: true }).click();
+  // a queue whose state nobody can confirm belongs with the operator work
+  await expect(page.getByText('Status unavailable')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Needs attention' })).toBeVisible();
+  await page.getByRole('link', { name: /Finished/ }).click();
   await expect(page.getByText('Nightly export')).toBeHidden();
 });
 
 test('shows when new claims are paused', async ({ page }) => {
-  await mockApi(page, undefined, undefined, { ...status, claim_mode: 'paused' });
+  await mockApi(page, { status: { ...status, claim_mode: 'paused' } });
   await page.goto(`/queues/${queueId}`);
 
   await expect(page.getByText('Claims paused')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Resume claims' })).toBeEnabled();
+});
+
+test('pauses new claims without touching the leases in progress', async ({ page }) => {
+  const currentStatus = { ...status, claim_mode: 'open' };
+  let requestBody: unknown;
+  await mockApi(page, {
+    status: currentStatus,
+    claimMode: async (route) => {
+      requestBody = route.request().postDataJSON();
+      currentStatus.claim_mode = 'paused';
+      await route.fulfill({
+        json: {
+          mutation_id: (requestBody as { mutation_id: string }).mutation_id,
+          claim_mode: 'paused'
+        }
+      });
+    }
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await page.getByRole('button', { name: 'Pause claims' }).click();
+
+  await expect.poll(() => requestBody).not.toBeUndefined();
+  expect(requestBody).toMatchObject({ claim_mode: 'paused' });
+  expect((requestBody as { mutation_id: string }).mutation_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  );
+  await expect(page.getByRole('button', { name: 'Resume claims' })).toBeVisible();
+});
+
+test('omits the claim control on a queue that no requeue can revive', async ({ page }) => {
+  await mockApi(page, {
+    status: {
+      ...status,
+      summary: { ...status.summary, state: 'completed', pending_units: 0, leased_units: 0 }
+    }
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await expect(page.getByRole('button', { name: 'Refresh' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /claims/i })).toHaveCount(0);
+  await expect(page.getByText('Claims open')).toHaveCount(0);
 });
 
 test('selects and requeues a failed unit', async ({ page }) => {
   let requestBody: unknown;
-  await mockApi(page, async (route) => {
-    requestBody = route.request().postDataJSON();
-    await route.fulfill({
-      json: { mutation_id: (requestBody as { mutation_id: string }).mutation_id, requeued_units: 1 }
-    });
+  await mockApi(page, {
+    requeue: async (route) => {
+      requestBody = route.request().postDataJSON();
+      await route.fulfill({
+        json: {
+          mutation_id: (requestBody as { mutation_id: string }).mutation_id,
+          requeued_units: 1
+        }
+      });
+    }
   });
   await page.goto(`/queues/${queueId}`);
 
@@ -272,10 +333,9 @@ test('selects and requeues a failed unit', async ({ page }) => {
 test('changes the active lease limit for a running queue', async ({ page }) => {
   const currentStatus = { ...status, max_active_leases: 4 };
   let requestBody: unknown;
-  await mockApi(
-    page,
-    undefined,
-    async (route) => {
+  await mockApi(page, {
+    status: currentStatus,
+    leaseLimit: async (route) => {
       requestBody = route.request().postDataJSON();
       currentStatus.max_active_leases = 8;
       await route.fulfill({
@@ -284,9 +344,8 @@ test('changes the active lease limit for a running queue', async ({ page }) => {
           max_active_leases: 8
         }
       });
-    },
-    currentStatus
-  );
+    }
+  });
   await page.goto(`/queues/${queueId}`);
 
   await page.getByRole('button', { name: 'Lease limit: 4' }).click();

@@ -1,4 +1,4 @@
-import { maximumActiveLeasesSchema } from '$lib/domain';
+import { claimModeSchema, maximumActiveLeasesSchema, type ClaimMode } from '$lib/domain';
 import { z } from 'zod';
 
 const mutationIdSchema = z.uuid();
@@ -18,6 +18,13 @@ export const pendingMutationSchema = z.discriminatedUnion('action', [
       mutation_id: mutationIdSchema,
       max_active_leases: maximumActiveLeasesSchema
     })
+    .strict(),
+  z
+    .object({
+      action: z.literal('set_claim_mode'),
+      mutation_id: mutationIdSchema,
+      claim_mode: claimModeSchema
+    })
     .strict()
 ]);
 
@@ -25,7 +32,8 @@ export type PendingMutation = z.infer<typeof pendingMutationSchema>;
 export type MutationIntent =
   | { action: 'cancel' }
   | { action: 'requeue'; unit_ids: string[] }
-  | { action: 'set_max_active_leases'; max_active_leases: number };
+  | { action: 'set_max_active_leases'; max_active_leases: number }
+  | { action: 'set_claim_mode'; claim_mode: ClaimMode };
 
 export function parsePendingMutation(value: string | null): PendingMutation | null {
   if (value === null) return null;
@@ -52,6 +60,9 @@ export function matchesMutationIntent(pending: PendingMutation, intent: Mutation
   if (pending.action === 'set_max_active_leases' && intent.action === 'set_max_active_leases') {
     return pending.max_active_leases === intent.max_active_leases;
   }
+  if (pending.action === 'set_claim_mode' && intent.action === 'set_claim_mode') {
+    return pending.claim_mode === intent.claim_mode;
+  }
 
   return false;
 }
@@ -64,6 +75,8 @@ export function pendingMutationPath(pending: PendingMutation, queueId: string): 
       return `/api/queues/${queueId}/requeue`;
     case 'set_max_active_leases':
       return `/api/queues/${queueId}/max-active-leases`;
+    case 'set_claim_mode':
+      return `/api/queues/${queueId}/claim-mode`;
   }
 }
 
@@ -78,5 +91,7 @@ export function pendingMutationBody(pending: PendingMutation): Record<string, un
         mutation_id: pending.mutation_id,
         max_active_leases: pending.max_active_leases
       };
+    case 'set_claim_mode':
+      return { mutation_id: pending.mutation_id, claim_mode: pending.claim_mode };
   }
 }
