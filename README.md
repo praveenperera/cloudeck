@@ -310,6 +310,8 @@ the group or other users. `CLOUDECK_PROFILE` selects a profile. The
 override the selected profile fields. The CLI never prints the operator token.
 
 ```sh
+export CLOUDECK_ADMIN_TOKEN=<administrator-token>
+cloudeck queue create --request ./queue.json --worker-token-file ./worker-token.txt
 cloudeck queue status <queue-id>
 cloudeck queue scale <queue-id> --leases 8
 cloudeck queue findings <queue-id>
@@ -336,9 +338,14 @@ searches the registered queue catalog and rejects an ambiguous identifier. Use
 Pausing stops new lease creation. Active leases can still renew, complete, or
 fail. Resume opens new claims again. Cancellation always needs `--yes`.
 
-An export writes exact retained result bodies under `results/` and records unit
-identities, ordinals, digests, capture state, and verification status in
-`manifest.json`. The output path must not exist. An active or changing queue
+`queue create` reads the immutable queue request and ordered units from the
+request document. It reads the worker token from a separate owner-only file, so
+the token does not enter the queue document or command line.
+
+An export writes exact retained result bodies under `results/`. Its version 2
+manifest records the authenticated queue definition, its canonical request JSON,
+unit identities, ordinals, digests, capture state, and verification status. The
+output path must not exist. An active or changing queue
 produces a partial capture. With `--verify`, a digest mismatch or a result body
 that was not retained produces a nonzero exit after the package is written. On
 Unix, export directories use mode `0700` and export files use mode `0600`.
@@ -397,6 +404,7 @@ path, and provider ids are intentionally configured.
 | `GET /v1/queue-overviews` | operator | list registered queues with compact status and controls |
 | `GET /v1/queues/{queue_id}` | operator | read one queue catalog entry and its external operations |
 | `GET /v1/queues/{queue_id}/identity` | admin or operator | read the immutable queue identity |
+| `GET /v1/queues/{queue_id}/definition` | admin or operator | read the complete immutable queue request and digest |
 | `PUT /v1/queues/{queue_id}` | operator | register an existing queue or set its label |
 | `DELETE /v1/queues/{queue_id}` | operator | remove a terminal queue registration without deleting queue data |
 | `PUT /v1/queues/{queue_id}/operations/{kind}` | operator | report result-export or provider-cleanup progress |
@@ -477,6 +485,19 @@ queue id that already exists returns 409 `mutation_conflict`. The manifest is
 covered by the policy through `manifest_digest`, and a manifest that does not
 match its declared digest is rejected with 400 `invalid_request` when the queue
 is created.
+
+For the CLI, put `request` and `units` in one JSON document and keep the worker
+token in a separate file. On Unix, that token file must deny group and other
+access.
+
+External workers load these four values from their deployment environment:
+
+```text
+CLOUDECK_API_BASE_URL=https://cloudeck.example.workers.dev
+CLOUDECK_WORK_QUEUE_ID=<queue-uuid-v7>
+CLOUDECK_WORKER_ID=<stable-queue-scoped-worker-id>
+CLOUDECK_WORK_CREDENTIAL=<queue-worker-token>
+```
 
 #### Computing the digests
 

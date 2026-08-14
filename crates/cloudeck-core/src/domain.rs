@@ -207,10 +207,22 @@ serialize_display_from_str!(LeaseId);
 pub struct MutationId(String);
 
 impl MutationId {
+    /// Generates a new RFC 9562 UUID version 7 mutation identity
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7().to_string())
+    }
+
     /// Returns the canonical lowercase UUID representation
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl Default for MutationId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

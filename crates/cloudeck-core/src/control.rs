@@ -224,6 +224,21 @@ pub struct ManagedQueueInitializationRequest {
     pub pool: ManagedPoolRequest,
 }
 
+/// One atomic external-worker queue initialization request
+///
+/// This type does not implement `Debug` because it contains the plaintext queue
+/// worker credential.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalQueueInitializationRequest {
+    /// Immutable queue policy
+    pub request: QueueRequest,
+    /// Complete explicit ordered unit manifest
+    pub units: Vec<WorkUnitSpec>,
+    /// Queue-scoped external worker credential
+    pub worker_token: String,
+}
+
 /// Result of an idempotent queue initialization
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +258,16 @@ pub struct QueueIdentity {
     /// Canonical queue identity
     pub queue_id: WorkQueueId,
     /// Digest of the complete immutable queue request
+    pub request_digest: RequestDigest,
+}
+
+/// Exact non-secret queue request and its canonical digest for offline evidence
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueDefinition {
+    /// Immutable queue request stored by the queue owner
+    pub request: QueueRequest,
+    /// Canonical digest of `request`
     pub request_digest: RequestDigest,
 }
 

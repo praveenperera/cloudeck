@@ -29,10 +29,10 @@ use std::{
 use clap::{Args as ClapArgs, Parser, Subcommand, error::ErrorKind};
 use cloudeck_core::{
     CancelQueueRequest, ManagedPoolId, MaximumActiveLeases, MutationId, QueueClaimControlRequest,
-    QueueClaimMode, QueueControlsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
-    UnitInspectionRequest, UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkPayloadDigest,
-    WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkUnitId, WorkUnitState,
-    WorkerProfileId, WorkerSummariesRequest,
+    QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest, SetMaxActiveLeasesRequest,
+    SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest, UnitSummariesRequest,
+    WorkAction, WorkPayloadDigest, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
+    WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerProfileId, WorkerSummariesRequest,
 };
 use directories::ProjectDirs;
 use reqwest::blocking::{Client, RequestBuilder};
@@ -56,6 +56,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 const MAX_TOKEN_BYTES: usize = 256;
 const MIN_TOKEN_BYTES: usize = 32;
 const MAX_OPERATION_COUNT: u64 = u32::MAX as u64;
+const MAX_QUEUE_CREATION_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Stable process exit classes used by the operator client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +149,8 @@ pub struct CleanupArgs {
 /// Queue operations.
 #[derive(Clone, Debug, Subcommand)]
 pub enum QueueCommand {
+    /// Create or confirm one immutable external-worker queue
+    Create(CreateQueueArgs),
     /// Show queue progress and mutable controls
     Status(QueueSelector),
     /// Set the maximum number of active leases
@@ -162,6 +165,20 @@ pub enum QueueCommand {
     Resume(MutationArgs),
     /// Cancel pending work and drain active leases
     Cancel(CancelArgs),
+}
+
+/// Arguments for one typed external-worker queue creation
+#[derive(Clone, Debug, ClapArgs)]
+pub struct CreateQueueArgs {
+    /// JSON document containing `request` and `units`, but no credential
+    #[arg(long, value_name = "PATH")]
+    pub request: PathBuf,
+    /// Owner-only file containing the queue worker token
+    #[arg(long, value_name = "PATH")]
+    pub worker_token_file: PathBuf,
+    /// Optional dashboard label applied after queue creation
+    #[arg(long)]
+    pub label: Option<String>,
 }
 
 /// Worker operations.
@@ -434,7 +451,17 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     if let Command::Cleanup(cleanup) = &args.command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
-    let profile = match load_profile(args.config.as_deref(), args.profile.as_deref()) {
+    let create_uses_admin_profile = matches!(
+        &args.command,
+        Command::Queue {
+            command: QueueCommand::Create(CreateQueueArgs { label: None, .. })
+        }
+    );
+    let profile = match load_profile(
+        args.config.as_deref(),
+        args.profile.as_deref(),
+        create_uses_admin_profile,
+    ) {
         Ok(profile) => profile,
         Err(error) => {
             write_error(stderr, json_output, &error, None);
@@ -570,6 +597,7 @@ fn dispatch(client: &ApiClient, command: &Command) -> Result<Outcome, CliError> 
 
 fn dispatch_queue(client: &ApiClient, command: &QueueCommand) -> Result<Outcome, CliError> {
     match command {
+        QueueCommand::Create(args) => queue_create(client, args),
         QueueCommand::Status(selector) => queue_status(client, &selector.resolve()?),
         QueueCommand::Scale(args) => {
             let queue = args.queue()?;
@@ -879,6 +907,109 @@ fn inspect_in_queue(
         .ok_or_else(|| CliError::internal("unit inspection returned no payload"))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct QueueCreationDocument {
+    request: QueueRequest,
+    units: Vec<WorkUnitSpec>,
+}
+
+fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, CliError> {
+    let length = fs::metadata(&args.request)
+        .map_err(|error| {
+            CliError::usage(format!(
+                "cannot inspect queue request {}: {error}",
+                args.request.display()
+            ))
+        })?
+        .len();
+    if length > MAX_QUEUE_CREATION_DOCUMENT_BYTES {
+        return Err(CliError::usage(
+            "queue request exceeds the eight-mebibyte local limit",
+        ));
+    }
+    let bytes = fs::read(&args.request).map_err(|error| {
+        CliError::usage(format!(
+            "cannot read queue request {}: {error}",
+            args.request.display()
+        ))
+    })?;
+    let document: QueueCreationDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| CliError::usage(format!("queue request is invalid JSON: {error}")))?;
+    document
+        .request
+        .validate_units(&document.units)
+        .map_err(|error| CliError::usage(format!("queue request is invalid: {error}")))?;
+    ensure_owner_only_file(&args.worker_token_file, "worker token")?;
+    let token_text = fs::read_to_string(&args.worker_token_file).map_err(|error| {
+        CliError::usage(format!(
+            "cannot read worker token {}: {error}",
+            args.worker_token_file.display()
+        ))
+    })?;
+    let worker_token = token_text
+        .strip_suffix("\r\n")
+        .or_else(|| token_text.strip_suffix('\n'))
+        .unwrap_or(&token_text);
+    validate_token(worker_token)?;
+    let admin_token = env::var("CLOUDECK_ADMIN_TOKEN")
+        .map_err(|_| CliError::usage("set CLOUDECK_ADMIN_TOKEN for queue creation"))?;
+    validate_token(&admin_token)?;
+    let body = json!({
+        "request": document.request,
+        "units": document.units,
+        "worker_token": worker_token,
+    });
+    let admin = client.with_token(admin_token);
+    let response = admin.request(
+        admin.client.post(admin.endpoint("/v1/queues")?).json(&body),
+        true,
+    )?;
+    let mut value: Value = serde_json::from_slice(&response).map_err(|error| {
+        CliError::internal(format!("queue creation response is invalid: {error}"))
+    })?;
+
+    if let Some(label) = args.label.as_deref() {
+        let queue_id = value
+            .get("queue_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::internal("queue creation response has no queue id"))?;
+        let path = format!("/v1/queues/{queue_id}");
+        client.request(
+            client
+                .client
+                .put(client.endpoint(&path)?)
+                .json(&json!({"label": label})),
+            true,
+        )?;
+        value["label"] = json!(label);
+    }
+    Ok(Outcome::success(value))
+}
+
+fn ensure_owner_only_file(path: &Path, name: &str) -> Result<(), CliError> {
+    let metadata = fs::metadata(path).map_err(|error| {
+        CliError::usage(format!(
+            "cannot inspect {name} file {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(CliError::usage(format!(
+            "{name} path {} is not a file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(CliError::usage(format!(
+            "{name} file {} must deny group and other access",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliError> {
     let queue = resolve_queue(args.queue_id.as_deref(), args.queue.as_deref())?;
     if args.output.as_os_str().is_empty() {
@@ -889,6 +1020,9 @@ fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliErr
     }
 
     let started_at = unix_seconds()?;
+    let definition = queue_definition(client, &queue)?;
+    let queue_request_canonical_json = serde_json::to_string(&definition.request)
+        .map_err(|error| CliError::internal(format!("cannot encode queue definition: {error}")))?;
     let start_status = client.status(&queue)?;
     let completed_count = start_status
         .get("summary")
@@ -925,9 +1059,11 @@ fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliErr
     if let Err(error) = write_manifest(
         &stage,
         &json!({
-            "version": 1,
+            "version": 2,
             "state": "running",
             "queue_id": queue,
+            "queue_definition": definition,
+            "queue_request_canonical_json": queue_request_canonical_json,
             "total_items": completed_count,
             "items": [],
         }),
@@ -1007,8 +1143,10 @@ fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliErr
         "failed"
     };
     let manifest = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "queue_id": queue,
+        "queue_definition": definition,
+        "queue_request_canonical_json": queue_request_canonical_json,
         "capture": {
             "started_at_unix_seconds": started_at,
             "finished_at_unix_seconds": finished_at,
@@ -1076,6 +1214,26 @@ fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliErr
         value,
         verification_failed: failed,
     })
+}
+
+fn queue_definition(client: &ApiClient, queue: &str) -> Result<QueueDefinition, CliError> {
+    let value = client.get(&format!("/v1/queues/{queue}/definition"))?;
+    let definition: QueueDefinition = serde_json::from_value(value).map_err(|error| {
+        CliError::internal(format!("queue definition response is invalid: {error}"))
+    })?;
+    if definition.request.queue_id.as_str() != queue {
+        return Err(CliError::internal(
+            "queue definition belongs to another queue",
+        ));
+    }
+    let digest = definition
+        .request
+        .request_digest()
+        .map_err(|error| CliError::internal(format!("cannot digest queue definition: {error}")))?;
+    if digest != definition.request_digest {
+        return Err(CliError::internal("queue definition digest does not match"));
+    }
+    Ok(definition)
 }
 
 fn report_export_failure(
@@ -1619,7 +1777,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-fn load_profile(config: Option<&Path>, selected: Option<&str>) -> Result<Profile, CliError> {
+fn load_profile(
+    config: Option<&Path>,
+    selected: Option<&str>,
+    use_admin_token: bool,
+) -> Result<Profile, CliError> {
     let config_path = config
         .map(PathBuf::from)
         .or_else(|| env::var_os("CLOUDECK_CONFIG").map(PathBuf::from))
@@ -1665,12 +1827,17 @@ fn load_profile(config: Option<&Path>, selected: Option<&str>) -> Result<Profile
         .ok()
         .or(profile.api_base_url)
         .ok_or_else(|| CliError::usage("set CLOUDECK_API_BASE_URL or configure api_base_url"))?;
-    let token = env::var("CLOUDECK_OPERATOR_TOKEN")
-        .ok()
-        .or(profile.operator_token)
-        .ok_or_else(|| {
-            CliError::usage("set CLOUDECK_OPERATOR_TOKEN or configure operator_token")
-        })?;
+    let token = if use_admin_token {
+        env::var("CLOUDECK_ADMIN_TOKEN")
+            .map_err(|_| CliError::usage("set CLOUDECK_ADMIN_TOKEN for queue creation"))?
+    } else {
+        env::var("CLOUDECK_OPERATOR_TOKEN")
+            .ok()
+            .or(profile.operator_token)
+            .ok_or_else(|| {
+                CliError::usage("set CLOUDECK_OPERATOR_TOKEN or configure operator_token")
+            })?
+    };
     let api_base_url = validate_base_url(&base)?;
     validate_token(&token)?;
     Ok(Profile {
@@ -1865,6 +2032,14 @@ impl ApiClient {
             token: profile.token,
             client,
         })
+    }
+
+    fn with_token(&self, token: String) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            token,
+            client: self.client.clone(),
+        }
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, CliError> {
@@ -2349,6 +2524,15 @@ mod tests {
     fn requested_command_surface_parses() {
         let queue = "00000000-0000-7000-8000-000000000000";
         let commands = [
+            vec![
+                "cloudeck",
+                "queue",
+                "create",
+                "--request",
+                "queue.json",
+                "--worker-token-file",
+                "worker-token.txt",
+            ],
             vec!["cloudeck", "queue", "status", queue],
             vec!["cloudeck", "queue", "scale", queue, "--leases", "8"],
             vec!["cloudeck", "queue", "findings", queue],

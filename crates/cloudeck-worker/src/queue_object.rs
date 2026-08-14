@@ -7,8 +7,8 @@
 #![allow(missing_docs)]
 
 use cloudeck_core::{
-    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus, QueueIdentity,
-    QueueInitializationResponse, QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode,
+    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus, QueueDefinition,
+    QueueIdentity, QueueInitializationResponse, QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode,
     WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest,
     WorkProtocolResponse, WorkerCredential,
 };
@@ -72,6 +72,7 @@ impl DurableObject for QueueDurableObject {
             "/status" => self.status(&mut request, authority, now).await,
             "/overview" => self.overview(&mut request, authority, now).await,
             "/identity" => self.identity(authority),
+            "/definition" => self.definition(authority),
             "/work" => self.work(&mut request, authority, now).await,
             "/handshake" => self.handshake(&mut request, authority, now).await,
             "/managed-worker/register" => {
@@ -133,6 +134,33 @@ impl QueueDurableObject {
         };
         Response::from_json(&QueueIdentity {
             queue_id: queue.queue_id,
+            request_digest: queue.request_digest,
+        })
+    }
+
+    /// Returns the exact non-secret queue request for offline evidence checks
+    fn definition(&self, authority: GatewayAuthority) -> Result<Response> {
+        if !matches!(
+            authority,
+            GatewayAuthority::Admin | GatewayAuthority::Operator
+        ) {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue definition needs operator authority",
+            );
+        }
+        let store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        let queue = match store.queue() {
+            Ok(Some(queue)) => queue,
+            Ok(None) => return route_error(404, "queue_not_found", "queue does not exist"),
+            Err(error) => return route_failure(&ServiceError::Store(error)),
+        };
+        Response::from_json(&QueueDefinition {
+            request: queue.request,
             request_digest: queue.request_digest,
         })
     }

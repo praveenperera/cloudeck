@@ -343,6 +343,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudeck-worker-runtime"
+version = "0.1.0"
+dependencies = [
+ "cloudeck-client",
+ "cloudeck-core",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

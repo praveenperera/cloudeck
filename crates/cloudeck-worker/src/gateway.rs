@@ -80,6 +80,9 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
             (Method::Get, CatalogRoute::Identity(queue_id)) => {
                 return queue_identity(request, &env, queue_id).await;
             }
+            (Method::Get, CatalogRoute::Definition(queue_id)) => {
+                return queue_definition(request, &env, queue_id).await;
+            }
             (Method::Get, CatalogRoute::Entry(queue_id)) => {
                 return get_catalog_entry(request, &env, queue_id).await;
             }
@@ -668,6 +671,7 @@ struct CatalogRemovalStatus {
 enum CatalogRoute {
     Entry(WorkQueueId),
     Identity(WorkQueueId),
+    Definition(WorkQueueId),
     Operation(WorkQueueId, CatalogOperationKind),
 }
 
@@ -707,6 +711,22 @@ async fn queue_identity(request: Request, env: &Env, queue_id: WorkQueueId) -> R
     forward(
         &queue_stub(env, &queue_id)?,
         "/identity",
+        authority,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Returns the exact non-secret request used to create one queue
+async fn queue_definition(request: Request, env: &Env, queue_id: WorkQueueId) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    forward(
+        &queue_stub(env, &queue_id)?,
+        "/definition",
         authority,
         None,
         None,
@@ -1145,6 +1165,7 @@ fn catalog_route(request: &Request) -> Option<CatalogRoute> {
     match (segments.next(), segments.next(), segments.next()) {
         (None, None, None) => Some(CatalogRoute::Entry(queue_id)),
         (Some("identity"), None, None) => Some(CatalogRoute::Identity(queue_id)),
+        (Some("definition"), None, None) => Some(CatalogRoute::Definition(queue_id)),
         (Some("operations"), Some("result_export"), None) => Some(CatalogRoute::Operation(
             queue_id,
             CatalogOperationKind::ResultExport,

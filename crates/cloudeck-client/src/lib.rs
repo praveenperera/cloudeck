@@ -9,17 +9,22 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
-use std::{env, fmt, net::IpAddr, time::Duration};
+use std::{
+    env, fmt,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use cloudeck_core::{
     AcceptedCapability, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
-    CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
-    MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
-    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus, QueueIdentity,
-    QueueInitializationResponse, QueueOverviewPage, RenewLeaseRequest, RenewalOutcome,
-    StoredWorkerProfile, UnitResultPage, UnitResultsRequest, WorkAction, WorkHandshakeRequest,
-    WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest,
-    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
+    CompletionOutcome, ExternalQueueInitializationRequest, FailLeaseRequest, FailureOutcome,
+    HeartbeatRequest, MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
+    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus, QueueDefinition,
+    QueueIdentity, QueueInitializationResponse, QueueOverviewPage, QueueSummary,
+    QueueSummaryRequest, RenewLeaseRequest, RenewalOutcome, StoredWorkerProfile, UnitResultPage,
+    UnitResultsRequest, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
+    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
+    WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
 };
 use reqwest::{
     Method, StatusCode,
@@ -39,6 +44,10 @@ pub const BOOTSTRAP_TOKEN_ENV: &str = "CLOUDECK_BOOTSTRAP_TOKEN";
 pub const WORK_QUEUE_ID_ENV: &str = "CLOUDECK_WORK_QUEUE_ID";
 /// Stable worker identity environment variable
 pub const WORKER_ID_ENV: &str = "CLOUDECK_WORKER_ID";
+/// External worker API base URL environment variable
+pub const API_BASE_URL_ENV: &str = "CLOUDECK_API_BASE_URL";
+/// External worker queue credential environment variable
+pub const WORK_CREDENTIAL_ENV: &str = "CLOUDECK_WORK_CREDENTIAL";
 
 const MIN_CREDENTIAL_BYTES: usize = 32;
 const MAX_CREDENTIAL_BYTES: usize = 256;
@@ -282,6 +291,36 @@ pub struct BootstrappedWorker {
     pub endpoint: WorkEndpoint,
 }
 
+/// External worker identity and queue authority loaded from its deployment environment
+pub struct ExternalWorker {
+    /// Stable queue-scoped worker identity
+    pub worker_id: WorkerId,
+    /// Exact queue endpoint and credential
+    pub endpoint: WorkEndpoint,
+}
+
+impl ExternalWorker {
+    /// Loads and validates the four external-worker environment variables
+    pub fn from_env() -> Result<Self, WorkClientError> {
+        let api_base_url = required_env(API_BASE_URL_ENV)?
+            .parse::<Url>()
+            .map_err(WorkClientError::InvalidUrl)?;
+        let queue_id = required_env(WORK_QUEUE_ID_ENV)?
+            .parse::<WorkQueueId>()
+            .map_err(|_| WorkClientError::InvalidEnvironment(WORK_QUEUE_ID_ENV))?;
+        let worker_id = WorkerId::new(required_env(WORKER_ID_ENV)?)
+            .map_err(|_| WorkClientError::InvalidEnvironment(WORKER_ID_ENV))?;
+        let credential = WorkCredential::new(required_env(WORK_CREDENTIAL_ENV)?)
+            .map_err(WorkClientError::InvalidCredential)?;
+        let endpoint = WorkEndpoint::new(api_base_url, queue_id, credential)?;
+
+        Ok(Self {
+            worker_id,
+            endpoint,
+        })
+    }
+}
+
 /// Bounded HTTP client for CloudDeck worker and operator operations
 #[derive(Clone)]
 pub struct WorkClient {
@@ -386,6 +425,22 @@ impl WorkClient {
         .await
     }
 
+    /// Atomically creates or confirms one external-worker queue
+    pub async fn create_external_queue(
+        &self,
+        endpoint: &ControlEndpoint,
+        request: &ExternalQueueInitializationRequest,
+    ) -> Result<QueueInitializationResponse, WorkClientError> {
+        endpoint.require_administrator()?;
+        self.send_json(
+            Method::POST,
+            endpoint.url("v1/queues")?,
+            Some(&endpoint.credential),
+            Some(request),
+        )
+        .await
+    }
+
     /// Gets the authoritative status of one queue
     pub async fn queue_status(
         &self,
@@ -428,6 +483,21 @@ impl WorkClient {
         self.send_json::<(), _>(
             Method::GET,
             endpoint.url(&format!("v1/queues/{queue_id}/identity"))?,
+            Some(&endpoint.credential),
+            None,
+        )
+        .await
+    }
+
+    /// Gets the exact non-secret request stored for one durable queue
+    pub async fn queue_definition(
+        &self,
+        endpoint: &ControlEndpoint,
+        queue_id: &WorkQueueId,
+    ) -> Result<QueueDefinition, WorkClientError> {
+        self.send_json::<(), _>(
+            Method::GET,
+            endpoint.url(&format!("v1/queues/{queue_id}/definition"))?,
             Some(&endpoint.credential),
             None,
         )
@@ -562,11 +632,22 @@ impl WorkClient {
         endpoint: &WorkEndpoint,
         action: WorkAction,
     ) -> Result<WorkResult, WorkClientError> {
+        self.execute_within(endpoint, action, None).await
+    }
+
+    /// Executes one typed action without allowing transport retries past `deadline`
+    pub async fn execute_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        action: WorkAction,
+        deadline: Option<Instant>,
+    ) -> Result<WorkResult, WorkClientError> {
         let response: WorkProtocolResponse = self
-            .post_json(
+            .post_json_within(
                 endpoint.url("v1/work")?,
                 Some(&endpoint.credential),
                 &WorkProtocolRequest::new(action),
+                deadline,
             )
             .await?;
         match response.result {
@@ -638,8 +719,18 @@ impl WorkClient {
         endpoint: &WorkEndpoint,
         request: CompleteLeaseRequest,
     ) -> Result<CompletionOutcome, WorkClientError> {
+        self.complete_within(endpoint, request, None).await
+    }
+
+    /// Completes or replays one lease without retrying past `deadline`
+    pub async fn complete_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: CompleteLeaseRequest,
+        deadline: Option<Instant>,
+    ) -> Result<CompletionOutcome, WorkClientError> {
         match self
-            .execute(endpoint, WorkAction::Complete(request))
+            .execute_within(endpoint, WorkAction::Complete(request), deadline)
             .await?
         {
             WorkResult::Completed(value) => Ok(value),
@@ -653,9 +744,37 @@ impl WorkClient {
         endpoint: &WorkEndpoint,
         request: FailLeaseRequest,
     ) -> Result<FailureOutcome, WorkClientError> {
-        match self.execute(endpoint, WorkAction::Fail(request)).await? {
+        self.fail_within(endpoint, request, None).await
+    }
+
+    /// Fails or replays one lease without retrying past `deadline`
+    pub async fn fail_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: FailLeaseRequest,
+        deadline: Option<Instant>,
+    ) -> Result<FailureOutcome, WorkClientError> {
+        match self
+            .execute_within(endpoint, WorkAction::Fail(request), deadline)
+            .await?
+        {
             WorkResult::Failed(value) => Ok(value),
             _ => Err(WorkClientError::UnexpectedResult("fail")),
+        }
+    }
+
+    /// Reads the aggregate state of the endpoint queue
+    pub async fn queue_summary(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: QueueSummaryRequest,
+    ) -> Result<QueueSummary, WorkClientError> {
+        match self
+            .execute(endpoint, WorkAction::QueueSummary(request))
+            .await?
+        {
+            WorkResult::QueueSummary(value) => Ok(value),
+            _ => Err(WorkClientError::UnexpectedResult("queue_summary")),
         }
     }
 
@@ -692,7 +811,17 @@ impl WorkClient {
         credential: Option<&WorkCredential>,
         request: &T,
     ) -> Result<R, WorkClientError> {
-        self.send_json(Method::POST, url, credential, Some(request))
+        self.post_json_within(url, credential, request, None).await
+    }
+
+    async fn post_json_within<T: Serialize, R: DeserializeOwned>(
+        &self,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: &T,
+        deadline: Option<Instant>,
+    ) -> Result<R, WorkClientError> {
+        self.send_json_within(Method::POST, url, credential, Some(request), deadline)
             .await
     }
 
@@ -702,6 +831,18 @@ impl WorkClient {
         url: Url,
         credential: Option<&WorkCredential>,
         request: Option<&T>,
+    ) -> Result<R, WorkClientError> {
+        self.send_json_within(method, url, credential, request, None)
+            .await
+    }
+
+    async fn send_json_within<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: Option<&T>,
+        deadline: Option<Instant>,
     ) -> Result<R, WorkClientError> {
         let body = request
             .map(serde_json::to_vec)
@@ -717,10 +858,18 @@ impl WorkClient {
             .map_err(WorkClientError::InvalidCredential)?;
         let mut last = None;
         for attempt in 0..MAX_ATTEMPTS {
+            let request_timeout = match remaining_before(deadline) {
+                Some(remaining) if remaining.is_zero() => {
+                    return Err(WorkClientError::LeaseDeadlineReached);
+                }
+                Some(remaining) => remaining.min(REQUEST_TIMEOUT),
+                None => REQUEST_TIMEOUT,
+            };
             let mut request = self
                 .http
                 .request(method.clone(), url.clone())
                 .header(CONTENT_TYPE, "application/json")
+                .timeout(request_timeout)
                 .body(body.clone());
             if let Some(authorization) = &authorization {
                 request = request.header(AUTHORIZATION, authorization.clone());
@@ -739,8 +888,12 @@ impl WorkClient {
                     let error = decode_remote_error(&bytes)
                         .unwrap_or_else(|| WorkClientError::HttpStatus(status.as_u16()));
                     if retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                        let delay = retry_after.unwrap_or_else(|| retry_delay(attempt));
+                        if remaining_before(deadline).is_some_and(|remaining| delay >= remaining) {
+                            return Err(WorkClientError::LeaseDeadlineReached);
+                        }
                         last = Some(error);
-                        sleep(retry_after.unwrap_or_else(|| retry_delay(attempt))).await;
+                        sleep(delay).await;
                         continue;
                     }
                     return Err(error);
@@ -750,7 +903,11 @@ impl WorkClient {
                         return Err(WorkClientError::Transport(error));
                     }
                     last = Some(WorkClientError::Transport(error));
-                    sleep(retry_delay(attempt)).await;
+                    let delay = retry_delay(attempt);
+                    if remaining_before(deadline).is_some_and(|remaining| delay >= remaining) {
+                        return Err(WorkClientError::LeaseDeadlineReached);
+                    }
+                    sleep(delay).await;
                 }
                 Err(error) => return Err(WorkClientError::Transport(error)),
             }
@@ -839,6 +996,50 @@ pub enum WorkClientError {
     /// Transient retry budget was exhausted
     #[error("CloudDeck retry budget was exhausted")]
     RetryExhausted,
+    /// A lease-bound request reached its local delivery fence
+    #[error("CloudDeck request reached the lease deadline")]
+    LeaseDeadlineReached,
+}
+
+impl WorkClientError {
+    /// Returns whether the caller can retry the same exact request identity
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(error) => error.is_timeout() || error.is_connect(),
+            Self::HttpStatus(status) => {
+                *status == 408 || *status == 429 || (500..=599).contains(status)
+            }
+            Self::Remote(error) => error.retryable,
+            Self::RetryExhausted => true,
+            _ => false,
+        }
+    }
+
+    /// Returns whether the queue no longer accepts claims or heartbeats
+    #[must_use]
+    pub fn is_queue_closed(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote(WorkProtocolError {
+                code: WorkErrorCode::QueueClosed,
+                ..
+            })
+        )
+    }
+
+    /// Returns whether the caller no longer owns the addressed lease
+    #[must_use]
+    pub fn is_lease_loss(&self) -> bool {
+        matches!(
+            self,
+            Self::LeaseDeadlineReached
+                | Self::Remote(WorkProtocolError {
+                    code: WorkErrorCode::LeaseExpired | WorkErrorCode::LeaseMismatch,
+                    ..
+                })
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -929,6 +1130,10 @@ fn is_loopback(host: &str) -> bool {
 
 fn required_env(name: &'static str) -> Result<String, WorkClientError> {
     env::var(name).map_err(|_| WorkClientError::InvalidEnvironment(name))
+}
+
+fn remaining_before(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
 fn retryable_status(status: StatusCode) -> bool {

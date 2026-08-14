@@ -2,6 +2,7 @@
 members = [
     "crates/cloudeck-client",
     "crates/cloudeck-core",
+    "crates/cloudeck-worker-runtime",
     "crates/cloudeck-worker",
     "crates/cloudeck-cli",
     "providers/vm",
@@ -15,6 +16,7 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22.1"
 axum = "0.8.8"
+cloudeck-client = { path = "crates/cloudeck-client" }
 cloudeck-core = { path = "crates/cloudeck-core" }
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 hmac = "0.13.0"
