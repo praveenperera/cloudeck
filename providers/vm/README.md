@@ -60,8 +60,8 @@ The public service accepts `cloudeck_core::{EnsureWorkerRequest, InspectWorkerRe
 TerminateWorkerRequest, ProveAbsenceRequest}` JSON directly. It does not expose a second worker
 lifecycle protocol. The adapter maps these exact provider profile fields:
 
-- `aws_ec2` maps `region`, `subnet`, `security_groups`, `instance_type`, `ami`, and
-  `instance_profile`
+- `aws_ec2` maps `region`, `subnet`, `security_groups`, `instance_type`, `ami`,
+  `instance_profile`, and optional `spot`
 - `digital_ocean` maps `region`, `vpc`, `firewall`, `size`, and `image`
 - `launch_id` is the CloudDeck UUIDv7 launch identity
 - `profile.image` and `profile.command` become a digest-pinned Docker command
@@ -97,7 +97,14 @@ secret bindings reject the launch before any provider call.
 
 ## Identity and recovery rules
 
-- EC2 `ClientToken` is exactly the CloudDeck launch UUID. EC2 recovery uses only that token.
+- EC2 `ClientToken` is exactly the CloudDeck launch UUID. Recovery uses only that token.
+- A Spot profile tries the primary instance type, then each entry in
+  `additional_instance_types`, then the primary type on-demand when `fallback` is `on_demand`.
+  Every candidate in that launch uses the same ClientToken. A definite capacity failure does not
+  consume the token, so the next candidate can reuse it. An uncertain result mid-sequence keeps
+  the submitted fence. The next `ensure_worker` recovers by that shared token and does not submit
+  a second instance. After every candidate fails, the adapter resets the fence so a later ensure
+  can try again.
 - Droplet names are `cloudeck-{launch_uuid}`. Managed Droplets carry `cloudeck-managed` and a
   deterministic `cloudeck-launch-{launch_uuid}` tag. A create submission is fenced in SQLite
   before the API call. An uncertain DigitalOcean create is recovered by one exact name-and-tag
@@ -114,7 +121,38 @@ secret bindings reject the launch before any provider call.
   lookup, with separate exact observations for compute and Tailscale.
 - A delete acknowledgement is not absence proof. Call `prove-absence` after termination.
 
+## Spot, capacity, and interruption
+
+`spot` is optional on `aws_ec2` only. Omit it for on-demand. Adding or changing it changes the
+profile digest.
+
+```json
+"spot": {
+  "additional_instance_types": ["m7g.xlarge"],
+  "fallback": "on_demand"
+}
+```
+
+`additional_instance_types` is an ordered list of at most seven other instance types. None may
+repeat the primary type or each other. `fallback` is `spot_only` or `on_demand`. Each Spot
+attempt is a one-time request with interruption behavior `terminate`. The adapter does not set a
+Spot max price.
+
+When every candidate fails on EC2 capacity, `ensure_worker` returns HTTP 503 with
+`capacity_unavailable` and resets the submission fence. CloudDeck retries that as a provider 5xx
+response.
+
+Inspect of a terminated instance whose EC2 state reason is `Server.SpotInstanceTermination`
+returns `state: absent` and `interruption: capacity_reclaimed`. The field is omitted when the
+provider did not attribute a reclaim. CloudDeck stores `last_failure` with code
+`worker_interrupted`, increments `interrupted_worker_count` once for that worker, drains the
+slot, proves absence, and may refill it with a new launch identity while work is pending.
+
 ## Deployment
+
+Deploy the CloudDeck Worker before this daemon. `InspectWorkerResponse` denies unknown fields, so
+an older Worker rejects an inspect body that includes `interruption`. Register a Spot profile
+only after both are current: an older daemon rejects `spot` on `ensure_worker`.
 
 `deployment/cloudeck-vm-provider.service` is a systemd unit template. It expects an environment
 file owned by root with mode `0600`, a writable state directory, and a reverse proxy or private

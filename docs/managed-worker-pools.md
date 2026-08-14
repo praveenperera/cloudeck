@@ -50,6 +50,7 @@ An administrator creates immutable worker profiles. A profile fixes:
 - image repository and exact SHA-256 manifest digest;
 - command and arguments;
 - region, CPU, memory, timeout, and network policy;
+- optional EC2 `spot` settings;
 - allowed provider secret names;
 - capacity limit;
 - required worker capability digest.
@@ -65,8 +66,10 @@ uncertain result, the adapter looks up only that name. It does not submit anothe
 first submission is uncertain.
 
 The VM adapter uses the launch UUID as the EC2 client token and as part of the exact DigitalOcean
-name and tags. It records each accepted provider resource and each exact per-run Tailscale device.
-Termination deletes only that resource and device. Absence proof checks both identities.
+name and tags. A Spot launch reuses that same token for every candidate, including on-demand
+fallback. Recovery is one describe by that shared token; an uncertain result does not submit a
+second instance. It records each accepted provider resource and each exact per-run Tailscale
+device. Termination deletes only that resource and device. Absence proof checks both identities.
 
 ## Configure managed pools
 
@@ -103,6 +106,10 @@ bounded readiness probe through the private overlay. Per-run devices use the
 `tag:cloudeck-managed` tag. The adapter requests ephemeral, non-reusable keys, logs out after the
 worker exits, deletes the exact recorded device during termination, and proves that its exact
 hostname and tag are absent before CloudDeck accepts teardown.
+
+Deploy the CloudDeck Worker before the VM adapter daemon. `InspectWorkerResponse` denies unknown
+fields, so an older Worker rejects an inspect body that includes `interruption`. Register a Spot
+profile only after both are current: an older daemon rejects `spot` on `ensure_worker`.
 
 ## Create an immutable profile
 
@@ -147,6 +154,32 @@ Example `worker-profile.json`:
 `registry_auth_secret` is optional. For Modal, the named secret must contain
 `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`. CloudDeck gives this secret only to the image pull.
 It does not inject the registry credentials into the worker. Public images use `null`.
+
+An `aws_ec2` provider may include an optional `spot` object. Omit it for on-demand. Adding or
+changing it changes `profile_digest`.
+
+```json
+{
+  "provider": {
+    "provider": "aws_ec2",
+    "region": "us-east-1",
+    "subnet": "subnet-0123456789abcdef0",
+    "security_groups": ["sg-0123456789abcdef0"],
+    "instance_type": "c7g.xlarge",
+    "ami": "ami-0123456789abcdef0",
+    "instance_profile": "cloudeck-workers",
+    "spot": {
+      "additional_instance_types": ["m7g.xlarge"],
+      "fallback": "on_demand"
+    }
+  }
+}
+```
+
+`additional_instance_types` is an ordered list of at most seven other instance types. None may
+repeat the primary type or each other. `fallback` is `spot_only` or `on_demand`. The adapter
+tries the primary type as one-time Spot, then each extra type as Spot, then the primary type
+on-demand when `fallback` is `on_demand`.
 
 Creating the same profile again is idempotent. Reusing its `profile_id` with other content returns
 `profile_conflict`. The response contains `profile_digest`; use that exact value in the pool
@@ -247,7 +280,14 @@ after it proves provider absence. For replacement generations, `retired_worker_c
 `retired_absence_digest` retain an ordered commitment to the earlier identities and proofs.
 `exact_absence_proved` becomes true only when all current slots are absent; every retired generation
 already had exact absence evidence. `last_failure` retains the most recent classified provider or
-readiness failure even while CloudDeck drains and proves absence.
+readiness failure even while CloudDeck drains and proves absence. `interrupted_worker_count` is
+the number of workers whose inspect evidence included `interruption: capacity_reclaimed`.
+
+When inspect reports `state: absent` with `interruption: capacity_reclaimed` (EC2
+`Server.SpotInstanceTermination`), CloudDeck stores `last_failure` with code `worker_interrupted`
+and increments `interrupted_worker_count` once for that worker. The slot drains, proves absence,
+and can be refilled with a new launch identity while work is pending. The interruption field is
+omitted when the provider did not attribute a reclaim.
 
 CloudDeck keeps reconciliation intent in durable state. A Worker restart, alarm replay, HTTP
 timeout, or uncertain provider response does not create a new launch identity. The next alarm
@@ -258,10 +298,13 @@ Do not bypass it with a manual replacement resource. Cancel the pool if the queu
 the pool as complete only after `exact_absence_proved` is true.
 
 CloudDeck retries network uncertainty, HTTP 408, HTTP 425, HTTP 429, and provider 5xx responses.
-It treats authority rejection, identity conflict, and invalid provider responses as terminal
-provider failures. A service that does not become ready before its requested readiness deadline is
-also terminal. A terminal pool failure drains every accepted provider resource before absence can
-be proved.
+The VM adapter returns HTTP 503 with `capacity_unavailable` when every Spot candidate, and the
+optional on-demand fallback, fails on EC2 capacity. CloudDeck retries that status as a provider
+5xx response. After that definite exhaustion the adapter resets the launch fence so the next
+`ensure_worker` can submit again. CloudDeck treats authority rejection, identity conflict, and
+invalid provider responses as terminal provider failures. A service that does not become ready
+before its requested readiness deadline is also terminal. A terminal pool failure drains every
+accepted provider resource before absence can be proved.
 
 ## Cost and isolation
 
