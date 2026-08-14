@@ -57,13 +57,15 @@ pub use domain::{
     WorkUnitState, WorkerId, WorkerState, WorkerSummary, WorkloadRevision, capability_digest,
 };
 pub use managed::{
-    AbsenceProof, BootstrapClaims, BootstrapId, BootstrapSigningKey, BootstrapToken,
-    BootstrapTokenError, CapacityError, ContainerImage, CpuMillis, LaunchId, ManagedPoolId,
-    ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime,
-    ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, ManagedWorker,
-    ManagedWorkerFailure, ManagedWorkerLifecycle, MemoryMib, ModalWorkerProfile, NetworkPolicy,
+    AbsenceProof, AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId,
+    BootstrapSigningKey, BootstrapToken, BootstrapTokenError, CapacityError, ContainerImage,
+    CpuMillis, DigitalOceanDropletProviderProfile, LaunchId, ManagedPoolId, ManagedPoolRequest,
+    ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService,
+    ManagedServiceEndpoint, ManagedServiceProtocol, ManagedWorker, ManagedWorkerFailure,
+    ManagedWorkerLifecycle, MemoryMib, ModalWorkerProfile, NetworkPolicy, OverlayDeviceId,
     PoolCapacity, ProfileDigest, ProviderResourceId, RegionName, SecretBindingName, ServicePort,
-    WorkerProfile, WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
+    SpotFallback, WorkerProfile, WorkerProfileId, WorkerProfileValidationError,
+    WorkerTimeoutSeconds,
 };
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
@@ -83,6 +85,6 @@ pub use protocol::{
 pub use provider::{
     EnsureWorkerRequest, EnsureWorkerResponse, InspectWorkerRequest, InspectWorkerResponse,
     ProveAbsenceRequest, ProveAbsenceResponse, ProviderWorkerState, ProviderWorkerTarget,
-    TerminateWorkerRequest, TerminateWorkerResponse,
+    TerminateWorkerRequest, TerminateWorkerResponse, WorkerInterruption,
 };
 pub use random::RandomError;

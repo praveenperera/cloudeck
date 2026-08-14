@@ -270,6 +270,9 @@ pub struct ManagedPoolStatus {
     pub workers: Vec<ManagedWorker>,
     /// Number of earlier worker generations retired with exact absence evidence
     pub retired_worker_count: u64,
+    /// Number of workers observed as interrupted by the provider
+    #[serde(default)]
+    pub interrupted_worker_count: u64,
     /// Ordered commitment to every retired worker identity and absence proof
     pub retired_absence_digest: Option<Sha256Digest>,
     /// Whether every slot has exact provider absence evidence

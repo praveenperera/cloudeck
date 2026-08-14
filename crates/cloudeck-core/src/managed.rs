@@ -136,6 +136,12 @@ pub struct SecretBindingName(String);
 
 bounded_string!(SecretBindingName, "secret binding", MAX_NAME_BYTES);
 
+/// Stable identity for a device in the private overlay network
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OverlayDeviceId(String);
+
+bounded_string!(OverlayDeviceId, "overlay device id", MAX_PROVIDER_ID_BYTES);
+
 /// An RFC 9562 UUID version 7 managed-pool identifier
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ManagedPoolId(String);
@@ -523,6 +529,8 @@ pub enum NetworkPolicy {
     Egress,
     /// Public egress plus provider-private IPv6 connectivity is available
     EgressPrivateIpv6,
+    /// Public egress plus an authenticated private overlay is available
+    EgressPrivateOverlay,
 }
 
 /// Transport exposed by one managed worker service
@@ -644,12 +652,18 @@ impl ManagedService {
 pub struct ManagedServiceEndpoint {
     /// Ready transport
     pub protocol: ManagedServiceProtocol,
-    /// Canonical provider-private IPv6 address
+    /// Canonical provider-private IPv4 or IPv6 address
     pub host: String,
     /// Ready port
     pub port: ServicePort,
     /// Provider observation time
     pub ready_at_unix_seconds: i64,
+    /// Exact private overlay device that owns the endpoint, when one is used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_device_id: Option<OverlayDeviceId>,
+    /// Launch identity that is bound to the endpoint, when one is used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<LaunchId>,
 }
 
 impl ManagedServiceEndpoint {
@@ -661,11 +675,51 @@ impl ManagedServiceEndpoint {
         if self.protocol != service.protocol
             || self.port != service.port
             || self.ready_at_unix_seconds <= 0
-            || self.host.parse::<std::net::Ipv6Addr>().is_err()
+            || self.host.parse::<std::net::IpAddr>().is_err()
         {
             return Err(WorkerProfileValidationError::InvalidService);
         }
+        if self.overlay_device_id.is_some() != self.launch_id.is_some() {
+            return Err(WorkerProfileValidationError::InvalidService);
+        }
         Ok(())
+    }
+
+    /// Validates endpoint syntax and binds it to one exact provider launch
+    pub fn validate_for_launch(
+        &self,
+        service: &ManagedService,
+        launch_id: &LaunchId,
+    ) -> Result<(), WorkerProfileValidationError> {
+        self.validate_for(service)?;
+        if self.launch_id.as_ref() != Some(launch_id) || self.overlay_device_id.is_none() {
+            return Err(WorkerProfileValidationError::InvalidService);
+        }
+        Ok(())
+    }
+
+    /// Constructs an endpoint with an exact overlay-device and launch binding
+    pub fn with_overlay_binding(
+        protocol: ManagedServiceProtocol,
+        host: impl Into<String>,
+        port: ServicePort,
+        ready_at_unix_seconds: i64,
+        overlay_device_id: OverlayDeviceId,
+        launch_id: LaunchId,
+    ) -> Result<Self, WorkerProfileValidationError> {
+        let endpoint = Self {
+            protocol,
+            host: host.into(),
+            port,
+            ready_at_unix_seconds,
+            overlay_device_id: Some(overlay_device_id),
+            launch_id: Some(launch_id),
+        };
+        if endpoint.host.parse::<std::net::IpAddr>().is_err() || endpoint.ready_at_unix_seconds <= 0
+        {
+            return Err(WorkerProfileValidationError::InvalidService);
+        }
+        Ok(endpoint)
     }
 }
 
@@ -691,12 +745,159 @@ pub struct ModalWorkerProfile {
     pub region: RegionName,
 }
 
+/// Immutable AWS EC2 launch settings
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsEc2ProviderProfile {
+    /// Exact AWS region for the instance
+    pub region: RegionName,
+    /// Exact subnet in which the instance is launched
+    pub subnet: ProviderResourceId,
+    /// Exact security groups attached to the instance
+    pub security_groups: BTreeSet<ProviderResourceId>,
+    /// Exact EC2 instance type
+    pub instance_type: String,
+    /// Exact AMI identifier
+    pub ami: String,
+    /// Exact IAM instance profile attached to the instance
+    pub instance_profile: ProviderResourceId,
+    /// Optional one-time Spot launch settings
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<AwsSpotConfig>,
+}
+
+/// One-time EC2 Spot launch settings
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsSpotConfig {
+    /// Ordered extra instance-type candidates tried after `instance_type` on a
+    /// definite capacity failure
+    #[serde(default)]
+    pub additional_instance_types: Vec<String>,
+    /// Behavior after every Spot candidate fails on capacity
+    pub fallback: SpotFallback,
+}
+
+/// Behavior after every Spot candidate fails on capacity
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotFallback {
+    /// Do not fall back to on-demand after Spot capacity is exhausted
+    SpotOnly,
+    /// Launch the primary instance type on-demand after Spot capacity is exhausted
+    OnDemand,
+}
+
+impl AwsEc2ProviderProfile {
+    /// Validates the provider-owned launch settings
+    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
+        if self.security_groups.is_empty() || self.security_groups.len() > MAX_SECURITY_GROUPS {
+            return Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "AWS security groups",
+            ));
+        }
+        validate_provider_text(&self.instance_type, "AWS instance type")?;
+        validate_provider_text(&self.ami, "AWS AMI")?;
+        if let Some(spot) = &self.spot {
+            if spot.additional_instance_types.len() > MAX_ADDITIONAL_INSTANCE_TYPES {
+                return Err(WorkerProfileValidationError::InvalidProviderProfile(
+                    "AWS additional instance types",
+                ));
+            }
+            let mut seen = BTreeSet::from([self.instance_type.as_str()]);
+            for instance_type in &spot.additional_instance_types {
+                validate_provider_text(instance_type, "AWS instance type")?;
+                if !seen.insert(instance_type) {
+                    return Err(WorkerProfileValidationError::InvalidProviderProfile(
+                        "AWS instance types",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Immutable DigitalOcean Droplet launch settings
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigitalOceanDropletProviderProfile {
+    /// Exact DigitalOcean region for the Droplet
+    pub region: RegionName,
+    /// Exact VPC in which the Droplet is launched
+    pub vpc: ProviderResourceId,
+    /// Exact firewall attached to the Droplet
+    pub firewall: ProviderResourceId,
+    /// Exact DigitalOcean Droplet size slug
+    pub size: String,
+    /// Exact DigitalOcean image slug or image identifier
+    pub image: String,
+}
+
+impl DigitalOceanDropletProviderProfile {
+    /// Validates the provider-owned launch settings
+    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
+        validate_provider_text(&self.size, "DigitalOcean size")?;
+        validate_provider_text(&self.image, "DigitalOcean image")?;
+        Ok(())
+    }
+}
+
+/// Maximum number of security groups retained in one immutable EC2 profile
+const MAX_SECURITY_GROUPS: usize = 32;
+/// Maximum extra Spot instance-type candidates after the primary type
+const MAX_ADDITIONAL_INSTANCE_TYPES: usize = 7;
+
+fn validate_provider_text(
+    value: &str,
+    field: &'static str,
+) -> Result<(), WorkerProfileValidationError> {
+    if value.is_empty() || value.len() > MAX_NAME_BYTES || value.chars().any(char::is_control) {
+        return Err(WorkerProfileValidationError::InvalidText {
+            field,
+            maximum: MAX_NAME_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Provider settings in an immutable worker profile
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagedProvider {
     /// Modal Sandbox or VM Sandbox
     Modal(ModalWorkerProfile),
+    /// AWS EC2 instance
+    #[serde(rename = "aws_ec2")]
+    AwsEc2(AwsEc2ProviderProfile),
+    /// DigitalOcean Droplet
+    #[serde(rename = "digital_ocean")]
+    DigitalOceanDroplet(DigitalOceanDropletProviderProfile),
+}
+
+impl ManagedProvider {
+    /// Validates provider-specific launch settings
+    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
+        match self {
+            Self::Modal(profile) => {
+                validate_provider_text(&profile.app_name, "provider application name")
+            }
+            Self::AwsEc2(profile) => profile.validate(),
+            Self::DigitalOceanDroplet(profile) => profile.validate(),
+        }
+    }
+
+    /// Constructs an AWS EC2 provider selection
+    #[must_use]
+    pub fn aws_ec2(profile: AwsEc2ProviderProfile) -> Self {
+        Self::AwsEc2(profile)
+    }
+
+    /// Constructs a DigitalOcean provider selection
+    #[must_use]
+    pub fn digital_ocean(profile: DigitalOceanDropletProviderProfile) -> Self {
+        Self::DigitalOceanDroplet(profile)
+    }
 }
 
 /// Immutable administrator-owned worker launch profile
@@ -733,17 +934,14 @@ pub struct WorkerProfile {
 impl WorkerProfile {
     /// Validates profile fields and returns its exact digest
     pub fn validate(&self) -> Result<ProfileDigest, WorkerProfileValidationError> {
-        let app_name = match &self.provider {
-            ManagedProvider::Modal(profile) => &profile.app_name,
-        };
-        if app_name.is_empty()
-            || app_name.len() > MAX_NAME_BYTES
-            || app_name.chars().any(char::is_control)
-        {
-            return Err(WorkerProfileValidationError::InvalidText {
-                field: "provider application name",
-                maximum: MAX_NAME_BYTES,
-            });
+        self.provider.validate()?;
+        match (&self.provider, self.network) {
+            (ManagedProvider::Modal(_), NetworkPolicy::EgressPrivateOverlay)
+            | (
+                ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_),
+                NetworkPolicy::Egress | NetworkPolicy::EgressPrivateIpv6,
+            ) => return Err(WorkerProfileValidationError::InvalidNetworkPolicy),
+            _ => {}
         }
         if self.command.is_empty()
             || self.command.len() > MAX_COMMAND_ARGUMENTS
@@ -818,7 +1016,10 @@ impl ManagedPoolRequest {
             service
                 .validate()
                 .map_err(|_| CapacityError::InvalidService)?;
-            if profile.network != NetworkPolicy::EgressPrivateIpv6 {
+            if !matches!(
+                profile.network,
+                NetworkPolicy::EgressPrivateIpv6 | NetworkPolicy::EgressPrivateOverlay
+            ) {
                 return Err(CapacityError::InvalidService);
             }
         }
@@ -1033,6 +1234,12 @@ pub enum WorkerProfileValidationError {
     /// Managed service or readiness fields are inconsistent
     #[error("managed service readiness contract is invalid")]
     InvalidService,
+    /// Provider-specific launch settings are incomplete or outside their bounds
+    #[error("{0} provider profile is invalid")]
+    InvalidProviderProfile(&'static str),
+    /// The provider cannot enforce the selected network policy
+    #[error("provider network policy is invalid")]
+    InvalidNetworkPolicy,
 }
 
 fn validate_uuid_v7(value: &str, field: &'static str) -> Result<(), WorkerProfileValidationError> {
@@ -1052,13 +1259,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        BootstrapClaims, BootstrapId, BootstrapSigningKey, BootstrapToken, CapacityError,
-        ContainerImage, CpuMillis, LaunchId, ManagedPoolId, ManagedPoolRequest, ManagedProvider,
-        ManagedReusePolicy, ManagedRuntime, MemoryMib, ModalWorkerProfile, NetworkPolicy,
-        PoolCapacity, ProfileDigest, RegionName, WorkerProfile, WorkerProfileId,
-        WorkerTimeoutSeconds,
+        AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId, BootstrapSigningKey,
+        BootstrapToken, CapacityError, ContainerImage, CpuMillis,
+        DigitalOceanDropletProviderProfile, LaunchId, ManagedPoolId, ManagedPoolRequest,
+        ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService,
+        ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib, ModalWorkerProfile,
+        NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest, ProviderResourceId,
+        RegionName, ServicePort, SpotFallback, WorkerProfile, WorkerProfileId,
+        WorkerProfileValidationError, WorkerTimeoutSeconds,
     };
     use crate::{CapabilityDigest, Sha256Digest, WorkQueueId, WorkerId};
+    use serde_json::json;
 
     fn profile(limit: u16) -> WorkerProfile {
         WorkerProfile {
@@ -1113,7 +1324,9 @@ mod tests {
     fn profile_digest_changes_with_launch_policy() {
         let sandbox = profile(4);
         let mut vm = sandbox.clone();
-        let ManagedProvider::Modal(modal) = &mut vm.provider;
+        let ManagedProvider::Modal(modal) = &mut vm.provider else {
+            unreachable!("profile helper always creates a Modal profile");
+        };
         modal.runtime = ManagedRuntime::VmSandbox;
 
         assert_ne!(
@@ -1178,5 +1391,281 @@ mod tests {
         changed[index] = if changed[index] == b'a' { b'b' } else { b'a' };
         let changed = BootstrapToken::parse(String::from_utf8(changed).unwrap()).unwrap();
         assert!(key.verify(&changed).is_err());
+    }
+
+    #[test]
+    fn modal_profile_wire_and_digest_match_the_legacy_golden_values() {
+        let profile = profile(4);
+        let wire = serde_json::to_string(&profile).unwrap();
+
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"profile_id":"modal-cpu","provider":{"provider":"modal","app_name":"cloudeck-workers","runtime":"sandbox","region":"us-east"},"#,
+                r#""image":{"repository":"registry.example/worker","digest":"1111111111111111111111111111111111111111111111111111111111111111"},"#,
+                r#""command":["/usr/local/bin/worker"],"cpu_millis":2000,"memory_mib":4096,"#,
+                r#""timeout_seconds":3600,"network":"egress","registry_auth_secret":null,"#,
+                r#""allowed_secrets":[],"capacity_limit":4,"capability_digest":"0707070707070707070707070707070707070707070707070707070707070707"}"#
+            )
+        );
+        assert_eq!(
+            profile.validate().unwrap().digest().to_string(),
+            "a39d1508708bb62b05b7465963feeafcb274a4b3434489d462d0432c04157ca0"
+        );
+
+        let decoded: WorkerProfile = serde_json::from_str(&wire).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
+    }
+
+    #[test]
+    fn ec2_and_digitalocean_profiles_use_typed_provider_wire_shapes() {
+        let mut ec2 = profile(4);
+        ec2.provider = ManagedProvider::AwsEc2(AwsEc2ProviderProfile {
+            region: RegionName::new("us-east-1").unwrap(),
+            subnet: ProviderResourceId::new("subnet-123").unwrap(),
+            security_groups: ["sg-123", "sg-456"]
+                .into_iter()
+                .map(|value| ProviderResourceId::new(value).unwrap())
+                .collect(),
+            instance_type: "t3.medium".to_owned(),
+            ami: "ami-123".to_owned(),
+            instance_profile: ProviderResourceId::new("cloudeck-workers").unwrap(),
+            spot: None,
+        });
+        ec2.network = NetworkPolicy::EgressPrivateOverlay;
+        assert!(ec2.validate().is_ok());
+        let mut wrong_network = ec2.clone();
+        wrong_network.network = NetworkPolicy::EgressPrivateIpv6;
+        assert!(matches!(
+            wrong_network.validate(),
+            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
+        ));
+        wrong_network.network = NetworkPolicy::Egress;
+        assert!(matches!(
+            wrong_network.validate(),
+            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
+        ));
+        assert_eq!(
+            serde_json::to_value(ec2.network).unwrap(),
+            json!("egress_private_overlay")
+        );
+        assert_eq!(
+            serde_json::to_value(&ec2.provider).unwrap(),
+            json!({
+                "provider": "aws_ec2",
+                "region": "us-east-1",
+                "subnet": "subnet-123",
+                "security_groups": ["sg-123", "sg-456"],
+                "instance_type": "t3.medium",
+                "ami": "ami-123",
+                "instance_profile": "cloudeck-workers"
+            })
+        );
+
+        let mut duplicate_free = ec2.clone();
+        let ManagedProvider::AwsEc2(ec2_profile) = &mut duplicate_free.provider else {
+            unreachable!("profile helper was changed unexpectedly");
+        };
+        ec2_profile.security_groups.clear();
+        assert!(matches!(
+            duplicate_free.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "AWS security groups"
+            ))
+        ));
+
+        let mut digitalocean = profile(4);
+        digitalocean.provider =
+            ManagedProvider::DigitalOceanDroplet(DigitalOceanDropletProviderProfile {
+                region: RegionName::new("nyc3").unwrap(),
+                vpc: ProviderResourceId::new("vpc-123").unwrap(),
+                firewall: ProviderResourceId::new("firewall-123").unwrap(),
+                size: "c-4".to_owned(),
+                image: "ubuntu-24-04-x64".to_owned(),
+            });
+        digitalocean.network = NetworkPolicy::EgressPrivateOverlay;
+        assert!(digitalocean.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(&digitalocean.provider).unwrap(),
+            json!({
+                "provider": "digital_ocean",
+                "region": "nyc3",
+                "vpc": "vpc-123",
+                "firewall": "firewall-123",
+                "size": "c-4",
+                "image": "ubuntu-24-04-x64"
+            })
+        );
+    }
+
+    fn ec2_profile() -> WorkerProfile {
+        let mut ec2 = profile(4);
+        ec2.provider = ManagedProvider::AwsEc2(AwsEc2ProviderProfile {
+            region: RegionName::new("us-east-1").unwrap(),
+            subnet: ProviderResourceId::new("subnet-123").unwrap(),
+            security_groups: ["sg-123"]
+                .into_iter()
+                .map(|value| ProviderResourceId::new(value).unwrap())
+                .collect(),
+            instance_type: "t3.medium".to_owned(),
+            ami: "ami-123".to_owned(),
+            instance_profile: ProviderResourceId::new("cloudeck-workers").unwrap(),
+            spot: None,
+        });
+        ec2.network = NetworkPolicy::EgressPrivateOverlay;
+        ec2
+    }
+
+    #[test]
+    fn spot_less_ec2_profiles_omit_the_spot_key_and_keep_their_digest() {
+        let ec2 = ec2_profile();
+        let wire = serde_json::to_value(&ec2).unwrap();
+        assert!(wire["provider"].get("spot").is_none());
+        let decoded: WorkerProfile = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.provider, ec2.provider);
+        assert_eq!(
+            ProfileDigest::for_profile(&ec2).unwrap(),
+            ProfileDigest::for_profile(&decoded).unwrap()
+        );
+
+        let mut with_spot = ec2.clone();
+        let ManagedProvider::AwsEc2(profile) = &mut with_spot.provider else {
+            unreachable!("helper always creates an EC2 profile");
+        };
+        profile.spot = Some(AwsSpotConfig {
+            additional_instance_types: vec!["c7g.xlarge".to_owned()],
+            fallback: SpotFallback::OnDemand,
+        });
+        assert_ne!(
+            ProfileDigest::for_profile(&ec2).unwrap(),
+            ProfileDigest::for_profile(&with_spot).unwrap()
+        );
+    }
+
+    fn set_spot(profile: &mut WorkerProfile, spot: AwsSpotConfig) {
+        let ManagedProvider::AwsEc2(ec2) = &mut profile.provider else {
+            unreachable!("helper always creates an EC2 profile");
+        };
+        ec2.spot = Some(spot);
+    }
+
+    #[test]
+    fn spot_candidate_lists_reject_duplicates_and_overlong_entries() {
+        let mut ec2 = ec2_profile();
+        set_spot(
+            &mut ec2,
+            AwsSpotConfig {
+                additional_instance_types: vec!["t3.medium".to_owned()],
+                fallback: SpotFallback::SpotOnly,
+            },
+        );
+        assert!(matches!(
+            ec2.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "AWS instance types"
+            ))
+        ));
+
+        set_spot(
+            &mut ec2,
+            AwsSpotConfig {
+                additional_instance_types: vec!["m7i.large".to_owned(), "m7i.large".to_owned()],
+                fallback: SpotFallback::SpotOnly,
+            },
+        );
+        assert!(matches!(
+            ec2.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "AWS instance types"
+            ))
+        ));
+
+        set_spot(
+            &mut ec2,
+            AwsSpotConfig {
+                additional_instance_types: (0..8)
+                    .map(|index| format!("m7i.{index}xlarge"))
+                    .collect(),
+                fallback: SpotFallback::OnDemand,
+            },
+        );
+        assert!(matches!(
+            ec2.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "AWS additional instance types"
+            ))
+        ));
+
+        set_spot(
+            &mut ec2,
+            AwsSpotConfig {
+                additional_instance_types: vec!["m7i.large".to_owned()],
+                fallback: SpotFallback::OnDemand,
+            },
+        );
+        assert!(ec2.validate().is_ok());
+    }
+
+    #[test]
+    fn service_endpoints_keep_legacy_wire_and_bind_overlay_launches() {
+        let service = ManagedService {
+            protocol: ManagedServiceProtocol::Http,
+            port: ServicePort::new(8080).unwrap(),
+            readiness: ManagedReadiness::Http {
+                path: "/ready".to_owned(),
+                expected_status: 200,
+                deadline_seconds: 60,
+            },
+        };
+        let legacy_wire = json!({
+            "protocol": "http",
+            "host": "fd00::5",
+            "port": 8080,
+            "ready_at_unix_seconds": 1786406400
+        });
+        let legacy: ManagedServiceEndpoint = serde_json::from_value(legacy_wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_wire);
+        assert!(legacy.validate_for(&service).is_ok());
+
+        let launch_id = "01912345-6789-7abc-8def-0123456789ab"
+            .parse::<LaunchId>()
+            .unwrap();
+        let endpoint = ManagedServiceEndpoint::with_overlay_binding(
+            ManagedServiceProtocol::Tcp,
+            "192.0.2.44",
+            ServicePort::new(9000).unwrap(),
+            1786406400,
+            OverlayDeviceId::new("device-123").unwrap(),
+            launch_id.clone(),
+        )
+        .unwrap();
+        let tcp_service = ManagedService {
+            protocol: ManagedServiceProtocol::Tcp,
+            port: ServicePort::new(9000).unwrap(),
+            readiness: ManagedReadiness::Tcp {
+                deadline_seconds: 60,
+            },
+        };
+        assert!(
+            endpoint
+                .validate_for_launch(&tcp_service, &launch_id)
+                .is_ok()
+        );
+        assert!(
+            endpoint
+                .validate_for_launch(&tcp_service, &LaunchId::new())
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(endpoint).unwrap(),
+            json!({
+                "protocol": "tcp",
+                "host": "192.0.2.44",
+                "port": 9000,
+                "ready_at_unix_seconds": 1786406400,
+                "overlay_device_id": "device-123",
+                "launch_id": launch_id
+            })
+        );
     }
 }

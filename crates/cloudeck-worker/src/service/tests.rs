@@ -1223,6 +1223,7 @@ fn the_last_permitted_attempt_ends_the_unit() {
 
 #[test]
 fn an_expired_lease_returns_its_unit_to_pending_within_the_attempt_budget() {
+    // default queue policy is max_attempts = 3, so the first expiry requeues
     let mut harness = Harness::new(1);
     let assignment = harness.claim("worker-a", 1).unwrap();
 

@@ -9,10 +9,10 @@
 use cloudeck_core::{
     BootstrapClaims, BootstrapId, BootstrapSigningKey, EnsureWorkerRequest, EnsureWorkerResponse,
     InspectWorkerRequest, InspectWorkerResponse, LaunchId, ManagedPoolRequest, ManagedPoolStatus,
-    ManagedReusePolicy, ManagedWorker, ManagedWorkerFailure, ManagedWorkerLifecycle,
-    OperatorStatus, ProveAbsenceRequest, ProveAbsenceResponse, ProviderWorkerState,
-    ProviderWorkerTarget, Sha256Digest, TerminateWorkerRequest, TerminateWorkerResponse, WorkerId,
-    WorkerProfile,
+    ManagedProvider, ManagedReusePolicy, ManagedWorker, ManagedWorkerFailure,
+    ManagedWorkerLifecycle, OperatorStatus, ProveAbsenceRequest, ProveAbsenceResponse,
+    ProviderWorkerState, ProviderWorkerTarget, Sha256Digest, TerminateWorkerRequest,
+    TerminateWorkerResponse, WorkerId, WorkerInterruption, WorkerProfile,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
@@ -34,6 +34,8 @@ use crate::{
 pub(crate) const POOL_NAMESPACE_BINDING: &str = "MANAGED_POOLS";
 const MODAL_PROVIDER_URL_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_URL";
 const MODAL_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_TOKEN";
+const VM_PROVIDER_URL_BINDING: &str = "CLOUDECK_VM_PROVIDER_URL";
+const VM_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VM_PROVIDER_TOKEN";
 const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
 const RECONCILE_SECONDS: i64 = 15;
 const BOOTSTRAP_LIFETIME_SECONDS: i64 = 10 * 60;
@@ -49,6 +51,68 @@ enum ReconcileError {
 impl From<worker::Error> for ReconcileError {
     fn from(error: worker::Error) -> Self {
         Self::Infrastructure(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderAdapter {
+    Modal,
+    Vm,
+}
+
+impl ProviderAdapter {
+    fn for_profile(profile: &WorkerProfile) -> Self {
+        match &profile.provider {
+            ManagedProvider::Modal(_) => Self::Modal,
+            ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => Self::Vm,
+        }
+    }
+
+    const fn bindings(self) -> ProviderBindings {
+        match self {
+            Self::Modal => ProviderBindings {
+                url: MODAL_PROVIDER_URL_BINDING,
+                token: MODAL_PROVIDER_TOKEN_BINDING,
+            },
+            Self::Vm => ProviderBindings {
+                url: VM_PROVIDER_URL_BINDING,
+                token: VM_PROVIDER_TOKEN_BINDING,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProviderBindings {
+    url: &'static str,
+    token: &'static str,
+}
+
+struct ProviderCredentials {
+    base_url: String,
+    token: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum ProviderBindingError {
+    #[error("{0} is not configured")]
+    Missing(&'static str),
+    #[error("{0} is not valid HTTPS")]
+    InvalidUrl(&'static str),
+}
+
+impl ProviderCredentials {
+    fn from_values(
+        bindings: ProviderBindings,
+        base_url: Option<String>,
+        token: Option<String>,
+    ) -> std::result::Result<Self, ProviderBindingError> {
+        let token = token.ok_or(ProviderBindingError::Missing(bindings.token))?;
+        let base_url = base_url.ok_or(ProviderBindingError::Missing(bindings.url))?;
+        if !base_url.starts_with("https://") || base_url.len() > 2000 {
+            return Err(ProviderBindingError::InvalidUrl(bindings.url));
+        }
+        Ok(Self { base_url, token })
     }
 }
 
@@ -70,6 +134,8 @@ struct PoolRow {
     updated_at_unix_seconds: i64,
     next_slot: u16,
     retired_worker_count: u64,
+    #[serde(default)]
+    interrupted_worker_count: u64,
     retired_absence_digest: Option<Sha256Digest>,
 }
 
@@ -153,6 +219,7 @@ impl ManagedWorkerPoolDurableObject {
                 updated_at_unix_seconds: now,
                 next_slot: 0,
                 retired_worker_count: 0,
+                interrupted_worker_count: 0,
                 retired_absence_digest: None,
             },
         )?;
@@ -195,6 +262,7 @@ impl ManagedWorkerPoolDurableObject {
             draining: pool.draining,
             workers: workers.into_iter().map(|(_, row)| row.worker).collect(),
             retired_worker_count: pool.retired_worker_count,
+            interrupted_worker_count: pool.interrupted_worker_count,
             retired_absence_digest: pool.retired_absence_digest,
             exact_absence_proved,
         })
@@ -242,8 +310,11 @@ impl ManagedWorkerPoolDurableObject {
         };
         pool.updated_at_unix_seconds = unix_seconds();
         save_pool(&sql, &pool)?;
-        match self.reconcile_worker(&pool, &mut row).await {
-            Ok(()) => save_worker(&sql, slot, &row),
+        match self.reconcile_worker(&mut pool, &mut row).await {
+            Ok(()) => {
+                save_pool(&sql, &pool)?;
+                save_worker(&sql, slot, &row)
+            }
             Err(ReconcileError::Infrastructure(error)) => Err(error),
             Err(ReconcileError::Provider(failure)) => {
                 let provider_resource_id = provider_resource_id(&row.worker.lifecycle);
@@ -263,9 +334,9 @@ impl ManagedWorkerPoolDurableObject {
                 if !failure.retryable {
                     pool.draining = true;
                     pool.updated_at_unix_seconds = unix_seconds();
-                    save_pool(&sql, &pool)?;
                     self.mark_all_draining(&sql)?;
                 }
+                save_pool(&sql, &pool)?;
                 save_worker(&sql, slot, &row)
             }
         }
@@ -273,7 +344,7 @@ impl ManagedWorkerPoolDurableObject {
 
     async fn reconcile_worker(
         &self,
-        pool: &PoolRow,
+        pool: &mut PoolRow,
         row: &mut PoolWorkerRow,
     ) -> ReconcileResult<()> {
         match &row.worker.lifecycle {
@@ -291,6 +362,7 @@ impl ManagedWorkerPoolDurableObject {
             } if pool.draining => {
                 let observation = self
                     .provider_call::<_, InspectWorkerResponse>(
+                        &pool.initialization.profile,
                         "/v1/inspect_worker",
                         &InspectWorkerRequest {
                             target: ProviderWorkerTarget {
@@ -335,6 +407,7 @@ impl ManagedWorkerPoolDurableObject {
                 }
                 let observation = self
                     .provider_call::<_, InspectWorkerResponse>(
+                        &pool.initialization.profile,
                         "/v1/inspect_worker",
                         &InspectWorkerRequest {
                             target: ProviderWorkerTarget {
@@ -346,6 +419,7 @@ impl ManagedWorkerPoolDurableObject {
                         },
                     )
                     .await?;
+                record_interruption(pool, row, &observation);
                 let status = self.managed_worker_queue_status(row).await?;
                 if observation.state != ProviderWorkerState::Active
                     || row
@@ -371,6 +445,7 @@ impl ManagedWorkerPoolDurableObject {
                 let provider_resource_id = provider_resource_id.clone();
                 let observation = self
                     .provider_call::<_, InspectWorkerResponse>(
+                        &pool.initialization.profile,
                         "/v1/inspect_worker",
                         &InspectWorkerRequest {
                             target: ProviderWorkerTarget {
@@ -382,6 +457,7 @@ impl ManagedWorkerPoolDurableObject {
                         },
                     )
                     .await?;
+                record_interruption(pool, row, &observation);
                 let status = self.managed_worker_queue_status(row).await?;
                 let service_ready = accept_service_endpoint(pool, row, &observation)?;
                 if pool.draining
@@ -407,6 +483,7 @@ impl ManagedWorkerPoolDurableObject {
             } => {
                 let provider_resource_id = provider_resource_id.clone();
                 self.provider_call::<_, TerminateWorkerResponse>(
+                    &pool.initialization.profile,
                     "/v1/terminate_worker",
                     &TerminateWorkerRequest {
                         provider_resource_id: provider_resource_id.clone(),
@@ -415,6 +492,7 @@ impl ManagedWorkerPoolDurableObject {
                 .await?;
                 let absence = self
                     .provider_call::<_, ProveAbsenceResponse>(
+                        &pool.initialization.profile,
                         "/v1/prove_absence",
                         &ProveAbsenceRequest {
                             target: ProviderWorkerTarget {
@@ -482,6 +560,7 @@ impl ManagedWorkerPoolDurableObject {
             .map_err(|error| worker::Error::RustError(error.to_string()))?;
         let response = self
             .provider_call::<_, EnsureWorkerResponse>(
+                &pool.initialization.profile,
                 "/v1/ensure_worker",
                 &EnsureWorkerRequest {
                     pool: pool.initialization.pool.clone(),
@@ -511,6 +590,7 @@ impl ManagedWorkerPoolDurableObject {
     ) -> ReconcileResult<()> {
         let absence = self
             .provider_call::<_, ProveAbsenceResponse>(
+                &pool.initialization.profile,
                 "/v1/prove_absence",
                 &ProveAbsenceRequest {
                     target: ProviderWorkerTarget {
@@ -638,35 +718,29 @@ impl ManagedWorkerPoolDurableObject {
 
     async fn provider_call<T: Serialize, R: DeserializeOwned>(
         &self,
+        profile: &WorkerProfile,
         path: &str,
         request: &T,
     ) -> ReconcileResult<R> {
         let body = serde_json::to_string(request)
             .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let bindings = ProviderAdapter::for_profile(profile).bindings();
+        let token = self.env.secret(bindings.token)?.to_string();
+        let base_url = self
+            .env
+            .var(bindings.url)
+            .or_else(|_| self.env.secret(bindings.url))
+            .map(|value| value.to_string())?;
+        let credentials = ProviderCredentials::from_values(bindings, Some(base_url), Some(token))
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
         let headers = Headers::new();
         headers.set("content-type", "application/json")?;
-        let token = self.env.secret(MODAL_PROVIDER_TOKEN_BINDING)?.to_string();
-        headers.set("authorization", &format!("Bearer {token}"))?;
+        headers.set("authorization", &format!("Bearer {}", credentials.token))?;
         let mut init = RequestInit::new();
         init.with_method(Method::Post)
             .with_headers(headers)
             .with_body(Some(JsValue::from_str(&body)));
-        let base_url = self
-            .env
-            .var(MODAL_PROVIDER_URL_BINDING)
-            .map(|value| value.to_string())
-            .or_else(|_| {
-                self.env
-                    .secret(MODAL_PROVIDER_URL_BINDING)
-                    .map(|value| value.to_string())
-            })?;
-        let base_url = base_url.trim_end_matches('/');
-        if !base_url.starts_with("https://") || base_url.len() > 2000 {
-            return Err(worker::Error::RustError(
-                "managed provider URL is not valid HTTPS".to_owned(),
-            )
-            .into());
-        }
+        let base_url = credentials.base_url.trim_end_matches('/');
         let request = Request::new_with_init(&format!("{base_url}{path}"), &init)?;
         let mut response = Fetch::Request(request).send().await.map_err(|_| {
             ReconcileError::Provider(managed_failure(
@@ -799,9 +873,24 @@ fn accept_service_endpoint(
     let Some(endpoint) = &observation.service_endpoint else {
         return Ok(false);
     };
-    endpoint
-        .validate_for(service)
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    match &pool.initialization.profile.provider {
+        ManagedProvider::Modal(_) => {
+            endpoint
+                .validate_for(service)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+            if endpoint.host.parse::<std::net::Ipv6Addr>().is_err()
+                || endpoint.overlay_device_id.is_some()
+                || endpoint.launch_id.is_some()
+            {
+                return Err(worker::Error::RustError(
+                    "Modal returned an invalid private IPv6 service endpoint".to_owned(),
+                ));
+            }
+        }
+        ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => endpoint
+            .validate_for_launch(service, &row.worker.launch_id)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?,
+    }
     if row
         .worker
         .service_endpoint
@@ -828,6 +917,40 @@ fn readiness_deadline_exceeded(pool: &PoolRow, row: &PoolWorkerRow, now: i64) ->
 
 const fn readiness_expired(started_at: i64, deadline_seconds: u32, now: i64) -> bool {
     now >= started_at.saturating_add(deadline_seconds as i64)
+}
+
+fn interruption_failure(observation: &InspectWorkerResponse) -> Option<ManagedWorkerFailure> {
+    match observation.interruption {
+        Some(WorkerInterruption::CapacityReclaimed)
+            if observation.state != ProviderWorkerState::Active =>
+        {
+            Some(managed_failure(
+                "worker_interrupted",
+                "provider reclaimed worker capacity",
+                true,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn record_interruption(
+    pool: &mut PoolRow,
+    row: &mut PoolWorkerRow,
+    observation: &InspectWorkerResponse,
+) {
+    let Some(failure) = interruption_failure(observation) else {
+        return;
+    };
+    let already_recorded = row
+        .worker
+        .last_failure
+        .as_ref()
+        .is_some_and(|current| current.code == "worker_interrupted");
+    if !already_recorded {
+        pool.interrupted_worker_count = pool.interrupted_worker_count.saturating_add(1);
+    }
+    row.worker.last_failure = Some(failure);
 }
 
 fn managed_failure(code: &str, message: &str, retryable: bool) -> ManagedWorkerFailure {
@@ -1057,11 +1180,76 @@ struct SlotDto {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use cloudeck_core::{
-        LaunchId, ManagedWorker, ManagedWorkerLifecycle, ProviderResourceId, WorkerId,
+        AwsEc2ProviderProfile, CapabilityDigest, ContainerImage, CpuMillis,
+        DigitalOceanDropletProviderProfile, InspectWorkerResponse, LaunchId, ManagedPoolId,
+        ManagedPoolRequest, ManagedProvider, ManagedReusePolicy, ManagedRuntime, ManagedWorker,
+        ManagedWorkerLifecycle, MemoryMib, NetworkPolicy, PoolCapacity, ProfileDigest,
+        ProviderResourceId, ProviderWorkerState, RegionName, Sha256Digest, WorkQueueId, WorkerId,
+        WorkerInterruption, WorkerProfile, WorkerProfileId, WorkerTimeoutSeconds,
     };
 
-    use super::{PoolWorkerRow, provider_http_failure, readiness_expired, select_worker};
+    use super::{
+        MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING, ManagedPoolInitializationRequest,
+        PoolRow, PoolWorkerRow, ProviderAdapter, ProviderBindingError, ProviderBindings,
+        ProviderCredentials, VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING,
+        interruption_failure, provider_http_failure, readiness_expired, select_worker,
+    };
+
+    fn profile(provider: ManagedProvider) -> WorkerProfile {
+        WorkerProfile {
+            profile_id: WorkerProfileId::new("modal-cpu").unwrap(),
+            provider,
+            image: ContainerImage::new(
+                "registry.example/worker",
+                "1".repeat(64).parse::<Sha256Digest>().unwrap(),
+            )
+            .unwrap(),
+            command: vec!["/usr/local/bin/worker".to_owned()],
+            cpu_millis: CpuMillis::new(2_000).unwrap(),
+            memory_mib: MemoryMib::new(4096).unwrap(),
+            timeout_seconds: WorkerTimeoutSeconds::new(3600).unwrap(),
+            network: NetworkPolicy::Egress,
+            registry_auth_secret: None,
+            allowed_secrets: BTreeSet::new(),
+            capacity_limit: PoolCapacity::new(4).unwrap(),
+            capability_digest: CapabilityDigest::from_sha256([7; 32]),
+        }
+    }
+
+    fn modal_profile() -> WorkerProfile {
+        profile(ManagedProvider::Modal(cloudeck_core::ModalWorkerProfile {
+            app_name: "cloudeck-workers".to_owned(),
+            runtime: ManagedRuntime::Sandbox,
+            region: RegionName::new("us-east").unwrap(),
+        }))
+    }
+
+    fn aws_profile() -> WorkerProfile {
+        profile(ManagedProvider::aws_ec2(AwsEc2ProviderProfile {
+            region: RegionName::new("us-east-1").unwrap(),
+            subnet: ProviderResourceId::new("subnet-1").unwrap(),
+            security_groups: BTreeSet::from([ProviderResourceId::new("sg-1").unwrap()]),
+            instance_type: "t3.small".to_owned(),
+            ami: "ami-1".to_owned(),
+            instance_profile: ProviderResourceId::new("profile-1").unwrap(),
+            spot: None,
+        }))
+    }
+
+    fn digitalocean_profile() -> WorkerProfile {
+        profile(ManagedProvider::digital_ocean(
+            DigitalOceanDropletProviderProfile {
+                region: RegionName::new("nyc1").unwrap(),
+                vpc: ProviderResourceId::new("vpc-1").unwrap(),
+                firewall: ProviderResourceId::new("firewall-1").unwrap(),
+                size: "s-1vcpu-1gb".to_owned(),
+                image: "ubuntu-24-04".to_owned(),
+            },
+        ))
+    }
 
     fn worker(slot: u16, lifecycle: ManagedWorkerLifecycle) -> (u16, PoolWorkerRow) {
         (
@@ -1119,5 +1307,111 @@ mod tests {
         assert!(provider_http_failure(429).retryable);
         assert!(!provider_http_failure(409).retryable);
         assert!(!provider_http_failure(401).retryable);
+    }
+
+    #[test]
+    fn modal_profiles_keep_the_existing_provider_bindings() {
+        let adapter = ProviderAdapter::for_profile(&modal_profile());
+
+        assert_eq!(adapter, ProviderAdapter::Modal);
+        assert_eq!(
+            adapter.bindings(),
+            ProviderBindings {
+                url: MODAL_PROVIDER_URL_BINDING,
+                token: MODAL_PROVIDER_TOKEN_BINDING,
+            }
+        );
+    }
+
+    #[test]
+    fn vm_adapter_uses_one_binding_pair_for_vm_providers() {
+        assert_eq!(
+            ProviderAdapter::Vm.bindings(),
+            ProviderBindings {
+                url: VM_PROVIDER_URL_BINDING,
+                token: VM_PROVIDER_TOKEN_BINDING,
+            }
+        );
+    }
+
+    #[test]
+    fn aws_and_digitalocean_profiles_route_to_the_shared_vm_adapter() {
+        assert_eq!(
+            ProviderAdapter::for_profile(&aws_profile()),
+            ProviderAdapter::Vm
+        );
+        assert_eq!(
+            ProviderAdapter::for_profile(&digitalocean_profile()),
+            ProviderAdapter::Vm
+        );
+    }
+
+    #[test]
+    fn provider_credentials_require_the_selected_bindings() {
+        let bindings = ProviderAdapter::Vm.bindings();
+
+        assert!(matches!(
+            ProviderCredentials::from_values(bindings, None, Some("token".to_owned())),
+            Err(ProviderBindingError::Missing(binding)) if binding == bindings.url
+        ));
+        assert!(matches!(
+            ProviderCredentials::from_values(bindings, Some("https://vm.example".to_owned()), None,),
+            Err(ProviderBindingError::Missing(binding)) if binding == bindings.token
+        ));
+    }
+
+    fn inspect(state: ProviderWorkerState, interrupted: bool) -> InspectWorkerResponse {
+        InspectWorkerResponse {
+            provider_resource_id: None,
+            state,
+            exit_code: None,
+            service_endpoint: None,
+            interruption: interrupted.then_some(WorkerInterruption::CapacityReclaimed),
+        }
+    }
+
+    #[test]
+    fn interruption_failure_classifies_reclaimed_absent_workers() {
+        let failure = interruption_failure(&inspect(ProviderWorkerState::Absent, true)).unwrap();
+        assert_eq!(failure.code, "worker_interrupted");
+        assert!(failure.retryable);
+        assert!(interruption_failure(&inspect(ProviderWorkerState::Active, true)).is_none());
+        assert!(interruption_failure(&inspect(ProviderWorkerState::Absent, false)).is_none());
+    }
+
+    #[test]
+    fn stored_pool_rows_without_the_interruption_counter_decode() {
+        let profile = aws_profile();
+        let row = PoolRow {
+            initialization: ManagedPoolInitializationRequest {
+                pool: ManagedPoolRequest {
+                    pool_id: ManagedPoolId::new(),
+                    queue_id: "01912345-6789-7abc-8def-0123456789ab"
+                        .parse::<WorkQueueId>()
+                        .unwrap(),
+                    profile_id: profile.profile_id.clone(),
+                    profile_digest: ProfileDigest::for_profile(&profile).unwrap(),
+                    capacity: PoolCapacity::new(1).unwrap(),
+                    reuse: ManagedReusePolicy::QueueLifetime,
+                    service: None,
+                },
+                profile,
+                bootstrap_url: "https://example.test/v1/work/bootstrap".to_owned(),
+            },
+            draining: false,
+            created_at_unix_seconds: 1,
+            updated_at_unix_seconds: 1,
+            next_slot: 0,
+            retired_worker_count: 0,
+            interrupted_worker_count: 4,
+            retired_absence_digest: None,
+        };
+        let mut value = serde_json::to_value(&row).unwrap();
+        value
+            .as_object_mut()
+            .expect("pool row serializes as an object")
+            .remove("interrupted_worker_count");
+        let decoded: PoolRow = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.interrupted_worker_count, 0);
     }
 }

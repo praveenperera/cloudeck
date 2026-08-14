@@ -81,6 +81,17 @@ pub struct InspectWorkerResponse {
     pub exit_code: Option<i32>,
     /// Provider-private endpoint after semantic readiness
     pub service_endpoint: Option<ManagedServiceEndpoint>,
+    /// Provider-attributed interruption cause when the exact resource is absent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<WorkerInterruption>,
+}
+
+/// Provider-attributed reason the exact worker resource is absent
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerInterruption {
+    /// Provider reclaimed capacity (EC2 Spot interruption)
+    CapacityReclaimed,
 }
 
 /// Input for the idempotent `terminate_worker` provider operation
@@ -117,4 +128,24 @@ pub struct ProveAbsenceRequest {
 pub struct ProveAbsenceResponse {
     /// Exact provider absence evidence
     pub proof: AbsenceProof,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InspectWorkerResponse, ProviderWorkerState};
+
+    #[test]
+    fn legacy_inspect_worker_json_decodes_without_an_interruption_field() {
+        let response: InspectWorkerResponse = serde_json::from_value(serde_json::json!({
+            "provider_resource_id": null,
+            "state": "absent",
+            "exit_code": null,
+            "service_endpoint": null
+        }))
+        .unwrap();
+        assert_eq!(response.state, ProviderWorkerState::Absent);
+        assert_eq!(response.interruption, None);
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert!(encoded.get("interruption").is_none());
+    }
 }

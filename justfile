@@ -10,6 +10,9 @@ test:
 modal-test:
     cd providers/modal && uv run --group dev pytest
 
+vm-test:
+    cargo test -p cloudeck-vm-provider --all-targets
+
 wasm:
     worker-build crates/cloudeck-worker --release --out-dir ../../build
 
@@ -31,7 +34,7 @@ dashboard:
 dashboard-deploy:
     pnpm --dir dashboard deploy
 
-check: fmt clippy test modal-test wasm dashboard-check
+check: fmt clippy test modal-test vm-test wasm dashboard-check
 
 dev:
     npx wrangler@4.120.1 dev

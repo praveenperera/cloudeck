@@ -32,8 +32,8 @@ capacity must not exceed the administrator-owned profile limit.
 ## Ownership
 
 The queue Durable Object owns units, leases, retries, worker capability admission, and results. A
-separate pool Durable Object owns provider worker lifecycle. The Modal adapter has only these four
-operations:
+separate pool Durable Object owns provider worker lifecycle. Each managed-provider adapter has only
+these four operations:
 
 1. `ensure_worker`
 2. `inspect_worker`
@@ -64,14 +64,20 @@ The Modal adapter uses a deterministic Sandbox name from the launch UUID. If cre
 uncertain result, the adapter looks up only that name. It does not submit another Sandbox while the
 first submission is uncertain.
 
+The VM adapter uses the launch UUID as the EC2 client token and as part of the exact DigitalOcean
+name and tags. It records each accepted provider resource and each exact per-run Tailscale device.
+Termination deletes only that resource and device. Absence proof checks both identities.
+
 ## Configure managed pools
 
-CloudDeck needs three additional deployment bindings:
+CloudDeck needs the bootstrap and public URL bindings plus the bindings for each enabled adapter:
 
 ```sh
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_BOOTSTRAP_SIGNING_KEY
 npx wrangler secret put CLOUDECK_MODAL_PROVIDER_URL
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_MODAL_PROVIDER_TOKEN
+npx wrangler secret put CLOUDECK_VM_PROVIDER_URL
+openssl rand -hex 32 | npx wrangler secret put CLOUDECK_VM_PROVIDER_TOKEN
 npx wrangler secret put CLOUDECK_PUBLIC_URL
 ```
 
@@ -90,6 +96,13 @@ modal deploy -m 'cloudeck_modal_provider.deploy::APP'
 
 The adapter uses Modal V2 Sandboxes so that exact named recovery and private IPv6 use the same
 provider identity. The profile selects `sandbox` or `vm_sandbox`.
+
+The VM adapter is in `providers/vm`. Its README lists the AWS, DigitalOcean, Tailscale, image, and
+secret requirements. The adapter host must be a stable tailnet member because it performs one
+bounded readiness probe through the private overlay. Per-run devices use the
+`tag:cloudeck-managed` tag. The adapter requests ephemeral, non-reusable keys, logs out after the
+worker exits, deletes the exact recorded device during termination, and proves that its exact
+hostname and tag are absent before CloudDeck accepts teardown.
 
 ## Create an immutable profile
 
@@ -211,9 +224,11 @@ then start a client pool. The pool request owns the transport and readiness dead
 ```
 
 TCP services use `"protocol": "tcp"` and a readiness object with `"kind": "tcp"` and
-`"deadline_seconds"`. A service profile must use `egress_private_ipv6`. CloudDeck returns only a
-canonical private IPv6 endpoint after the provider probe and the requested semantic check pass.
-The endpoint is immutable for that worker launch.
+`"deadline_seconds"`. A Modal service profile uses `egress_private_ipv6`; CloudDeck accepts only a
+canonical private IPv6 endpoint from that adapter. An AWS or DigitalOcean VM service profile uses
+`egress_private_overlay`; CloudDeck accepts only an IP endpoint that also contains the exact
+Tailscale device ID and launch ID. CloudDeck publishes an endpoint only after the provider probe
+and the requested semantic check pass. The endpoint is immutable for that worker launch.
 
 Managed pools do not define application barriers. The application owns facts such as server
 initialization, client release, measurement start, drain completion, and result acceptance.
