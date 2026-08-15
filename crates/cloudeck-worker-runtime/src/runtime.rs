@@ -13,12 +13,18 @@ use cloudeck_core::{
     HeartbeatRequest, MutationId, QueueState, QueueSummaryRequest, RegisterWorkerRequest,
     RenewLeaseRequest, WorkAssignment, WorkFailureCategory, WorkFailureReason,
     WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolValueError, WorkQueueId,
-    WorkResultBody, WorkerId,
+    WorkResultBody, WorkerId, WorkerLogStream,
 };
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
 
-use crate::handler::{Cancellation, WorkloadHandler, lease_channels};
+use crate::{
+    handler::{Cancellation, WorkloadHandler, lease_channels},
+    observe::{LogSink, ObservabilitySettings, spawn_observability},
+};
+
+const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Timing and local-failure policy for one worker loop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +33,17 @@ pub struct WorkRuntimeConfig {
     lease_safety_margin: Duration,
     idle_poll_interval: Duration,
     max_consecutive_local_failures: NonZeroU8,
+    telemetry_interval: Duration,
+    log_flush_interval: Duration,
+    observability: bool,
 }
 
 impl WorkRuntimeConfig {
     /// Constructs a worker-loop policy using explicit durations
+    ///
+    /// Observability defaults to on with a five-second telemetry cadence and a
+    /// two-second log-flush cadence. Use [`Self::with_observability`] to change
+    /// those or to disable the background observability task.
     pub fn new(
         renew_interval: Duration,
         lease_safety_margin: Duration,
@@ -56,7 +69,47 @@ impl WorkRuntimeConfig {
             lease_safety_margin,
             idle_poll_interval,
             max_consecutive_local_failures,
+            telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
+            log_flush_interval: DEFAULT_LOG_FLUSH_INTERVAL,
+            observability: true,
         })
+    }
+
+    /// Overrides the observability cadence or disables the observability task
+    pub fn with_observability(
+        mut self,
+        observability: bool,
+        telemetry_interval: Duration,
+        log_flush_interval: Duration,
+    ) -> Result<Self, WorkRuntimeConfigError> {
+        if telemetry_interval.is_zero() {
+            return Err(WorkRuntimeConfigError::ZeroTelemetryInterval);
+        }
+        if log_flush_interval.is_zero() {
+            return Err(WorkRuntimeConfigError::ZeroLogFlushInterval);
+        }
+        self.observability = observability;
+        self.telemetry_interval = telemetry_interval;
+        self.log_flush_interval = log_flush_interval;
+        Ok(self)
+    }
+
+    /// Returns whether the background observability task runs
+    #[must_use]
+    pub const fn observability(self) -> bool {
+        self.observability
+    }
+
+    /// Returns the interval between GPU telemetry samples
+    #[must_use]
+    pub const fn telemetry_interval(self) -> Duration {
+        self.telemetry_interval
+    }
+
+    /// Returns the interval between log-tail flushes
+    #[must_use]
+    pub const fn log_flush_interval(self) -> Duration {
+        self.log_flush_interval
     }
 
     /// Returns the interval between active-lease renewals
@@ -100,6 +153,9 @@ impl Default for WorkRuntimeConfig {
             idle_poll_interval: Duration::from_secs(2),
             max_consecutive_local_failures: NonZeroU8::new(5)
                 .expect("default local failure limit is nonzero"),
+            telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
+            log_flush_interval: DEFAULT_LOG_FLUSH_INTERVAL,
+            observability: true,
         }
     }
 }
@@ -119,6 +175,12 @@ pub enum WorkRuntimeConfigError {
     /// Any local failure would stop the loop
     #[error("worker local failure limit must be greater than zero")]
     ZeroLocalFailureLimit,
+    /// Telemetry sampling would never run
+    #[error("worker telemetry interval must be greater than zero")]
+    ZeroTelemetryInterval,
+    /// Log flushing would never run
+    #[error("worker log flush interval must be greater than zero")]
+    ZeroLogFlushInterval,
 }
 
 /// Successful application result ready for protocol completion
@@ -350,6 +412,11 @@ impl WorkRuntime {
             .map_err(WorkRuntimeError::SelfCheck)?;
         self.register().await?;
 
+        let sink = LogSink::new();
+        sink.push(WorkerLogStream::System, "worker registered");
+        // the guard aborts the background task on every exit path from this scope
+        let _observability = self.start_observability(&sink, queue_id.clone());
+
         let mut local_failures = 0;
         let mut claims = ClaimRequestSequence::new(queue_id, self.worker_id.clone());
         loop {
@@ -358,20 +425,55 @@ impl WorkRuntime {
                 .await?
             {
                 ClaimStep::Assignment(assignment) => assignment,
-                ClaimStep::Terminal(exit) => return Ok(exit),
-                ClaimStep::Idle => match self.idle_once(&mut local_failures).await? {
-                    Some(exit) => return Ok(exit),
+                ClaimStep::Terminal(exit) => return Ok(self.log_exit(&sink, exit)),
+                ClaimStep::Idle => match self.idle_once(&sink, &mut local_failures).await? {
+                    Some(exit) => return Ok(self.log_exit(&sink, exit)),
                     None => continue,
                 },
             };
             match self
-                .run_workload_assignment(&handler, assignment, &mut local_failures)
+                .run_workload_assignment(&handler, &sink, assignment, &mut local_failures)
                 .await?
             {
                 AssignmentDisposition::Continue => {}
-                AssignmentDisposition::Exit(exit) => return Ok(exit),
+                AssignmentDisposition::Exit(exit) => return Ok(self.log_exit(&sink, exit)),
             }
         }
+    }
+
+    /// Spawns the background observability task when the config enables it
+    fn start_observability(
+        &self,
+        sink: &LogSink,
+        queue_id: WorkQueueId,
+    ) -> Option<crate::observe::ObservabilityGuard> {
+        if !self.config.observability() {
+            return None;
+        }
+        Some(spawn_observability(
+            self.client.clone(),
+            self.endpoint.clone(),
+            queue_id,
+            self.worker_id.clone(),
+            sink.clone(),
+            ObservabilitySettings {
+                telemetry_interval: self.config.telemetry_interval(),
+                log_flush_interval: self.config.log_flush_interval(),
+            },
+        ))
+    }
+
+    /// Records one terminal lifecycle line and returns the exit unchanged
+    fn log_exit(&self, sink: &LogSink, exit: WorkRuntimeExit) -> WorkRuntimeExit {
+        let line = match exit {
+            WorkRuntimeExit::QueueTerminal(state) => {
+                format!("queue reached terminal state {state:?}")
+            }
+            WorkRuntimeExit::QueueCancelled => "queue cancelled".to_owned(),
+            WorkRuntimeExit::LeaseLost => "lease lost".to_owned(),
+        };
+        sink.push(WorkerLogStream::System, &line);
+        exit
     }
 
     async fn register(&self) -> Result<(), WorkRuntimeError> {
@@ -421,6 +523,7 @@ impl WorkRuntime {
 
     async fn idle_once(
         &self,
+        sink: &LogSink,
         local_failures: &mut u8,
     ) -> Result<Option<WorkRuntimeExit>, WorkRuntimeError> {
         match self
@@ -458,6 +561,7 @@ impl WorkRuntime {
             }
             Err(error) => return Err(error.into()),
         }
+        sink.push(WorkerLogStream::System, "idle: no work available");
         sleep(self.config.idle_poll_interval).await;
         Ok(None)
     }
@@ -465,6 +569,7 @@ impl WorkRuntime {
     async fn run_workload_assignment<H: WorkloadHandler>(
         &self,
         handler: &H,
+        sink: &LogSink,
         assignment: WorkAssignment,
         local_failures: &mut u8,
     ) -> Result<AssignmentDisposition, WorkRuntimeError> {
@@ -474,6 +579,12 @@ impl WorkRuntime {
             worker_id: self.worker_id.clone(),
             lease_id: assignment.lease_id,
         };
+        let unit_id = assignment.unit_id.clone();
+        let attempt = assignment.attempt.get();
+        sink.push(
+            WorkerLogStream::System,
+            &format!("claimed unit {unit_id} (attempt {attempt})"),
+        );
         let mut expires_at = assignment.expires_at_unix_seconds;
         let (cancellation, context, progress) = lease_channels();
         // guarantees cooperative cancellation on every exit from this scope,
@@ -548,6 +659,19 @@ impl WorkRuntime {
             }
         };
 
+        match &handler_result {
+            Ok(_) => sink.push(
+                WorkerLogStream::System,
+                &format!("completed unit {unit_id}"),
+            ),
+            Err(failure) => sink.push(
+                WorkerLogStream::System,
+                &format!(
+                    "failed unit {unit_id} ({category:?})",
+                    category = failure.category
+                ),
+            ),
+        }
         self.reconcile(lease, handler_result, expires_at, local_failures)
             .await
     }

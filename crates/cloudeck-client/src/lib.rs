@@ -19,12 +19,13 @@ use cloudeck_core::{
     AcceptedCapability, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
     CompletionOutcome, ExternalQueueInitializationRequest, FailLeaseRequest, FailureOutcome,
     HeartbeatRequest, MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
-    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus, QueueDefinition,
-    QueueIdentity, QueueInitializationResponse, QueueOverviewPage, QueueSummary,
-    QueueSummaryRequest, RenewLeaseRequest, RenewalOutcome, StoredWorkerProfile, UnitResultPage,
-    UnitResultsRequest, WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
-    WorkHandshakeResult, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
-    WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
+    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus,
+    PublishWorkerObservationRequest, QueueDefinition, QueueIdentity, QueueInitializationResponse,
+    QueueOverviewPage, QueueSummary, QueueSummaryRequest, RenewLeaseRequest, RenewalOutcome,
+    StoredWorkerProfile, UnitResultPage, UnitResultsRequest, WorkAction, WorkErrorCode,
+    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError,
+    WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkResult, WorkerId, WorkerProfile,
+    WorkerProfileId,
 };
 use reqwest::{
     Method, StatusCode,
@@ -790,6 +791,23 @@ impl WorkClient {
         {
             WorkResult::Heartbeat(value) => Ok(value),
             _ => Err(WorkClientError::UnexpectedResult("heartbeat")),
+        }
+    }
+
+    /// Sends or replays one worker telemetry and log observation
+    pub async fn publish_observation(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: PublishWorkerObservationRequest,
+    ) -> Result<MutationReceipt, WorkClientError> {
+        match self
+            .execute(endpoint, WorkAction::PublishWorkerObservation(request))
+            .await?
+        {
+            WorkResult::WorkerObservationPublished(value) => Ok(value),
+            _ => Err(WorkClientError::UnexpectedResult(
+                "publish_worker_observation",
+            )),
         }
     }
 

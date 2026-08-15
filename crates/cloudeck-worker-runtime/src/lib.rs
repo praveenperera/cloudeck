@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod handler;
+mod observe;
 mod runtime;
 
 pub use handler::{
