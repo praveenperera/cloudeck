@@ -1,7 +1,14 @@
 import type { Handle } from '@sveltejs/kit';
 import { authorizeDashboardRequest } from '$lib/server/access';
+import { e2eAccessKeySet } from '$lib/server/access-e2e-jwks';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+// the end-to-end Access suite signs its own tokens, so a build made with
+// `--mode e2e-access` trusts a local key set instead of Cloudflare's. Every
+// other mode folds this to `undefined` at build time, which keeps the default
+// remote key set and drops the test module from the bundle
+const jwksFactory = import.meta.env.MODE === 'e2e-access' ? e2eAccessKeySet : undefined;
 
 function secure(response: Response): Response {
   response.headers.set('cache-control', 'no-store');
@@ -16,7 +23,7 @@ function secure(response: Response): Response {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-  const denied = await authorizeDashboardRequest(event);
+  const denied = await authorizeDashboardRequest(event, jwksFactory);
   if (denied) return secure(denied);
 
   if (!SAFE_METHODS.has(event.request.method)) {
