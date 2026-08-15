@@ -28,11 +28,12 @@ use std::{
 
 use clap::{Args as ClapArgs, Parser, Subcommand, error::ErrorKind};
 use cloudeck_core::{
-    CancelQueueRequest, ManagedPoolId, MaximumActiveLeases, MutationId, QueueClaimControlRequest,
-    QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest, SetMaxActiveLeasesRequest,
-    SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest, UnitSummariesRequest,
-    WorkAction, WorkPayloadDigest, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId,
-    WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerProfileId, WorkerSummariesRequest,
+    CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
+    QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
+    SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest,
+    UnitSummariesRequest, WorkAction, WorkPayloadDigest, WorkProtocolRequest, WorkProtocolResponse,
+    WorkQueueId, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerId, WorkerLogsRequest,
+    WorkerProfileId, WorkerSummariesRequest,
 };
 use directories::ProjectDirs;
 use reqwest::blocking::{Client, RequestBuilder};
@@ -50,6 +51,8 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 const DEFAULT_PROFILE: &str = "default";
 const DEFAULT_PAGE_LIMIT: u16 = 256;
 const DEFAULT_EVENT_LIMIT: u16 = 256;
+const DEFAULT_LOG_LIMIT: u16 = MAX_WORKER_LOG_LINES;
+const FOLLOW_POLL_DELAY: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -186,6 +189,28 @@ pub struct CreateQueueArgs {
 pub enum WorkerCommand {
     /// List worker observations for one queue
     List(QueueSelector),
+    /// Read one worker's retained log tail
+    Logs(WorkerLogsArgs),
+}
+
+/// Arguments for reading one worker's retained log tail.
+#[derive(Clone, Debug, ClapArgs)]
+pub struct WorkerLogsArgs {
+    /// Worker identifier reported by `worker list`
+    #[arg(value_name = "WORKER_ID")]
+    pub worker_id: String,
+    /// Canonical queue UUIDv7
+    #[arg(long = "queue", alias = "queue-id", value_name = "QUEUE_ID")]
+    pub queue: String,
+    /// Return only lines after this sequence
+    #[arg(long, default_value_t = 0, value_name = "SEQUENCE")]
+    pub after: u64,
+    /// Log lines per protocol request
+    #[arg(long, default_value_t = DEFAULT_LOG_LIMIT, value_name = "COUNT")]
+    pub limit: u16,
+    /// Keep reading new lines until the process is interrupted
+    #[arg(long)]
+    pub follow: bool,
 }
 
 /// Unit operations.
@@ -475,6 +500,13 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
             return error.exit_class();
         }
     };
+    if let Command::Worker {
+        command: WorkerCommand::Logs(logs),
+    } = &args.command
+        && logs.follow
+    {
+        return follow_worker_logs(&client, logs, stdout, stderr, json_output);
+    }
     match dispatch(&client, &args.command) {
         Ok(outcome) => {
             let verification_failed = outcome.verification_failed;
@@ -646,7 +678,98 @@ fn dispatch_worker(client: &ApiClient, command: &WorkerCommand) -> Result<Outcom
                 json!({"queue_id": queue, "workers": payload}),
             ))
         }
+        WorkerCommand::Logs(args) => {
+            Ok(Outcome::success(worker_log_page(client, args, args.after)?))
+        }
     }
+}
+
+fn worker_log_page(
+    client: &ApiClient,
+    args: &WorkerLogsArgs,
+    after_sequence: u64,
+) -> Result<Value, CliError> {
+    let request = WorkerLogsRequest {
+        queue_id: parse_queue_id(&args.queue)?,
+        worker_id: parse_worker_id(&args.worker_id)?,
+        after_sequence,
+        limit: args.limit,
+    };
+    request.validate().map_err(|_| {
+        CliError::usage(format!(
+            "worker log limit must be between 1 and {MAX_WORKER_LOG_LINES}"
+        ))
+    })?;
+    let response = client.work_action(WorkAction::WorkerLogs(request))?;
+    protocol_payload(&response, "worker_logs")
+}
+
+/// Prints new log lines until the process is interrupted
+///
+/// The service returns a cursor only for a full page, so the follow loop tracks
+/// the last returned sequence itself and polls again without waiting while a
+/// backlog remains.
+fn follow_worker_logs(
+    client: &ApiClient,
+    args: &WorkerLogsArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    json_output: bool,
+) -> ExitClass {
+    let mut after_sequence = args.after;
+    loop {
+        let page = match worker_log_page(client, args, after_sequence) {
+            Ok(page) => page,
+            Err(error) => {
+                write_error(stderr, json_output, &error, Some(&client.token));
+                return error.exit_class();
+            }
+        };
+        let lines: &[Value] = page
+            .get("lines")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice);
+        if let Some(sequence) = lines
+            .last()
+            .and_then(|line| line.get("sequence"))
+            .and_then(Value::as_u64)
+        {
+            after_sequence = sequence;
+        }
+        if let Err(error) = write_followed_page(stdout, json_output, &page, lines, &client.token) {
+            let error = CliError::internal(error.to_string());
+            write_error(stderr, json_output, &error, Some(&client.token));
+            return error.exit_class();
+        }
+        if page
+            .get("next_after_sequence")
+            .and_then(Value::as_u64)
+            .is_none()
+        {
+            thread::sleep(FOLLOW_POLL_DELAY);
+        }
+    }
+}
+
+fn write_followed_page(
+    stdout: &mut dyn Write,
+    json_output: bool,
+    page: &Value,
+    lines: &[Value],
+    token: &str,
+) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if json_output {
+        serde_json::to_writer(&mut *stdout, &redact_value(page, token))?;
+        writeln!(stdout)?;
+    } else {
+        for line in lines {
+            writeln!(stdout, "{}", human_log_line(&redact_value(line, token)))?;
+        }
+    }
+    stdout.flush()
 }
 
 fn dispatch_unit(client: &ApiClient, command: &UnitCommand) -> Result<Outcome, CliError> {
@@ -1686,6 +1809,12 @@ fn parse_queue_id(value: &str) -> Result<WorkQueueId, CliError> {
         .map_err(|_| CliError::usage("queue id must be a canonical lowercase UUIDv7"))
 }
 
+fn parse_worker_id(value: &str) -> Result<WorkerId, CliError> {
+    value
+        .parse()
+        .map_err(|_| CliError::usage("worker id must contain 1 to 128 non-control characters"))
+}
+
 fn parse_unit_id(value: &str) -> Result<WorkUnitId, CliError> {
     value
         .parse()
@@ -2277,6 +2406,14 @@ fn write_human(stdout: &mut dyn Write, value: &Value) -> io::Result<()> {
                 writeln!(stdout, "{}", human_worker(worker))?;
             }
         }
+        if let Some(lines) = object.get("lines").and_then(Value::as_array) {
+            for line in lines {
+                writeln!(stdout, "{}", human_log_line(line))?;
+            }
+            if let Some(cursor) = object.get("next_after_sequence").and_then(Value::as_u64) {
+                writeln!(stdout, "more lines remain; resume with --after {cursor}")?;
+            }
+        }
         if let Some(units) = object.get("units").and_then(Value::as_array) {
             for unit in units {
                 let id = unit.get("unit_id").and_then(Value::as_str).unwrap_or("?");
@@ -2364,13 +2501,79 @@ fn write_human(stdout: &mut dyn Write, value: &Value) -> io::Result<()> {
 }
 
 fn human_worker(value: &Value) -> String {
-    format!(
+    let mut line = format!(
         "worker {} state={}",
         value
             .get("worker_id")
             .and_then(Value::as_str)
             .unwrap_or("?"),
         value.get("state").and_then(Value::as_str).unwrap_or("?")
+    );
+    if let Some(seen) = value.get("last_seen_unix_seconds").and_then(Value::as_i64) {
+        line.push_str(&format!(" last_seen={}", clock_time(seen)));
+    }
+    let Some(telemetry) = value.get("telemetry").filter(|value| value.is_object()) else {
+        return line;
+    };
+    if let Some(name) = telemetry.get("gpu_name").and_then(Value::as_str) {
+        line.push_str(&format!(" gpu={name}"));
+    }
+    if let Some(percent) = telemetry
+        .get("gpu_utilization_percent")
+        .and_then(Value::as_u64)
+    {
+        line.push_str(&format!(" util={percent}%"));
+    }
+    if let Some(celsius) = telemetry
+        .get("gpu_temperature_celsius")
+        .and_then(Value::as_i64)
+    {
+        line.push_str(&format!(" temp={celsius}C"));
+    }
+    if let (Some(used), Some(total)) = (
+        telemetry.get("gpu_memory_used_mib").and_then(Value::as_u64),
+        telemetry
+            .get("gpu_memory_total_mib")
+            .and_then(Value::as_u64),
+    ) {
+        line.push_str(&format!(" memory={used}/{total}MiB"));
+    }
+    if let Some(instance) = telemetry
+        .get("provider_instance_id")
+        .and_then(Value::as_str)
+    {
+        line.push_str(&format!(" instance={instance}"));
+    }
+    line
+}
+
+fn human_log_line(value: &Value) -> String {
+    let stream = match value.get("stream").and_then(Value::as_str) {
+        Some("stdout") => "out",
+        Some("stderr") => "err",
+        Some("system") => "sys",
+        _ => "?",
+    };
+    format!(
+        "{} {stream} {}",
+        clock_time(
+            value
+                .get("observed_at_unix_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+        ),
+        value.get("text").and_then(Value::as_str).unwrap_or("")
+    )
+}
+
+/// Formats a Unix time as a UTC `HH:MM:SS` wall clock reading
+fn clock_time(unix_seconds: i64) -> String {
+    let seconds_of_day = unix_seconds.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
     )
 }
 
@@ -2540,6 +2743,11 @@ mod tests {
                 "cloudeck", "queue", "export", queue, "--output", "results", "--verify",
             ],
             vec!["cloudeck", "worker", "list", queue],
+            vec!["cloudeck", "worker", "logs", "worker-1", "--queue", queue],
+            vec![
+                "cloudeck", "worker", "logs", "worker-1", "--queue", queue, "--after", "12",
+                "--limit", "64", "--follow",
+            ],
             vec!["cloudeck", "unit", "inspect", "unit-1"],
             vec!["cloudeck", "queue", "pause", queue],
             vec!["cloudeck", "queue", "resume", queue],
@@ -2571,6 +2779,57 @@ mod tests {
                 .expect("UTF-8 output")
                 .contains("warning: export is published, but catalog status was not updated")
         );
+    }
+
+    #[test]
+    fn human_log_page_shows_clock_stream_and_resume_cursor() {
+        let mut output = Vec::new();
+        let value = json!({
+            "queue_id": "00000000-0000-7000-8000-000000000000",
+            "worker_id": "worker-1",
+            "lines": [
+                {"sequence": 4, "stream": "stdout", "observed_at_unix_seconds": 1_755_000_061_i64, "text": "loading model"},
+                {"sequence": 5, "stream": "system", "observed_at_unix_seconds": 1_755_000_062_i64, "text": "observation push recovered"},
+            ],
+            "next_after_sequence": 5,
+        });
+
+        write_human(&mut output, &value).expect("human output");
+
+        let output = String::from_utf8(output).expect("UTF-8 output");
+        assert!(output.contains("12:01:01 out loading model"));
+        assert!(output.contains("12:01:02 sys observation push recovered"));
+        assert!(output.contains("more lines remain; resume with --after 5"));
+    }
+
+    #[test]
+    fn human_worker_row_shows_telemetry_columns() {
+        let row = human_worker(&json!({
+            "worker_id": "worker-1",
+            "state": "active",
+            "last_seen_unix_seconds": 1_755_000_061_i64,
+            "telemetry": {
+                "gpu_name": "RTX 4090",
+                "gpu_utilization_percent": 97,
+                "gpu_temperature_celsius": 71,
+                "gpu_memory_used_mib": 18_000,
+                "gpu_memory_total_mib": 24_564,
+                "provider_instance_id": "vast-42",
+                "observed_at_unix_seconds": 1_755_000_061_i64,
+            },
+        }));
+
+        assert_eq!(
+            row,
+            "worker worker-1 state=active last_seen=12:01:01 gpu=RTX 4090 util=97% temp=71C memory=18000/24564MiB instance=vast-42"
+        );
+    }
+
+    #[test]
+    fn human_worker_row_without_telemetry_keeps_the_short_form() {
+        let row = human_worker(&json!({"worker_id": "worker-1", "state": "stale"}));
+
+        assert_eq!(row, "worker worker-1 state=stale");
     }
 
     #[test]

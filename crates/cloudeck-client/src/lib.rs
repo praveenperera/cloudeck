@@ -590,6 +590,21 @@ impl WorkClient {
         }
     }
 
+    /// Returns one bounded ascending page of a worker's retained log tail
+    pub async fn worker_logs(
+        &self,
+        endpoint: &ControlEndpoint,
+        request: cloudeck_core::WorkerLogsRequest,
+    ) -> Result<cloudeck_core::WorkerLogPage, WorkClientError> {
+        match self
+            .execute_control(endpoint, WorkAction::WorkerLogs(request))
+            .await?
+        {
+            WorkResult::WorkerLogs(value) => Ok(value),
+            _ => Err(WorkClientError::UnexpectedResult("worker_logs")),
+        }
+    }
+
     /// Records monotonic cancellation intent for one queue
     pub async fn cancel_queue(
         &self,
