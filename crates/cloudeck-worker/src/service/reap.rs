@@ -7,7 +7,9 @@
 
 use cloudeck_core::{QueueRequest, QueueState, WorkFailureCategory, WorkUnitState};
 
-use super::{MUTATION_RETENTION_SECONDS, QueueService, ServiceError};
+use super::{
+    MUTATION_RETENTION_SECONDS, QueueService, RETAINED_OBSERVABILITY_SECONDS, ServiceError,
+};
 use crate::store::{LeaseStatus, NewUnitEvent, QueueRow, QueueStore, UnitEventKind};
 
 /// Category recorded when a lease outlives its expiry
@@ -27,7 +29,23 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         if queue.request.required_capability.is_some() {
             self.store.prune_expired_worker_admissions(self.now)?;
         }
+        self.purge_stale_observability(&queue)?;
         Ok(reaped)
+    }
+
+    /// Drops worker telemetry and logs once a terminal queue outlives its window
+    ///
+    /// Nothing else deletes these rows, so without this a finished queue would
+    /// hold its observability for the whole life of the Durable Object.
+    fn purge_stale_observability(&mut self, queue: &QueueRow) -> Result<(), ServiceError> {
+        if !queue.state.is_terminal()
+            || self.now < observability_purge_at(queue)
+            || !self.store.has_worker_observability()?
+        {
+            return Ok(());
+        }
+        self.store.clear_worker_observability()?;
+        Ok(())
     }
 
     /// Reaps using a queue row the caller continues to observe
@@ -144,8 +162,9 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
 
     /// Returns the instant at which durable state next needs attention
     ///
-    /// The queue deadline, active leases, and worker admissions are the only
-    /// durable values that become due without a request
+    /// The queue deadline, active leases, worker admissions, and the retention
+    /// window of a terminal queue's observability are the only durable values
+    /// that become due without a request
     pub fn alarm_target(&self) -> Result<Option<i64>, ServiceError> {
         let Some(queue) = self.store.queue()? else {
             return Ok(None);
@@ -166,12 +185,24 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         } else {
             None
         };
-        Ok(match (queue_target, admission_target) {
-            (Some(queue), Some(admission)) => Some(queue.min(admission)),
-            (Some(queue), None) => Some(queue),
-            (None, admission) => admission,
-        })
+        // once the purge runs there is nothing left to schedule, so a terminal
+        // object goes quiet instead of rearming forever
+        let observability_target = (queue.state.is_terminal()
+            && self.store.has_worker_observability()?)
+        .then(|| observability_purge_at(&queue));
+
+        Ok([queue_target, admission_target, observability_target]
+            .into_iter()
+            .flatten()
+            .min())
     }
+}
+
+/// Returns when a terminal queue's telemetry and logs stop being retained
+fn observability_purge_at(queue: &QueueRow) -> i64 {
+    queue
+        .updated_at
+        .saturating_add(RETAINED_OBSERVABILITY_SECONDS)
 }
 
 /// Returns how long renewal replay records must outlive the renewals they answer

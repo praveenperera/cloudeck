@@ -679,13 +679,18 @@ impl QueueStore for SqliteQueueStore {
     fn prune_worker_logs(
         &mut self,
         worker_id: &WorkerId,
-        keep_after_sequence: u64,
+        keep_rows: u64,
     ) -> Result<(), StoreError> {
+        // the subquery names the newest sequence that falls outside the cap, and
+        // yields NULL while the worker holds fewer rows, which deletes nothing
         self.write(
-            "DELETE FROM worker_logs WHERE worker_id = ? AND sequence <= ?",
+            "DELETE FROM worker_logs WHERE worker_id = ? AND sequence <= \
+             (SELECT sequence FROM worker_logs WHERE worker_id = ? \
+             ORDER BY sequence DESC LIMIT 1 OFFSET ?)",
             Some(vec![
                 worker_id.as_str().into(),
-                integer(keep_after_sequence)?,
+                worker_id.as_str().into(),
+                integer(keep_rows)?,
             ]),
         )
     }
@@ -708,6 +713,22 @@ impl QueueStore for SqliteQueueStore {
         .into_iter()
         .map(WorkerLogDto::into_row)
         .collect()
+    }
+
+    fn has_worker_observability(&self) -> Result<bool, StoreError> {
+        let count = self
+            .query_one::<CountDto>(
+                "SELECT (SELECT COUNT(*) FROM worker_telemetry) \
+                 + (SELECT COUNT(*) FROM worker_logs) AS count",
+                None,
+            )?
+            .map_or(0, |row| row.count);
+        Ok(count > 0)
+    }
+
+    fn clear_worker_observability(&mut self) -> Result<(), StoreError> {
+        self.write("DELETE FROM worker_telemetry", None)?;
+        self.write("DELETE FROM worker_logs", None)
     }
 
     fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError> {

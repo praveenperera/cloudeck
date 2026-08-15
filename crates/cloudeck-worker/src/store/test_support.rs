@@ -304,10 +304,24 @@ impl QueueStore for MemoryQueueStore {
     fn prune_worker_logs(
         &mut self,
         worker_id: &WorkerId,
-        keep_after_sequence: u64,
+        keep_rows: u64,
     ) -> Result<(), StoreError> {
+        let mut sequences: Vec<u64> = self
+            .worker_logs
+            .iter()
+            .filter(|row| row.worker_id == *worker_id)
+            .map(|row| row.sequence)
+            .collect();
+        let Some(keep_rows) = usize::try_from(keep_rows)
+            .ok()
+            .filter(|keep_rows| sequences.len() > *keep_rows)
+        else {
+            return Ok(());
+        };
+        sequences.sort_unstable();
+        let oldest_kept = sequences[sequences.len() - keep_rows];
         self.worker_logs
-            .retain(|row| row.worker_id != *worker_id || row.sequence > keep_after_sequence);
+            .retain(|row| row.worker_id != *worker_id || row.sequence >= oldest_kept);
         Ok(())
     }
 
@@ -326,6 +340,16 @@ impl QueueStore for MemoryQueueStore {
         lines.sort_by_key(|row| row.sequence);
         lines.truncate(usize::from(limit));
         Ok(lines)
+    }
+
+    fn has_worker_observability(&self) -> Result<bool, StoreError> {
+        Ok(!self.worker_telemetry.is_empty() || !self.worker_logs.is_empty())
+    }
+
+    fn clear_worker_observability(&mut self) -> Result<(), StoreError> {
+        self.worker_telemetry.clear();
+        self.worker_logs.clear();
+        Ok(())
     }
 
     fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError> {

@@ -597,12 +597,13 @@ pub trait QueueStore {
     /// Appends worker log lines, ignoring any whose sequence already exists
     fn append_worker_logs(&mut self, lines: &[WorkerLogRow]) -> Result<(), StoreError>;
 
-    /// Deletes retained log lines at or below `keep_after_sequence` for one worker
-    fn prune_worker_logs(
-        &mut self,
-        worker_id: &WorkerId,
-        keep_after_sequence: u64,
-    ) -> Result<(), StoreError>;
+    /// Keeps only the `keep_rows` highest sequences of one worker's log lines
+    ///
+    /// Retention counts rows rather than sequence distance because a restarted
+    /// worker seeds its sequence far above the previous run, which would make a
+    /// distance-based bound delete the whole earlier tail on the first push.
+    fn prune_worker_logs(&mut self, worker_id: &WorkerId, keep_rows: u64)
+    -> Result<(), StoreError>;
 
     /// Returns at most `limit` ascending log lines after `after_sequence`
     fn worker_logs(
@@ -611,6 +612,16 @@ pub trait QueueStore {
         after_sequence: u64,
         limit: u16,
     ) -> Result<Vec<WorkerLogRow>, StoreError>;
+
+    /// Returns whether any worker telemetry sample or log line is retained
+    fn has_worker_observability(&self) -> Result<bool, StoreError>;
+
+    /// Deletes every retained worker telemetry sample and log line
+    ///
+    /// Observability is diagnostic rather than durable protocol state, so a
+    /// terminal queue drops it once its post-mortem window elapses instead of
+    /// carrying it for the life of the object.
+    fn clear_worker_observability(&mut self) -> Result<(), StoreError>;
 
     /// Returns per-worker terminal, retryable, and expired lease counts
     fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError>;

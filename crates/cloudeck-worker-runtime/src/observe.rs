@@ -175,6 +175,7 @@ async fn observability_loop(
     telemetry_tick.tick().await;
 
     let mut pending_logs: Vec<WorkerLogChunk> = Vec::new();
+    let mut consecutive_failures: u32 = 0;
     loop {
         let telemetry = tokio::select! {
             _ = log_tick.tick() => None,
@@ -197,19 +198,79 @@ async fn observability_loop(
             telemetry,
             logs: pending_logs.clone(),
         };
-        match client.publish_observation(&endpoint, request).await {
-            Ok(_) => pending_logs.clear(),
-            Err(error) if is_unsupported(&error) => {
+        let error = match client.publish_observation(&endpoint, request).await {
+            Ok(_) => {
+                pending_logs.clear();
+                if consecutive_failures > 0 {
+                    // the outage is only visible to an operator once it reaches
+                    // the retained log, so record it where the logs already go
+                    sink.push(
+                        WorkerLogStream::System,
+                        &push_recovery_line(consecutive_failures),
+                    );
+                    consecutive_failures = 0;
+                }
+                continue;
+            }
+            Err(error) => error,
+        };
+
+        match classify_push_error(&error) {
+            PushFailure::Unsupported => {
                 eprintln!(
                     "cloudeck: control plane does not accept worker observations; disabling telemetry for worker {worker_id}"
                 );
                 return;
             }
-            Err(_) => {
+            PushFailure::Fatal => {
+                eprintln!(
+                    "cloudeck: worker observation push was rejected for worker {worker_id}, disabling telemetry: {error}"
+                );
+                return;
+            }
+            PushFailure::Transient => {
                 // keep the batch and retry on the next tick
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                // the tick is seconds long, so reporting on powers of two keeps a
+                // long outage visible without flooding stderr
+                if consecutive_failures.is_power_of_two() {
+                    eprintln!(
+                        "cloudeck: worker observation push failed {consecutive_failures} times for worker {worker_id}: {error}"
+                    );
+                }
             }
         }
     }
+}
+
+/// How the observability task must react to one failed push
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushFailure {
+    /// The control plane does not implement observation pushes
+    Unsupported,
+    /// The same push can succeed later, so the batch is kept
+    Transient,
+    /// The control plane refuses this worker's pushes for good
+    Fatal,
+}
+
+/// Decides whether a failed push may be retried, is hopeless, or is unsupported
+///
+/// Retry advice comes from the client rather than from a status list here, so a
+/// service that marks an error retryable keeps its telemetry flowing.
+fn classify_push_error(error: &WorkClientError) -> PushFailure {
+    if is_unsupported(error) {
+        return PushFailure::Unsupported;
+    }
+    if error.is_retryable() {
+        return PushFailure::Transient;
+    }
+    PushFailure::Fatal
+}
+
+/// Renders the system log line that closes a push outage
+fn push_recovery_line(failures: u32) -> String {
+    format!("observation push recovered after {failures} failures")
 }
 
 /// Samples the first GPU through `nvidia-smi`, tolerating absent hardware
@@ -389,9 +450,21 @@ fn now_unix_seconds() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use cloudeck_core::WorkerLogStream;
+    use cloudeck_client::WorkClientError;
+    use cloudeck_core::{WorkErrorCode, WorkProtocolError, WorkerLogStream};
 
-    use super::{LogSink, parse_nvidia_smi_row, sanitize_line, strip_ansi};
+    use super::{
+        LogSink, PushFailure, classify_push_error, parse_nvidia_smi_row, push_recovery_line,
+        sanitize_line, strip_ansi,
+    };
+
+    fn remote(code: WorkErrorCode, retryable: bool) -> WorkClientError {
+        WorkClientError::Remote(WorkProtocolError {
+            code,
+            message: "rejected".to_owned(),
+            retryable,
+        })
+    }
 
     #[test]
     fn parses_a_real_nvidia_smi_row() {
@@ -461,6 +534,57 @@ mod tests {
             chunk.stream == WorkerLogStream::System && chunk.text == "dropped 5 log lines"
         }));
         assert!(drained.iter().all(|chunk| chunk.text != "line-0"));
+    }
+
+    #[test]
+    fn an_older_control_plane_reads_as_unsupported_rather_than_fatal() {
+        assert_eq!(
+            classify_push_error(&remote(WorkErrorCode::InvalidRequest, false)),
+            PushFailure::Unsupported
+        );
+        assert_eq!(
+            classify_push_error(&WorkClientError::HttpStatus(400)),
+            PushFailure::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_retryable_rejection_keeps_the_batch_pending() {
+        assert_eq!(
+            classify_push_error(&remote(WorkErrorCode::StateUnavailable, true)),
+            PushFailure::Transient
+        );
+        assert_eq!(
+            classify_push_error(&WorkClientError::HttpStatus(503)),
+            PushFailure::Transient
+        );
+    }
+
+    #[test]
+    fn a_refusal_this_worker_cannot_outlive_is_fatal() {
+        for code in [
+            WorkErrorCode::Unauthorized,
+            WorkErrorCode::WorkerNotRegistered,
+            WorkErrorCode::MutationConflict,
+        ] {
+            assert_eq!(
+                classify_push_error(&remote(code, false)),
+                PushFailure::Fatal
+            );
+        }
+    }
+
+    #[test]
+    fn a_recovered_outage_lands_in_the_retained_log() {
+        let sink = LogSink::new();
+        sink.push(WorkerLogStream::System, &push_recovery_line(3));
+        let drained = sink.drain(4);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].stream, WorkerLogStream::System);
+        assert_eq!(
+            drained[0].text,
+            "observation push recovered after 3 failures"
+        );
     }
 
     #[test]

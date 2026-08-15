@@ -56,6 +56,12 @@ const FRESHNESS_LEASE_MULTIPLIER: i64 = 2;
 /// Retained log lines per worker before the oldest are evicted
 const RETAINED_WORKER_LOG_ROWS: u64 = 1_000;
 
+/// How long a terminal queue keeps worker telemetry and logs for post-mortems
+///
+/// Observability is at its most valuable right after a queue ends, so the rows
+/// outlive the terminal transition by a day rather than being dropped with it.
+pub const RETAINED_OBSERVABILITY_SECONDS: i64 = 24 * 60 * 60;
+
 /// Durable queue transitions bound to one store and one observation time
 pub struct QueueService<'a, S: QueueStore + ?Sized> {
     store: &'a mut S,
@@ -225,6 +231,10 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
     /// A push doubles as liveness like a heartbeat, so the freshness model is
     /// unchanged. Telemetry keeps only the latest sample; logs are a bounded
     /// per-worker ring evicted after [`RETAINED_WORKER_LOG_ROWS`] lines.
+    ///
+    /// The worker must already be registered. Materializing a worker row from a
+    /// push would let an observation alone create a worker that never claimed
+    /// work, which surfaces as a phantom entry in every worker summary.
     fn publish_worker_observation(
         &mut self,
         request: &PublishWorkerObservationRequest,
@@ -233,6 +243,9 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         request
             .validate()
             .map_err(|_| ServiceError::InvalidRequest("worker observation is invalid"))?;
+        if self.store.worker(&request.worker_id)?.is_none() {
+            return Err(ServiceError::WorkerNotRegistered);
+        }
         self.touch_worker(&request.worker_id, &request.mutation_id)?;
 
         if let Some(sample) = &request.telemetry {
@@ -258,17 +271,8 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
                 })
                 .collect();
             self.store.append_worker_logs(&rows)?;
-            let max_sequence = request
-                .logs
-                .iter()
-                .map(|chunk| chunk.sequence)
-                .max()
-                .unwrap_or(0);
-            let keep_after = max_sequence.saturating_sub(RETAINED_WORKER_LOG_ROWS);
-            if keep_after > 0 {
-                self.store
-                    .prune_worker_logs(&request.worker_id, keep_after)?;
-            }
+            self.store
+                .prune_worker_logs(&request.worker_id, RETAINED_WORKER_LOG_ROWS)?;
         }
 
         Ok(WorkResult::WorkerObservationPublished(
@@ -587,6 +591,9 @@ pub enum ServiceError {
     /// The caller named a unit the queue does not contain
     #[error("unknown work unit")]
     UnknownUnit,
+    /// The named worker never registered with this queue
+    #[error("worker is not registered with this queue")]
+    WorkerNotRegistered,
     /// The supplied lease identity does not match durable state
     #[error("lease identity does not match durable state")]
     LeaseMismatch,
@@ -638,6 +645,7 @@ impl ServiceError {
             Self::QueueNotFound => (404, WorkErrorCode::QueueNotFound, false),
             Self::QueueClosed => (409, WorkErrorCode::QueueClosed, false),
             Self::UnknownUnit => (404, WorkErrorCode::UnknownUnit, false),
+            Self::WorkerNotRegistered => (404, WorkErrorCode::WorkerNotRegistered, false),
             Self::InvalidRequest(_) => (400, WorkErrorCode::InvalidRequest, false),
             Self::LeaseMismatch => (409, WorkErrorCode::LeaseMismatch, false),
             Self::LeaseExpired => (409, WorkErrorCode::LeaseExpired, false),
