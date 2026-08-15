@@ -717,3 +717,73 @@ fn decode_outcome<T: std::str::FromStr>(
 fn decode_result_digest(outcome: &str) -> Result<WorkPayloadDigest, ServiceError> {
     decode_outcome(outcome, "stored completion outcome is not a digest")
 }
+
+#[cfg(test)]
+mod label_tests {
+    use cloudeck_core::{QueueClaimMode, QueueState, WorkFailureCategory, WorkUnitState};
+
+    use super::{
+        claim_mode_label, failure_category_label, parse_claim_mode, parse_failure_category,
+        parse_queue_state, parse_unit_state, queue_state_label, unit_state_label,
+    };
+
+    /// These labels are the storage format, not an implementation detail
+    ///
+    /// Every durable row written since the first deployment carries these exact
+    /// strings. Renaming one, or adding a variant without a parse arm, makes
+    /// existing rows unreadable, which the store reports as corruption rather
+    /// than as the incompatible change it is.
+    #[test]
+    fn every_stored_label_round_trips_over_all_variants() {
+        for (state, label) in [
+            (WorkUnitState::Pending, "pending"),
+            (WorkUnitState::Leased, "leased"),
+            (WorkUnitState::Completed, "completed"),
+            (WorkUnitState::Failed, "failed"),
+            (WorkUnitState::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(unit_state_label(state), label);
+            assert_eq!(parse_unit_state(label).unwrap(), state);
+        }
+
+        for (state, label) in [
+            (QueueState::Active, "active"),
+            (QueueState::Cancelling, "cancelling"),
+            (QueueState::Completed, "completed"),
+            (QueueState::Failed, "failed"),
+            (QueueState::Cancelled, "cancelled"),
+            (QueueState::DeadlineExceeded, "deadline_exceeded"),
+        ] {
+            assert_eq!(queue_state_label(state), label);
+            assert_eq!(parse_queue_state(label).unwrap(), state);
+        }
+
+        for (mode, label) in [
+            (QueueClaimMode::Open, "open"),
+            (QueueClaimMode::Paused, "paused"),
+        ] {
+            assert_eq!(claim_mode_label(mode), label);
+            assert_eq!(parse_claim_mode(label).unwrap(), mode);
+        }
+
+        for (category, label) in [
+            (WorkFailureCategory::WorkerUnavailable, "worker_unavailable"),
+            (WorkFailureCategory::HandlerFailed, "handler_failed"),
+            (WorkFailureCategory::DeadlineExceeded, "deadline_exceeded"),
+            (WorkFailureCategory::InvalidPayload, "invalid_payload"),
+            (WorkFailureCategory::InvalidResult, "invalid_result"),
+            (
+                WorkFailureCategory::ApplicationRejected,
+                "application_rejected",
+            ),
+        ] {
+            assert_eq!(failure_category_label(category), label);
+            assert_eq!(parse_failure_category(label).unwrap(), category);
+        }
+
+        assert!(parse_unit_state("archived").is_err());
+        assert!(parse_queue_state("draining").is_err());
+        assert!(parse_claim_mode("closed").is_err());
+        assert!(parse_failure_category("worker_failed").is_err());
+    }
+}

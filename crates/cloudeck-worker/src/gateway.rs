@@ -1374,8 +1374,9 @@ mod tests {
     };
 
     use super::{
-        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, QueueOverviewRead, RequestBodyLimit,
-        assemble_queue_overviews, exceeds_body_limit, may_read_queue_overviews,
+        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, ProtocolVersion, QueueOverviewRead,
+        RequestBodyLimit, WorkProtocolRequest, assemble_queue_overviews, exceeds_body_limit,
+        may_read_queue_overviews,
     };
 
     fn queue_id(value: u8) -> WorkQueueId {
@@ -1436,6 +1437,24 @@ mod tests {
             Some(MAX_REQUEST_BYTES + 1),
             MAX_REQUEST_BYTES
         ));
+    }
+
+    /// A future envelope must still answer `unsupported_version`, not `invalid_request`
+    ///
+    /// The probe is the only reason that works: it reads the one field every
+    /// protocol version shares, from a body whose remaining fields this build
+    /// cannot decode at all.
+    #[test]
+    fn the_version_probe_reads_an_envelope_this_build_cannot_decode() {
+        let envelope = r#"{"version":2,"action":"drain","payload":{"lease_token":"opaque"}}"#;
+
+        assert!(serde_json::from_str::<WorkProtocolRequest>(envelope).is_err());
+        assert_eq!(
+            serde_json::from_str::<ProtocolVersion>(envelope)
+                .unwrap()
+                .version,
+            2
+        );
     }
 
     #[test]
