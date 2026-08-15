@@ -1026,7 +1026,281 @@ impl From<StoreError> for AdapterError {
 
 #[cfg(test)]
 mod tests {
-    use super::preferred_tailnet_address;
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        sync::{Arc, Mutex},
+    };
+
+    use super::{AdapterConfig, AdapterError, VmProviderAdapter, preferred_tailnet_address};
+    use crate::{
+        api::{
+            ApiError, DigitalOceanApi, DigitalOceanLaunchRequest, Ec2Api, Ec2LaunchAcceptance,
+            Ec2LaunchRequest, Ec2Market, TailscaleApi,
+        },
+        domain::{
+            AuthKeyRequest, ComputeObservation, ComputeState, ComputeStateReason,
+            EnsureWorkerRequest, EphemeralAuthKey, InspectWorkerRequest, LaunchId,
+            MANAGED_TAILSCALE_TAG, ProveAbsenceRequest, ProviderResourceId, SpotConfig,
+            SpotFallback, TAILSCALE_AUTH_KEY_MARKER, TailscaleDevice, VmProvider,
+            VmProviderProfile, WorkerInterruption, WorkerLaunchRequest, WorkerState, WorkerTarget,
+            tailscale_hostname,
+        },
+        store::{LaunchState, SqliteStateStore, StateStore},
+    };
+
+    const LAUNCH: &str = "01912345-6789-7abc-8def-0123456789ab";
+    const REGION: &str = "us-east-1";
+
+    #[derive(Default)]
+    struct FakeEc2 {
+        /// Accepted instances keyed by the client token that created them.
+        resources: Mutex<BTreeMap<String, ComputeObservation>>,
+        run_calls: Mutex<Vec<Ec2LaunchRequest>>,
+        run_errors: Mutex<VecDeque<ApiError>>,
+    }
+
+    impl Ec2Api for Arc<FakeEc2> {
+        fn describe_by_client_token(
+            &self,
+            _region: &str,
+            client_token: &str,
+        ) -> Result<Option<ComputeObservation>, ApiError> {
+            Ok(self.resources.lock().unwrap().get(client_token).cloned())
+        }
+
+        fn run_instance(
+            &self,
+            request: &Ec2LaunchRequest,
+        ) -> Result<Ec2LaunchAcceptance, ApiError> {
+            let attempt = {
+                let mut calls = self.run_calls.lock().unwrap();
+                calls.push(request.clone());
+                calls.len()
+            };
+            if let Some(error) = self.run_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
+            let observation = ComputeObservation {
+                provider_resource_id: ProviderResourceId::new(format!("i-{attempt}")).unwrap(),
+                state: ComputeState::Active,
+                exit_code: None,
+                state_reason: None,
+            };
+            self.resources
+                .lock()
+                .unwrap()
+                .insert(request.client_token.clone(), observation.clone());
+            Ok(Ec2LaunchAcceptance {
+                observation,
+                spot_instance_request_id: matches!(request.market, Ec2Market::Spot)
+                    .then(|| format!("sir-{attempt}")),
+            })
+        }
+
+        fn describe_instance(
+            &self,
+            _region: &str,
+            provider_resource_id: &ProviderResourceId,
+        ) -> Result<ComputeObservation, ApiError> {
+            self.resources
+                .lock()
+                .unwrap()
+                .values()
+                .find(|observation| observation.provider_resource_id == *provider_resource_id)
+                .cloned()
+                .ok_or(ApiError::NotFound)
+        }
+
+        fn terminate_instance(
+            &self,
+            _region: &str,
+            provider_resource_id: &ProviderResourceId,
+        ) -> Result<(), ApiError> {
+            self.resources
+                .lock()
+                .unwrap()
+                .retain(|_, observation| observation.provider_resource_id != *provider_resource_id);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTailscale {
+        auth_key_calls: Mutex<u32>,
+        devices: Mutex<Vec<TailscaleDevice>>,
+    }
+
+    impl TailscaleApi for Arc<FakeTailscale> {
+        fn count_managed_devices(&self, _tailnet: &str, tag: &str) -> Result<u32, ApiError> {
+            let managed = self
+                .devices
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|device| device.tags.iter().any(|candidate| candidate == tag))
+                .count();
+            Ok(u32::try_from(managed).unwrap_or(u32::MAX))
+        }
+
+        fn create_auth_key(&self, _request: &AuthKeyRequest) -> Result<EphemeralAuthKey, ApiError> {
+            *self.auth_key_calls.lock().unwrap() += 1;
+            EphemeralAuthKey::from_provider("tskey-test").map_err(ApiError::InvalidData)
+        }
+
+        fn find_device(
+            &self,
+            _tailnet: &str,
+            hostname: &str,
+            tag: &str,
+        ) -> Result<Vec<TailscaleDevice>, ApiError> {
+            Ok(self
+                .devices
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|device| {
+                    device.hostname == hostname
+                        && device.tags.iter().any(|candidate| candidate == tag)
+                })
+                .cloned()
+                .collect())
+        }
+
+        fn get_device(&self, device_id: &str) -> Result<Option<TailscaleDevice>, ApiError> {
+            Ok(self
+                .devices
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|device| device.id == device_id)
+                .cloned())
+        }
+
+        fn delete_device(&self, device_id: &str) -> Result<(), ApiError> {
+            self.devices
+                .lock()
+                .unwrap()
+                .retain(|device| device.id != device_id);
+            Ok(())
+        }
+    }
+
+    /// The EC2 path never crosses the DigitalOcean boundary, so any call is a defect
+    struct UnusedDigitalOcean;
+
+    impl DigitalOceanApi for UnusedDigitalOcean {
+        fn find_droplet(
+            &self,
+            _region: &str,
+            _name: &str,
+            _tags: &[String],
+        ) -> Result<Option<ComputeObservation>, ApiError> {
+            unreachable!("these tests never take the DigitalOcean path")
+        }
+
+        fn create_droplet(
+            &self,
+            _request: &DigitalOceanLaunchRequest,
+        ) -> Result<ComputeObservation, ApiError> {
+            unreachable!("these tests never take the DigitalOcean path")
+        }
+
+        fn ensure_firewall(
+            &self,
+            _firewall_id: &str,
+            _provider_resource_id: &ProviderResourceId,
+        ) -> Result<(), ApiError> {
+            unreachable!("these tests never take the DigitalOcean path")
+        }
+
+        fn describe_droplet(
+            &self,
+            _provider_resource_id: &ProviderResourceId,
+        ) -> Result<ComputeObservation, ApiError> {
+            unreachable!("these tests never take the DigitalOcean path")
+        }
+
+        fn delete_droplet(
+            &self,
+            _provider_resource_id: &ProviderResourceId,
+        ) -> Result<(), ApiError> {
+            unreachable!("these tests never take the DigitalOcean path")
+        }
+    }
+
+    struct TestAdapter {
+        adapter: VmProviderAdapter<
+            SqliteStateStore,
+            Arc<FakeEc2>,
+            UnusedDigitalOcean,
+            Arc<FakeTailscale>,
+        >,
+        ec2: Arc<FakeEc2>,
+        tailscale: Arc<FakeTailscale>,
+    }
+
+    fn test_adapter() -> TestAdapter {
+        let ec2 = Arc::new(FakeEc2::default());
+        let tailscale = Arc::new(FakeTailscale::default());
+        let adapter = VmProviderAdapter::new(
+            SqliteStateStore::in_memory(4).unwrap(),
+            ec2.clone(),
+            UnusedDigitalOcean,
+            tailscale.clone(),
+            AdapterConfig {
+                tailscale_tailnet: "example.ts.net".to_owned(),
+                tailscale_auth_key_expiry_seconds: 600,
+            },
+        )
+        .unwrap();
+        TestAdapter {
+            adapter,
+            ec2,
+            tailscale,
+        }
+    }
+
+    fn ec2_profile(spot: Option<SpotConfig>) -> VmProviderProfile {
+        VmProviderProfile::AwsEc2 {
+            region: REGION.to_owned(),
+            subnet: "subnet-1".to_owned(),
+            security_groups: vec!["sg-1".to_owned()],
+            instance_type: "t3.small".to_owned(),
+            ami: "ami-1".to_owned(),
+            instance_profile: "worker-profile".to_owned(),
+            spot,
+        }
+    }
+
+    fn launch(provider: VmProviderProfile) -> EnsureWorkerRequest {
+        EnsureWorkerRequest {
+            launch: WorkerLaunchRequest {
+                launch_id: LaunchId::new(LAUNCH).unwrap(),
+                provider,
+                user_data: format!("tailscale up --auth-key={TAILSCALE_AUTH_KEY_MARKER}"),
+                ssh_keys: Vec::new(),
+                tags: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn target(provider_resource_id: &ProviderResourceId) -> WorkerTarget {
+        WorkerTarget {
+            launch_id: LaunchId::new(LAUNCH).unwrap(),
+            provider: VmProvider::AwsEc2,
+            region: REGION.to_owned(),
+            provider_resource_id: Some(provider_resource_id.clone()),
+        }
+    }
+
+    fn managed_device(id: &str) -> TailscaleDevice {
+        TailscaleDevice::new(
+            id,
+            tailscale_hostname(&LaunchId::new(LAUNCH).unwrap()),
+            vec![MANAGED_TAILSCALE_TAG.to_owned()],
+        )
+        .unwrap()
+    }
 
     #[test]
     fn service_probe_prefers_tailscale_ipv6_for_portable_workloads() {
@@ -1036,5 +1310,183 @@ mod tests {
             preferred_tailnet_address(&addresses),
             Some("fd7a:115c:a1e0::8")
         );
+    }
+
+    #[test]
+    fn replayed_ensure_returns_the_same_worker_without_another_launch() {
+        let TestAdapter {
+            adapter,
+            ec2,
+            tailscale,
+        } = test_adapter();
+        let request = launch(ec2_profile(None));
+
+        let first = adapter.ensure_worker(&request).unwrap();
+        let second = adapter.ensure_worker(&request).unwrap();
+
+        assert!(first.created);
+        assert!(!second.created);
+        assert_eq!(first.provider_resource_id, second.provider_resource_id);
+        assert_eq!(ec2.run_calls.lock().unwrap().len(), 1);
+        assert_eq!(*tailscale.auth_key_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn recovery_adopts_an_uncertain_submission_instead_of_launching_a_second_worker() {
+        let TestAdapter {
+            adapter,
+            ec2,
+            tailscale,
+        } = test_adapter();
+        ec2.run_errors
+            .lock()
+            .unwrap()
+            .push_back(ApiError::Ambiguous);
+        let request = launch(ec2_profile(None));
+
+        assert!(matches!(
+            adapter.ensure_worker(&request),
+            Err(AdapterError::SubmissionUncertain)
+        ));
+        assert_eq!(
+            adapter
+                .store()
+                .get(&request.launch.launch_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            LaunchState::Submitted
+        );
+
+        // while the outcome stays unknown the fence holds, so no second instance is created
+        assert!(matches!(
+            adapter.ensure_worker(&request),
+            Err(AdapterError::SubmissionUncertain)
+        ));
+        assert_eq!(ec2.run_calls.lock().unwrap().len(), 1);
+
+        // the uncertain call had in fact crossed the create boundary
+        ec2.resources.lock().unwrap().insert(
+            LAUNCH.to_owned(),
+            ComputeObservation {
+                provider_resource_id: ProviderResourceId::new("i-submitted").unwrap(),
+                state: ComputeState::Active,
+                exit_code: None,
+                state_reason: None,
+            },
+        );
+        let recovered = adapter.ensure_worker(&request).unwrap();
+
+        assert!(!recovered.created);
+        assert_eq!(recovered.provider_resource_id.as_str(), "i-submitted");
+        assert_eq!(ec2.run_calls.lock().unwrap().len(), 1);
+        assert_eq!(*tailscale.auth_key_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn absence_needs_compute_and_tailscale_confirmation_and_rejects_duplicate_devices() {
+        let TestAdapter {
+            adapter,
+            ec2,
+            tailscale,
+        } = test_adapter();
+        let request = launch(ec2_profile(None));
+        let ensured = adapter.ensure_worker(&request).unwrap();
+        let target = target(&ensured.provider_resource_id);
+        tailscale
+            .devices
+            .lock()
+            .unwrap()
+            .push(managed_device("device-exact"));
+
+        assert!(matches!(
+            adapter.prove_absence(&ProveAbsenceRequest {
+                target: target.clone()
+            }),
+            Err(AdapterError::StillPresent)
+        ));
+
+        ec2.resources.lock().unwrap().clear();
+        tailscale
+            .devices
+            .lock()
+            .unwrap()
+            .push(managed_device("device-duplicate"));
+        assert!(matches!(
+            adapter.prove_absence(&ProveAbsenceRequest {
+                target: target.clone()
+            }),
+            Err(AdapterError::AmbiguousTailscaleDevice)
+        ));
+
+        tailscale
+            .devices
+            .lock()
+            .unwrap()
+            .retain(|device| device.id == "device-exact");
+        assert!(matches!(
+            adapter.prove_absence(&ProveAbsenceRequest {
+                target: target.clone()
+            }),
+            Err(AdapterError::TailscaleStillPresent)
+        ));
+
+        tailscale.devices.lock().unwrap().clear();
+        let proof = adapter
+            .prove_absence(&ProveAbsenceRequest { target })
+            .unwrap()
+            .proof;
+
+        assert_eq!(proof.launch_id.as_str(), LAUNCH);
+        assert_eq!(proof.tailscale_device_id.as_deref(), Some("device-exact"));
+        assert_eq!(
+            adapter
+                .store()
+                .get(&request.launch.launch_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            LaunchState::Absent
+        );
+    }
+
+    #[test]
+    fn a_reclaimed_spot_instance_inspects_as_absent_with_a_capacity_interruption() {
+        let TestAdapter { adapter, ec2, .. } = test_adapter();
+        let request = launch(ec2_profile(Some(SpotConfig {
+            additional_instance_types: Vec::new(),
+            fallback: SpotFallback::SpotOnly,
+        })));
+        let ensured = adapter.ensure_worker(&request).unwrap();
+        let inspect = InspectWorkerRequest {
+            target: target(&ensured.provider_resource_id),
+        };
+        set_observation(
+            &ec2,
+            ComputeState::Absent,
+            Some(ComputeStateReason::SpotInterruption),
+        );
+
+        let reclaimed = adapter.inspect_worker_with_service(&inspect, None).unwrap();
+
+        assert_eq!(reclaimed.state, WorkerState::Absent);
+        assert_eq!(
+            reclaimed.interruption,
+            Some(WorkerInterruption::CapacityReclaimed)
+        );
+
+        // an absence without a spot reason is an ordinary disappearance
+        set_observation(&ec2, ComputeState::Absent, None);
+        let vanished = adapter.inspect_worker_with_service(&inspect, None).unwrap();
+
+        assert_eq!(vanished.state, WorkerState::Absent);
+        assert_eq!(vanished.interruption, None);
+    }
+
+    fn set_observation(ec2: &FakeEc2, state: ComputeState, reason: Option<ComputeStateReason>) {
+        let mut resources = ec2.resources.lock().unwrap();
+        let observation = resources.get_mut(LAUNCH).unwrap();
+        observation.state = state;
+        observation.state_reason = reason;
     }
 }
