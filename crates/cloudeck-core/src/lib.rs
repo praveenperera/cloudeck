@@ -55,7 +55,8 @@ pub use domain::{
     ProgressUnitLabel, QueueRequest, QueueState, QueueSummary, RequestDigest, ResultPolicy,
     ResultSizeLimit, RetryPolicy, WorkAssignment, WorkFailureCategory, WorkPayloadDigest,
     WorkProgress, WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec,
-    WorkUnitState, WorkerId, WorkerState, WorkerSummary, WorkloadRevision, capability_digest,
+    WorkUnitState, WorkerId, WorkerLogStream, WorkerState, WorkerSummary, WorkerTelemetrySample,
+    WorkloadRevision, capability_digest,
 };
 pub use managed::{
     AbsenceProof, AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId,
@@ -71,9 +72,10 @@ pub use managed::{
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
     CompletedUnitResult, CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
-    MAX_FAILURE_REASON_BYTES, MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS,
-    MAX_UNIT_RESULT_PAGE_BYTES, MAX_UNIT_RESULTS, MAX_UNIT_SUMMARIES, MaxActiveLeasesSetOutcome,
-    MutationReceipt, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
+    MAX_FAILURE_REASON_BYTES, MAX_LOG_CHUNKS_PER_PUSH, MAX_LOG_LINE_BYTES, MAX_REQUEUE_UNITS,
+    MAX_UNIT_INSPECTION_EVENTS, MAX_UNIT_RESULT_PAGE_BYTES, MAX_UNIT_RESULTS, MAX_UNIT_SUMMARIES,
+    MAX_WORKER_LOG_LINES, MaxActiveLeasesSetOutcome, MutationReceipt,
+    PublishWorkerObservationRequest, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
     QueueClaimModeSetOutcome, QueueControls, QueueControlsRequest, QueueSummaryRequest,
     RegisterWorkerRequest, RenewLeaseRequest, RenewalOutcome, RequeueOutcome,
     RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
@@ -81,7 +83,8 @@ pub use protocol::{
     UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkFailureReason,
     WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
     WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure, WorkUnitInspection,
-    WorkUnitSummary, WorkUnitSummaryStatus, WorkerSummariesRequest,
+    WorkUnitSummary, WorkUnitSummaryStatus, WorkerLogChunk, WorkerLogLine, WorkerLogPage,
+    WorkerLogsRequest, WorkerSummariesRequest,
 };
 pub use provider::{
     EnsureWorkerRequest, EnsureWorkerResponse, InspectWorkerRequest, InspectWorkerResponse,

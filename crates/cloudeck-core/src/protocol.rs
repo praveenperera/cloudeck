@@ -9,13 +9,19 @@ use thiserror::Error;
 use crate::domain::{
     LeaseId, MAX_RESULT_BYTES, MaximumActiveLeases, MutationId, QueueSummary, ResultPolicy,
     WorkAssignment, WorkFailureCategory, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkUnitId,
-    WorkUnitState, WorkerId, WorkerSummary,
+    WorkUnitState, WorkerId, WorkerLogStream, WorkerSummary, WorkerTelemetrySample,
 };
 
 /// Current durable leased-work protocol major version
 pub const WORK_PROTOCOL_VERSION: u16 = 1;
 /// Maximum UTF-8 bytes in a worker failure reason
 pub const MAX_FAILURE_REASON_BYTES: usize = 1_024;
+/// Maximum UTF-8 bytes in one worker log line
+pub const MAX_LOG_LINE_BYTES: usize = 1_024;
+/// Maximum log lines in one worker observation push
+pub const MAX_LOG_CHUNKS_PER_PUSH: usize = 64;
+/// Maximum log lines returned by one operator worker-log request
+pub const MAX_WORKER_LOG_LINES: u16 = 256;
 /// Maximum unit identifiers in one explicit operator requeue request
 pub const MAX_REQUEUE_UNITS: usize = 10_000;
 /// Maximum unit events returned by one operator inspection
@@ -80,6 +86,10 @@ impl<'de> Deserialize<'de> for WorkProtocolRequest {
             WorkActionName::SetQueueClaimMode => {
                 decode_action(payload, WorkAction::SetQueueClaimMode)
             }
+            WorkActionName::PublishWorkerObservation => {
+                decode_action(payload, WorkAction::PublishWorkerObservation)
+            }
+            WorkActionName::WorkerLogs => decode_action(payload, WorkAction::WorkerLogs),
         }
         .map_err(de::Error::custom)?;
 
@@ -128,6 +138,8 @@ enum WorkActionName {
     Requeue,
     SetMaxActiveLeases,
     SetQueueClaimMode,
+    PublishWorkerObservation,
+    WorkerLogs,
 }
 
 /// Operations supported by a version-1 leased-work service
@@ -168,6 +180,10 @@ pub enum WorkAction {
     SetMaxActiveLeases(SetMaxActiveLeasesRequest),
     /// Set whether new claims are open or paused through operator authority
     SetQueueClaimMode(SetQueueClaimModeRequest),
+    /// Record a worker hardware telemetry sample and bounded log lines
+    PublishWorkerObservation(PublishWorkerObservationRequest),
+    /// Inspect a bounded page of a worker's retained log lines
+    WorkerLogs(WorkerLogsRequest),
 }
 
 impl WorkAction {
@@ -183,6 +199,7 @@ impl WorkAction {
                 | Self::UnitSummaries(_)
                 | Self::UnitResults(_)
                 | Self::UnitInspection(_)
+                | Self::WorkerLogs(_)
         )
     }
 
@@ -207,6 +224,8 @@ impl WorkAction {
             Self::Requeue(_) => "requeue",
             Self::SetMaxActiveLeases(_) => "set_max_active_leases",
             Self::SetQueueClaimMode(_) => "set_queue_claim_mode",
+            Self::PublishWorkerObservation(_) => "publish_worker_observation",
+            Self::WorkerLogs(_) => "worker_logs",
         }
     }
 }
@@ -473,6 +492,76 @@ pub struct HeartbeatRequest {
     pub worker_id: WorkerId,
     /// Idempotency identity for this observation
     pub mutation_id: MutationId,
+}
+
+/// One bounded worker log line with a per-worker monotonic sequence
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerLogChunk {
+    /// Per-worker strictly increasing line sequence
+    pub sequence: u64,
+    /// Origin stream for the line
+    pub stream: WorkerLogStream,
+    /// Line time as Unix time in whole seconds
+    pub observed_at_unix_seconds: i64,
+    /// Sanitized bounded log text without control characters
+    pub text: String,
+}
+
+impl WorkerLogChunk {
+    /// Validates the sanitized bounded line text
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.text.is_empty()
+            || self.text.len() > MAX_LOG_LINE_BYTES
+            || self.text.chars().any(char::is_control)
+        {
+            return Err(WorkProtocolValueError::InvalidLogLine);
+        }
+        Ok(())
+    }
+}
+
+/// Idempotent worker hardware telemetry and log push
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishWorkerObservationRequest {
+    /// Queue protected by the HTTP credential
+    pub queue_id: WorkQueueId,
+    /// Authenticated worker reporting the observation
+    pub worker_id: WorkerId,
+    /// Idempotency identity for this observation delivery
+    pub mutation_id: MutationId,
+    /// Latest hardware and provider telemetry, when the worker collected any
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<WorkerTelemetrySample>,
+    /// Bounded log lines with strictly increasing sequences
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<WorkerLogChunk>,
+}
+
+impl PublishWorkerObservationRequest {
+    /// Validates the telemetry sample and the bounded monotonic log batch
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry
+                .validate()
+                .map_err(|_| WorkProtocolValueError::InvalidTelemetrySample)?;
+        }
+        if self.logs.len() > MAX_LOG_CHUNKS_PER_PUSH {
+            return Err(WorkProtocolValueError::InvalidLogChunkCount {
+                actual: self.logs.len(),
+            });
+        }
+        let mut previous: Option<u64> = None;
+        for chunk in &self.logs {
+            chunk.validate()?;
+            if previous.is_some_and(|last| chunk.sequence <= last) {
+                return Err(WorkProtocolValueError::NonMonotonicLogSequence);
+            }
+            previous = Some(chunk.sequence);
+        }
+        Ok(())
+    }
 }
 
 /// Read-only queue summary request
@@ -765,6 +854,59 @@ pub struct WorkUnitInspection {
     pub next_event_sequence: u64,
 }
 
+/// Bounded operator-only request for one worker's retained log tail
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerLogsRequest {
+    /// Queue containing the worker
+    pub queue_id: WorkQueueId,
+    /// Worker whose retained log tail is inspected
+    pub worker_id: WorkerId,
+    /// Return lines with a larger sequence
+    #[serde(default)]
+    pub after_sequence: u64,
+    /// Maximum log lines to return
+    pub limit: u16,
+}
+
+impl WorkerLogsRequest {
+    /// Validates the nonzero bounded log page size
+    pub fn validate(&self) -> Result<(), WorkProtocolValueError> {
+        if self.limit == 0 || self.limit > MAX_WORKER_LOG_LINES {
+            return Err(WorkProtocolValueError::InvalidWorkerLogLimit { actual: self.limit });
+        }
+        Ok(())
+    }
+}
+
+/// One retained worker log line returned to an operator
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerLogLine {
+    /// Per-worker monotonic line sequence
+    pub sequence: u64,
+    /// Origin stream for the line
+    pub stream: WorkerLogStream,
+    /// Line time as Unix time in whole seconds
+    pub observed_at_unix_seconds: i64,
+    /// Sanitized bounded log text
+    pub text: String,
+}
+
+/// One bounded ascending page of a worker's retained log lines
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerLogPage {
+    /// Owning queue
+    pub queue_id: WorkQueueId,
+    /// Worker that produced these lines
+    pub worker_id: WorkerId,
+    /// Log lines in ascending sequence order
+    pub lines: Vec<WorkerLogLine>,
+    /// Cursor for a later page, when more lines exist
+    pub next_after_sequence: Option<u64>,
+}
+
 /// Idempotent operator cancellation request
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -871,6 +1013,10 @@ impl<'de> Deserialize<'de> for WorkProtocolResponse {
             WorkResultName::QueueClaimModeSet => {
                 decode_result(payload, WorkResult::QueueClaimModeSet)
             }
+            WorkResultName::WorkerObservationPublished => {
+                decode_result(payload, WorkResult::WorkerObservationPublished)
+            }
+            WorkResultName::WorkerLogs => decode_result(payload, WorkResult::WorkerLogs),
             WorkResultName::Error => decode_result(payload, WorkResult::Error),
         }
         .map_err(de::Error::custom)?;
@@ -920,6 +1066,8 @@ enum WorkResultName {
     Requeued,
     MaxActiveLeasesSet,
     QueueClaimModeSet,
+    WorkerObservationPublished,
+    WorkerLogs,
     Error,
 }
 
@@ -972,6 +1120,10 @@ pub enum WorkResult {
     MaxActiveLeasesSet(MaxActiveLeasesSetOutcome),
     /// Queue claim admission mode was accepted
     QueueClaimModeSet(QueueClaimModeSetOutcome),
+    /// Worker telemetry and log observation was accepted
+    WorkerObservationPublished(MutationReceipt),
+    /// Bounded page of a worker's retained log lines
+    WorkerLogs(WorkerLogPage),
     /// Stable structured service rejection
     Error(WorkProtocolError),
 }
@@ -1261,6 +1413,27 @@ pub enum WorkProtocolValueError {
     /// A supplied unit-state filter repeats one state
     #[error("unit summary state filter contains a duplicate state")]
     DuplicateUnitStateFilter,
+    /// A telemetry sample violates a compiled bound
+    #[error("worker telemetry sample is outside its permitted bounds")]
+    InvalidTelemetrySample,
+    /// A log line is empty, too long, or contains control characters
+    #[error("log line must contain 1 to {MAX_LOG_LINE_BYTES} bytes without control characters")]
+    InvalidLogLine,
+    /// A worker observation carries more than the compiled log-line limit
+    #[error("worker observation contains {actual} log lines; maximum is {MAX_LOG_CHUNKS_PER_PUSH}")]
+    InvalidLogChunkCount {
+        /// Actual log-line count
+        actual: usize,
+    },
+    /// Log lines in one push are not strictly increasing by sequence
+    #[error("worker observation log sequences must strictly increase")]
+    NonMonotonicLogSequence,
+    /// A worker-log request asks for zero or too many lines
+    #[error("worker log limit is {actual}; expected 1 to {MAX_WORKER_LOG_LINES}")]
+    InvalidWorkerLogLimit {
+        /// Requested line count
+        actual: u16,
+    },
 }
 
 #[cfg(test)]
@@ -1269,13 +1442,15 @@ mod tests {
 
     use super::{
         ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, CompletedUnitResult,
-        MutationReceipt, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
-        QueueClaimModeSetOutcome, UnitResultPage, UnitResultsRequest, WorkAction, WorkErrorCode,
-        WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
-        WorkResult, WorkResultBody,
+        MutationReceipt, PublishWorkerObservationRequest, QueueClaimControl,
+        QueueClaimControlRequest, QueueClaimMode, QueueClaimModeSetOutcome, UnitResultPage,
+        UnitResultsRequest, WorkAction, WorkErrorCode, WorkFailureReason, WorkProtocolRequest,
+        WorkProtocolResponse, WorkProtocolValueError, WorkResult, WorkResultBody, WorkerLogChunk,
+        WorkerLogsRequest,
     };
     use crate::domain::{
-        LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId,
+        LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId, WorkerLogStream,
+        WorkerTelemetrySample,
     };
 
     fn queue_id() -> WorkQueueId {
@@ -1521,5 +1696,128 @@ mod tests {
         let code: WorkErrorCode = serde_json::from_str(r#""unknown_unit""#).unwrap();
         assert_eq!(code, WorkErrorCode::UnknownUnit);
         assert_eq!(serde_json::to_string(&code).unwrap(), r#""unknown_unit""#);
+    }
+
+    fn worker_id() -> WorkerId {
+        WorkerId::new("worker-a").unwrap()
+    }
+
+    fn log_chunk(sequence: u64, text: &str) -> WorkerLogChunk {
+        WorkerLogChunk {
+            sequence,
+            stream: WorkerLogStream::Stdout,
+            observed_at_unix_seconds: 1_700_000_000,
+            text: text.to_owned(),
+        }
+    }
+
+    fn telemetry_sample() -> WorkerTelemetrySample {
+        WorkerTelemetrySample {
+            gpu_name: Some("NVIDIA GeForce RTX 4090".to_owned()),
+            gpu_utilization_percent: Some(97),
+            gpu_temperature_celsius: Some(69),
+            gpu_memory_used_mib: Some(21_800),
+            gpu_memory_total_mib: Some(24_564),
+            provider_instance_id: Some("12345".to_owned()),
+            observed_at_unix_seconds: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn publish_worker_observation_round_trips_through_the_envelope() {
+        let request = WorkProtocolRequest::new(WorkAction::PublishWorkerObservation(
+            PublishWorkerObservationRequest {
+                queue_id: queue_id(),
+                worker_id: worker_id(),
+                mutation_id: mutation_id(),
+                telemetry: Some(telemetry_sample()),
+                logs: vec![log_chunk(1, "unit 8841 ok"), log_chunk(2, "unit 8842 ok")],
+            },
+        ));
+
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkProtocolRequest>(&encoded).unwrap(),
+            request
+        );
+        assert!(request.action.is_mutating());
+        assert_eq!(request.action.name(), "publish_worker_observation");
+        let WorkAction::PublishWorkerObservation(inner) = request.action else {
+            panic!("expected publish observation action");
+        };
+        assert!(inner.validate().is_ok());
+    }
+
+    #[test]
+    fn worker_logs_request_is_read_only() {
+        let request = WorkAction::WorkerLogs(WorkerLogsRequest {
+            queue_id: queue_id(),
+            worker_id: worker_id(),
+            after_sequence: 0,
+            limit: super::MAX_WORKER_LOG_LINES,
+        });
+        assert!(!request.is_mutating());
+        assert_eq!(request.name(), "worker_logs");
+    }
+
+    #[test]
+    fn observation_rejects_oversized_and_disordered_batches() {
+        let base = PublishWorkerObservationRequest {
+            queue_id: queue_id(),
+            worker_id: worker_id(),
+            mutation_id: mutation_id(),
+            telemetry: None,
+            logs: vec![log_chunk(2, "second"), log_chunk(1, "first")],
+        };
+        assert!(matches!(
+            base.validate(),
+            Err(WorkProtocolValueError::NonMonotonicLogSequence)
+        ));
+
+        let too_many = PublishWorkerObservationRequest {
+            logs: (0..=super::MAX_LOG_CHUNKS_PER_PUSH as u64)
+                .map(|sequence| log_chunk(sequence, "line"))
+                .collect(),
+            ..base.clone()
+        };
+        assert!(matches!(
+            too_many.validate(),
+            Err(WorkProtocolValueError::InvalidLogChunkCount { .. })
+        ));
+
+        let control_char = PublishWorkerObservationRequest {
+            logs: vec![log_chunk(1, "bad\u{1b}[0m line")],
+            ..base
+        };
+        assert!(matches!(
+            control_char.validate(),
+            Err(WorkProtocolValueError::InvalidLogLine)
+        ));
+    }
+
+    #[test]
+    fn telemetry_sample_rejects_out_of_range_values() {
+        let mut sample = telemetry_sample();
+        sample.gpu_utilization_percent = Some(120);
+        assert!(sample.validate().is_err());
+
+        let mut sample = telemetry_sample();
+        sample.gpu_memory_used_mib = Some(30_000);
+        sample.gpu_memory_total_mib = Some(24_564);
+        assert!(sample.validate().is_err());
+    }
+
+    #[test]
+    fn worker_logs_request_enforces_a_bounded_limit() {
+        let request = WorkerLogsRequest {
+            queue_id: queue_id(),
+            worker_id: worker_id(),
+            after_sequence: 0,
+            limit: 0,
+        };
+        assert!(matches!(
+            request.validate(),
+            Err(WorkProtocolValueError::InvalidWorkerLogLimit { actual: 0 })
+        ));
     }
 }
