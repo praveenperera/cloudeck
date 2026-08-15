@@ -4,7 +4,9 @@ import {
   queueOperationSchema,
   queueOverviewPageSchema,
   unitSummaryPageSchema,
-  unitState
+  unitState,
+  workerLogPageSchema,
+  workerSummarySchema
 } from './domain';
 import { formatDuration, shortId } from './format';
 
@@ -163,6 +165,87 @@ describe('work unit summaries', () => {
     });
 
     expect(parsed.success).toBe(false);
+  });
+});
+
+describe('worker summary observability fields', () => {
+  const base = {
+    worker_id: 'gpu-1',
+    state: 'active' as const,
+    last_seen_unix_seconds: 1_700_000_000,
+    active_unit_id: null,
+    active_lease_id: null,
+    progress: null
+  };
+
+  it('defaults telemetry and counts when an older control plane omits them', () => {
+    const parsed = workerSummarySchema.parse(base);
+    expect(parsed.telemetry).toBeNull();
+    expect(parsed.failed_attempts).toBe(0);
+    expect(parsed.retryable_failed_attempts).toBe(0);
+    expect(parsed.expired_attempts).toBe(0);
+  });
+
+  it('accepts a full telemetry sample and failure counts', () => {
+    const parsed = workerSummarySchema.parse({
+      ...base,
+      telemetry: {
+        gpu_name: 'NVIDIA GeForce RTX 4090',
+        gpu_utilization_percent: 97,
+        gpu_temperature_celsius: 69,
+        gpu_memory_used_mib: 21_800,
+        gpu_memory_total_mib: 24_564,
+        provider_instance_id: '12345',
+        observed_at_unix_seconds: 1_700_000_000
+      },
+      failed_attempts: 2,
+      expired_attempts: 1
+    });
+    expect(parsed.telemetry?.gpu_utilization_percent).toBe(97);
+    expect(parsed.failed_attempts).toBe(2);
+    expect(parsed.expired_attempts).toBe(1);
+  });
+
+  it('rejects an out-of-range utilization value', () => {
+    const parsed = workerSummarySchema.safeParse({
+      ...base,
+      telemetry: {
+        gpu_name: null,
+        gpu_utilization_percent: 150,
+        gpu_temperature_celsius: null,
+        gpu_memory_used_mib: null,
+        gpu_memory_total_mib: null,
+        provider_instance_id: null,
+        observed_at_unix_seconds: 1_700_000_000
+      }
+    });
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe('worker log page', () => {
+  it('parses a cursor page and rejects an unknown stream', () => {
+    const page = workerLogPageSchema.parse({
+      queue_id: queueId,
+      worker_id: 'gpu-1',
+      lines: [
+        { sequence: 1, stream: 'stdout', observed_at_unix_seconds: 1_700_000_000, text: 'ok' },
+        { sequence: 2, stream: 'system', observed_at_unix_seconds: 1_700_000_001, text: 'idle' }
+      ],
+      next_after_sequence: 2
+    });
+    expect(page.lines).toHaveLength(2);
+    expect(page.next_after_sequence).toBe(2);
+
+    const rejected = workerLogPageSchema.safeParse({
+      queue_id: queueId,
+      worker_id: 'gpu-1',
+      lines: [
+        { sequence: 1, stream: 'trace', observed_at_unix_seconds: 1_700_000_000, text: 'ok' }
+      ],
+      next_after_sequence: null
+    });
+    expect(rejected.success).toBe(false);
   });
 });
 

@@ -3,10 +3,12 @@
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { page } from '$app/state';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+  import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import CirclePause from '@lucide/svelte/icons/circle-pause';
   import CirclePlay from '@lucide/svelte/icons/circle-play';
+  import Cpu from '@lucide/svelte/icons/cpu';
   import Gauge from '@lucide/svelte/icons/gauge';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
@@ -20,16 +22,19 @@
     maxActiveLeasesSetOutcomeSchema,
     mutationReceiptSchema,
     operatorStatusSchema,
+    providerInstanceStateSchema,
     requeueOutcomeSchema,
     unitInspectionSchema,
     unitSummaryPageSchema,
     type CatalogEntry,
     type ClaimMode,
     type OperatorStatus,
+    type ProviderInstanceState,
     type UnitInspection,
     type UnitState,
     type UnitSummary,
-    type UnitSummaryPage
+    type UnitSummaryPage,
+    type WorkerSummary
   } from '$lib/domain';
   import {
     createPendingMutation,
@@ -42,13 +47,23 @@
   } from '$lib/pending-mutation';
   import { acceptsClaimModeChange, isTerminalQueueState } from '$lib/queue-triage';
   import {
+    formatClockTime,
     formatCount,
     formatDuration,
+    formatPercent,
     formatRate,
+    formatTemperature,
     formatTime,
     shortId,
     titleCase
   } from '$lib/format';
+  import {
+    failureLabel,
+    gpuMemoryLabel,
+    gpuSummary,
+    progressFraction,
+    telemetryIsFresh
+  } from '$lib/worker-view';
   import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert';
   import * as AlertDialog from '$lib/components/ui/alert-dialog';
   import { Badge, type BadgeVariant } from '$lib/components/ui/badge';
@@ -64,6 +79,7 @@
   import CopyIdButton from '$lib/components/copy-id-button.svelte';
   import QueueOperations from '$lib/components/queue-operations.svelte';
   import QueueStateBadge from '$lib/components/queue-state-badge.svelte';
+  import WorkerLogs from '$lib/components/worker-logs.svelte';
   import * as Table from '$lib/components/ui/table';
 
   const queueId = page.params.queueId as string;
@@ -92,6 +108,37 @@
   let cancelOpen = $state(false);
   let leaseLimitOpen = $state(false);
   let leaseLimitValue = $state(1);
+  let expandedWorkerId = $state<string | null>(null);
+  let nowUnixSeconds = $state(Math.floor(Date.now() / 1000));
+  let providerStates = $state<Record<string, ProviderInstanceState | null>>({});
+
+  function toggleWorker(worker: WorkerSummary) {
+    expandedWorkerId = expandedWorkerId === worker.worker_id ? null : worker.worker_id;
+    if (expandedWorkerId === worker.worker_id) void loadProviderState(worker);
+  }
+
+  // provider state is a live read from the GPU host, so it is fetched only for
+  // an expanded worker that reported an instance id
+  async function loadProviderState(worker: WorkerSummary) {
+    const instanceId = worker.telemetry?.provider_instance_id;
+    if (!instanceId) return;
+    try {
+      const state = await apiRequest(
+        `/api/queues/${queueId}/workers/${encodeURIComponent(worker.worker_id)}/provider?instance_id=${encodeURIComponent(instanceId)}`,
+        providerInstanceStateSchema
+      );
+      providerStates = { ...providerStates, [worker.worker_id]: state };
+    } catch {
+      providerStates = { ...providerStates, [worker.worker_id]: null };
+    }
+  }
+
+  function temperatureTone(celsius: number | null): string {
+    if (celsius === null) return 'text-muted-foreground';
+    if (celsius >= 85) return 'text-destructive';
+    if (celsius >= 78) return 'text-warn';
+    return 'text-ok';
+  }
 
   function unitVariant(state: UnitState): BadgeVariant {
     if (state === 'failed') return 'destructive';
@@ -364,9 +411,15 @@
       sessionStorage.removeItem(pendingKey);
     }
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void Promise.all([loadStatus(), loadCatalogEntry()]);
+      if (document.visibilityState !== 'visible') return;
+      nowUnixSeconds = Math.floor(Date.now() / 1000);
+      const tasks = [loadStatus(), loadCatalogEntry()];
+      // stream completed units in only when it cannot disturb an operator who is
+      // paging, filtering, or inspecting a specific unit
+      if (afterOrdinal === null && selected.length === 0 && !inspectionOpen && !unitsLoading) {
+        tasks.push(loadUnits());
       }
+      void Promise.all(tasks);
     }, 2_000);
     return () => window.clearInterval(timer);
   });
@@ -492,91 +545,229 @@
   {/if}
 
   {#if loading}
-    <div class="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      {#each [1, 2, 3, 4] as item (item)}<Skeleton class="h-28 rounded-xl" />{/each}
+    <div class="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      {#each [1, 2, 3, 4, 5] as item (item)}<Skeleton class="h-28 rounded-lg" />{/each}
     </div>
   {:else if status}
-    <div class="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div class="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
       <Card.Root>
-        <Card.Header
-          ><Card.Description>Completed</Card.Description><Card.Title
+        <Card.Header>
+          <Card.Description class="font-mono text-[0.7rem] tracking-widest uppercase"
+            >Completed</Card.Description
+          >
+          <Card.Title class="font-mono tabular-nums"
             >{formatCount(status.summary.completed_units)} / {formatCount(
               status.summary.total_units
             )}</Card.Title
-          ></Card.Header
-        >
+          >
+        </Card.Header>
         <Card.Content><Progress value={completion()} /></Card.Content>
       </Card.Root>
-      <Card.Root
-        ><Card.Header
-          ><Card.Description>Remaining</Card.Description><Card.Title
+      <Card.Root>
+        <Card.Header>
+          <Card.Description class="font-mono text-[0.7rem] tracking-widest uppercase"
+            >Remaining</Card.Description
+          >
+          <Card.Title class="font-mono tabular-nums"
             >{formatCount(status.summary.pending_units + status.summary.leased_units)}</Card.Title
-          ></Card.Header
-        ><Card.Content class="text-muted-foreground text-sm"
+          >
+        </Card.Header>
+        <Card.Content class="text-muted-foreground text-sm"
           >{formatCount(status.summary.leased_units)} leased</Card.Content
-        ></Card.Root
-      >
-      <Card.Root
-        ><Card.Header
-          ><Card.Description>Aggregate rate</Card.Description><Card.Title
+        >
+      </Card.Root>
+      <Card.Root>
+        <Card.Header>
+          <Card.Description class="font-mono text-[0.7rem] tracking-widest uppercase"
+            >Rate</Card.Description
+          >
+          <Card.Title class="text-primary font-mono tabular-nums"
             >{formatRate(status.summary.aggregate_rate)}</Card.Title
-          ></Card.Header
-        ><Card.Content class="text-muted-foreground text-sm"
+          >
+        </Card.Header>
+        <Card.Content class="text-muted-foreground text-sm"
           >ETA {formatDuration(status.summary.eta_seconds)}</Card.Content
-        ></Card.Root
-      >
-      <Card.Root
-        ><Card.Header
-          ><Card.Description>Workers</Card.Description><Card.Title
+        >
+      </Card.Root>
+      <Card.Root>
+        <Card.Header>
+          <Card.Description class="font-mono text-[0.7rem] tracking-widest uppercase"
+            >Workers</Card.Description
+          >
+          <Card.Title class="font-mono tabular-nums"
             >{formatCount(status.summary.active_workers)} active</Card.Title
-          ></Card.Header
-        ><Card.Content class="text-muted-foreground text-sm"
+          >
+        </Card.Header>
+        <Card.Content class="text-muted-foreground text-sm"
           >{formatCount(status.summary.stale_workers)} stale</Card.Content
-        ></Card.Root
-      >
+        >
+      </Card.Root>
+      <Card.Root>
+        <Card.Header>
+          <Card.Description class="font-mono text-[0.7rem] tracking-widest uppercase"
+            >Failures</Card.Description
+          >
+          <Card.Title
+            class="font-mono tabular-nums {status.summary.failed_units > 0
+              ? 'text-destructive'
+              : ''}">{formatCount(status.summary.failed_units)}</Card.Title
+          >
+        </Card.Header>
+        <Card.Content class="text-muted-foreground text-sm"
+          >{formatCount(status.summary.reschedule_count)} rescheduled</Card.Content
+        >
+      </Card.Root>
     </div>
 
-    <Card.Root class="mb-6">
-      <Card.Header
-        ><Card.Title>Workers</Card.Title><Card.Description
-          >Current leases and worker-reported progress</Card.Description
-        ></Card.Header
-      >
+    <Card.Root class="mb-6 gap-0 py-0">
+      <Card.Header class="flex-row items-center justify-between gap-2 border-b py-3">
+        <div>
+          <Card.Title class="font-mono text-sm tracking-widest uppercase">Workers</Card.Title>
+          <Card.Description class="text-xs"
+            >GPU telemetry, live progress, and streaming logs</Card.Description
+          >
+        </div>
+        <Cpu class="text-muted-foreground size-4" />
+      </Card.Header>
       <Card.Content class="overflow-x-auto p-0">
         <Table.Root>
-          <Table.Header
-            ><Table.Row
-              ><Table.Head>Worker</Table.Head><Table.Head>State</Table.Head><Table.Head
-                >Active unit</Table.Head
-              ><Table.Head>Progress</Table.Head><Table.Head>Last seen</Table.Head></Table.Row
-            ></Table.Header
-          >
+          <Table.Header>
+            <Table.Row class="hover:bg-transparent">
+              <Table.Head class="font-mono text-[0.7rem] tracking-widest uppercase"
+                >Worker</Table.Head
+              >
+              <Table.Head class="font-mono text-[0.7rem] tracking-widest uppercase">GPU</Table.Head>
+              <Table.Head class="font-mono text-[0.7rem] tracking-widest uppercase"
+                >Progress</Table.Head
+              >
+              <Table.Head class="font-mono text-[0.7rem] tracking-widest uppercase"
+                >Failures</Table.Head
+              >
+              <Table.Head class="font-mono text-[0.7rem] tracking-widest uppercase"
+                >Last seen</Table.Head
+              >
+              <Table.Head class="w-10"></Table.Head>
+            </Table.Row>
+          </Table.Header>
           <Table.Body>
             {#if status.workers.length === 0}
-              <Table.Row
-                ><Table.Cell colspan={5} class="text-muted-foreground h-20 text-center"
+              <Table.Row>
+                <Table.Cell colspan={6} class="text-muted-foreground h-20 text-center"
                   >No workers have reported status.</Table.Cell
-                ></Table.Row
-              >
+                >
+              </Table.Row>
             {:else}
               {#each status.workers as worker (worker.worker_id)}
-                <Table.Row>
-                  <Table.Cell class="font-medium">{worker.worker_id}</Table.Cell>
+                {@const telemetry = worker.telemetry}
+                {@const gpu = gpuSummary(telemetry, nowUnixSeconds)}
+                {@const memory = gpuMemoryLabel(telemetry)}
+                {@const utilization =
+                  telemetry && telemetryIsFresh(telemetry, nowUnixSeconds)
+                    ? telemetry.gpu_utilization_percent
+                    : null}
+                {@const fraction = progressFraction(worker.progress)}
+                {@const failures = failureLabel(worker)}
+                {@const provider = providerStates[worker.worker_id]}
+                {@const expanded = expandedWorkerId === worker.worker_id}
+                <Table.Row class="border-b-0">
+                  <Table.Cell class="align-top">
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="size-2 shrink-0 rounded-full {worker.state === 'active'
+                          ? 'bg-primary'
+                          : 'bg-muted-foreground/40'}"
+                        title={titleCase(worker.state)}
+                      ></span>
+                      <span class="font-mono text-sm font-medium">{worker.worker_id}</span>
+                    </div>
+                    {#if telemetry?.provider_instance_id}
+                      <div class="text-muted-foreground mt-1 pl-4 font-mono text-xs">
+                        vast {telemetry.provider_instance_id}{#if provider?.state}
+                          · <span class="text-ok">{provider.state}</span>{/if}
+                      </div>
+                    {/if}
+                  </Table.Cell>
+                  <Table.Cell class="align-top">
+                    {#if gpu}
+                      <div class="flex items-center gap-2">
+                        <div class="bg-muted h-1.5 w-14 shrink-0 overflow-hidden rounded-full">
+                          <div
+                            class="bg-primary h-full rounded-full transition-all"
+                            style="width: {utilization ?? 0}%"
+                          ></div>
+                        </div>
+                        <span class="font-mono text-sm tabular-nums">
+                          {formatPercent(utilization)}
+                          <span class={temperatureTone(telemetry?.gpu_temperature_celsius ?? null)}
+                            >· {formatTemperature(telemetry?.gpu_temperature_celsius ?? null)}</span
+                          >
+                        </span>
+                      </div>
+                      <div class="text-muted-foreground mt-1 font-mono text-xs">
+                        {telemetry?.gpu_name ?? 'GPU'}{#if memory}
+                          · {memory}{/if}
+                      </div>
+                    {:else}
+                      <span class="text-muted-foreground font-mono text-sm">—</span>
+                    {/if}
+                  </Table.Cell>
+                  <Table.Cell class="align-top">
+                    {#if worker.progress && fraction !== null}
+                      <div class="grid w-40 gap-1">
+                        <Progress value={fraction * 100} class="h-1.5" />
+                        <span class="text-muted-foreground font-mono text-xs tabular-nums">
+                          {formatCount(worker.progress.completed_units)} / {formatCount(
+                            worker.progress.total_units ?? 0
+                          )} · {formatRate(worker.progress.rate)}
+                        </span>
+                      </div>
+                    {:else if worker.progress}
+                      <span class="font-mono text-sm tabular-nums"
+                        >{formatCount(worker.progress.completed_units)} · {formatRate(
+                          worker.progress.rate
+                        )}</span
+                      >
+                    {:else if worker.active_unit_id}
+                      <span class="text-muted-foreground font-mono text-xs"
+                        >{worker.active_unit_id}</span
+                      >
+                    {:else}
+                      <span class="text-muted-foreground font-mono text-sm">—</span>
+                    {/if}
+                  </Table.Cell>
+                  <Table.Cell class="align-top">
+                    {#if failures}
+                      <span class="text-destructive font-mono text-sm tabular-nums">{failures}</span
+                      >
+                    {:else}
+                      <span class="text-muted-foreground font-mono text-sm">—</span>
+                    {/if}
+                  </Table.Cell>
                   <Table.Cell
-                    ><Badge variant={worker.state === 'active' ? 'default' : 'outline'}
-                      >{titleCase(worker.state)}</Badge
-                    ></Table.Cell
+                    class="align-top font-mono text-xs whitespace-nowrap"
+                    title={formatTime(worker.last_seen_unix_seconds)}
+                    >{formatClockTime(worker.last_seen_unix_seconds)}</Table.Cell
                   >
-                  <Table.Cell class="font-mono text-xs">{worker.active_unit_id ?? '—'}</Table.Cell>
-                  <Table.Cell
-                    >{worker.progress
-                      ? `${formatCount(worker.progress.completed_units)} · ${formatRate(worker.progress.rate)}`
-                      : '—'}</Table.Cell
-                  >
-                  <Table.Cell class="whitespace-nowrap"
-                    >{formatTime(worker.last_seen_unix_seconds)}</Table.Cell
-                  >
+                  <Table.Cell class="align-top">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      onclick={() => toggleWorker(worker)}
+                      aria-label={expanded ? 'Hide logs' : 'Show logs'}
+                    >
+                      <ChevronDown
+                        class="size-4 transition-transform {expanded ? 'rotate-180' : ''}"
+                      />
+                    </Button>
+                  </Table.Cell>
                 </Table.Row>
+                {#if expanded}
+                  <Table.Row class="hover:bg-transparent">
+                    <Table.Cell colspan={6} class="bg-muted/20 p-3">
+                      <WorkerLogs {queueId} workerId={worker.worker_id} />
+                    </Table.Cell>
+                  </Table.Row>
+                {/if}
               {/each}
             {/if}
           </Table.Body>
@@ -773,7 +964,7 @@
 </Dialog.Root>
 
 <Sheet.Root bind:open={inspectionOpen}>
-  <Sheet.Content class="w-full overflow-y-auto sm:max-w-xl">
+  <Sheet.Content class="w-full overflow-y-auto sm:max-w-xl lg:max-w-3xl">
     <Sheet.Header
       ><Sheet.Title>Work unit details</Sheet.Title><Sheet.Description
         >{inspection?.unit_id ?? 'Loading unit data'}</Sheet.Description

@@ -8,6 +8,7 @@ declare global {
         CLOUDECK_API?: { fetch(request: Request): Promise<Response> };
         CLOUDECK_API_BASE_URL?: string;
         CLOUDECK_OPERATOR_TOKEN?: string;
+        VAST_API_KEY?: string;
       };
     }
   }

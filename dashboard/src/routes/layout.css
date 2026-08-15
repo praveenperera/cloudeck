@@ -22,56 +22,44 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
+  --color-console-inset: var(--console-inset);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --radius-sm: calc(var(--radius) - 3px);
+  --radius-md: calc(var(--radius) - 1px);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 3px);
+  --font-mono:
+    'JetBrains Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono',
+    monospace;
 }
 
+/* Dark mission-control console: this dashboard commits to one instrument-panel
+   look in every scheme rather than a light and dark pair */
 :root {
-  color-scheme: light dark;
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.205 0 0);
-    --popover-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.922 0 0);
-    --primary-foreground: oklch(0.205 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: oklch(1 0 0 / 12%);
-    --input: oklch(1 0 0 / 16%);
-    --ring: oklch(0.556 0 0);
-  }
+  color-scheme: dark;
+  --radius: 0.35rem;
+  --background: oklch(0.16 0.015 255);
+  --foreground: oklch(0.93 0.008 240);
+  --card: oklch(0.2 0.018 255);
+  --card-foreground: oklch(0.93 0.008 240);
+  --popover: oklch(0.19 0.018 255);
+  --popover-foreground: oklch(0.93 0.008 240);
+  --primary: oklch(0.85 0.19 156);
+  --primary-foreground: oklch(0.18 0.03 255);
+  --secondary: oklch(0.26 0.02 255);
+  --secondary-foreground: oklch(0.93 0.008 240);
+  --muted: oklch(0.24 0.015 255);
+  --muted-foreground: oklch(0.69 0.018 245);
+  --accent: oklch(0.29 0.02 255);
+  --accent-foreground: oklch(0.95 0.008 240);
+  --destructive: oklch(0.64 0.2 22);
+  --border: oklch(0.92 0.02 240 / 12%);
+  --input: oklch(0.92 0.02 240 / 16%);
+  --ring: oklch(0.85 0.19 156 / 55%);
+  --console-inset: oklch(0.13 0.014 255);
+  --ok: oklch(0.83 0.17 156);
+  --warn: oklch(0.83 0.15 78);
 }
 
 @layer base {
@@ -89,6 +77,9 @@
       BlinkMacSystemFont,
       'Segoe UI',
       sans-serif;
+    background-image: radial-gradient(oklch(0.85 0.19 156 / 4%) 1px, transparent 1px);
+    background-size: 22px 22px;
+    background-attachment: fixed;
   }
 
   button,
@@ -96,5 +87,10 @@
   input,
   select {
     @apply focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none;
+  }
+
+  /* the console reads numbers as instruments: tabular, tracked, monospace */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }

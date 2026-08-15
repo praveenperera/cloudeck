@@ -56,6 +56,22 @@ export const queueSummarySchema = z
   })
   .strict();
 
+export const workerLogStreamSchema = z.enum(['stdout', 'stderr', 'system']);
+
+export const workerTelemetrySchema = z
+  .object({
+    gpu_name: z.string().min(1).max(128).nullable(),
+    gpu_utilization_percent: z.number().int().min(0).max(100).nullable(),
+    gpu_temperature_celsius: z.number().int().min(-50).max(150).nullable(),
+    gpu_memory_used_mib: count.nullable(),
+    gpu_memory_total_mib: count.nullable(),
+    provider_instance_id: z.string().min(1).max(64).nullable(),
+    observed_at_unix_seconds: unixSeconds
+  })
+  .strict();
+
+// telemetry and the per-worker counts are tolerated as absent so this schema
+// parses an older control plane that has not deployed the observability fields
 export const workerSummarySchema = z
   .object({
     worker_id: z.string().min(1).max(128),
@@ -63,7 +79,37 @@ export const workerSummarySchema = z
     last_seen_unix_seconds: unixSeconds,
     active_unit_id: z.string().min(1).max(128).nullable(),
     active_lease_id: leaseId.nullable(),
-    progress: progressSchema.nullable()
+    progress: progressSchema.nullable(),
+    telemetry: workerTelemetrySchema.nullable().optional().default(null),
+    failed_attempts: count.optional().default(0),
+    retryable_failed_attempts: count.optional().default(0),
+    expired_attempts: count.optional().default(0)
+  })
+  .strict();
+
+export const workerLogLineSchema = z
+  .object({
+    sequence: count,
+    stream: workerLogStreamSchema,
+    observed_at_unix_seconds: unixSeconds,
+    text: z.string().min(1).max(1024)
+  })
+  .strict();
+
+export const workerLogPageSchema = z
+  .object({
+    queue_id: uuidV7,
+    worker_id: z.string().min(1).max(128),
+    lines: z.array(workerLogLineSchema),
+    next_after_sequence: count.nullable()
+  })
+  .strict();
+
+export const providerInstanceStateSchema = z
+  .object({
+    instance_id: z.string().min(1).max(64),
+    state: z.string().min(1).max(64).nullable(),
+    gpu_name: z.string().min(1).max(128).nullable()
   })
   .strict();
 
@@ -308,6 +354,11 @@ export type QueueState = z.infer<typeof queueStateSchema>;
 export type UnitState = z.infer<typeof unitStateSchema>;
 export type QueueSummary = z.infer<typeof queueSummarySchema>;
 export type WorkerSummary = z.infer<typeof workerSummarySchema>;
+export type WorkerTelemetry = z.infer<typeof workerTelemetrySchema>;
+export type WorkerLogStream = z.infer<typeof workerLogStreamSchema>;
+export type WorkerLogLine = z.infer<typeof workerLogLineSchema>;
+export type WorkerLogPage = z.infer<typeof workerLogPageSchema>;
+export type ProviderInstanceState = z.infer<typeof providerInstanceStateSchema>;
 export type ClaimMode = z.infer<typeof claimModeSchema>;
 export type OperatorStatus = z.infer<typeof operatorStatusSchema>;
 export type QueueControls = z.infer<typeof queueControlsSchema>;

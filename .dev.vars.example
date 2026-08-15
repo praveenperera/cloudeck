@@ -4,6 +4,9 @@ CLOUDECK_API_BASE_URL=https://cloudeck.avencera.workers.dev
 CLOUDECK_ACCESS_TEAM_DOMAIN=https://replace-with-team-name.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=replace-with-64-character-access-application-audience
 CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
+# optional: a read-only Vast.ai key restricted to instance reads, used only by
+# the dashboard server to show live GPU instance state for a worker
+VAST_API_KEY=replace-with-a-read-only-vast-instance-read-key
 CLOUDECK_BOOTSTRAP_SIGNING_KEY=replace-with-one-32-byte-or-longer-visible-ascii-value
 CLOUDECK_PUBLIC_URL=https://cloudeck.example.workers.dev
 CLOUDECK_MODAL_PROVIDER_URL=https://example--cloudeck-modal-provider-api.modal.run

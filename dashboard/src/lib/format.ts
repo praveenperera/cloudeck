@@ -32,6 +32,12 @@ export function formatTimestamp(seconds: number): string {
   return new Date(seconds * 1000).toISOString();
 }
 
+export function formatClockTime(seconds: number): string {
+  return new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' }).format(
+    new Date(seconds * 1000)
+  );
+}
+
 // steps are ordered by size so the first match owns the unit that reads best
 const RELATIVE_STEPS: Array<{ limit: number; divisor: number; unit: Intl.RelativeTimeFormatUnit }> =
   [
@@ -57,4 +63,18 @@ export function formatRelativeTime(seconds: number, nowUnixSeconds: number): str
 
 export function titleCase(value: string): string {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+export function formatPercent(value: number | null): string {
+  return value === null ? '—' : `${Math.round(value)}%`;
+}
+
+export function formatTemperature(celsius: number | null): string {
+  return celsius === null ? '—' : `${Math.round(celsius)}°C`;
+}
+
+export function formatMib(mib: number | null): string {
+  if (mib === null) return '—';
+  if (mib < 1024) return `${mib} MiB`;
+  return `${(mib / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} GiB`;
 }
