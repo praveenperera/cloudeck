@@ -23,7 +23,7 @@
 //! ```text
 //! {"cancellation":"cooperative","max_payload_bytes":65536,"max_result_bytes":1048576,
 //! "progress":{"kind":"bounded_counter","unit":"candidates"},"proof_schemas":[1],
-//! "protocol_versions":[1],"request_schemas":[2],"result_schemas":[1],
+//! "protocol_versions":[2],"request_schemas":[2],"result_schemas":[1],
 //! "resume":"unit_boundary","workload_family":"recoverme"}
 //! ```
 //!
@@ -35,7 +35,7 @@
 //! claims work
 //!
 //! Assignments and completions do not repeat that identity, so the transport
-//! stays at protocol version 1. Adding schema identity to each work assignment
+//! stays at protocol version 2. Adding schema identity to each work assignment
 //! requires a new protocol version
 
 use std::{fmt, num::NonZeroU32, str::FromStr};
@@ -894,14 +894,14 @@ mod tests {
     const GOLDEN_CANONICAL: &str = concat!(
         r#"{"cancellation":"cooperative","max_payload_bytes":65536,"max_result_bytes":1048576,"#,
         r#""progress":{"kind":"bounded_counter","unit":"candidates"},"proof_schemas":[1],"#,
-        r#""protocol_versions":[1],"request_schemas":[2],"result_schemas":[1],"#,
+        r#""protocol_versions":[2],"request_schemas":[2],"result_schemas":[1],"#,
         r#""resume":"unit_boundary","workload_family":"recoverme"}"#
     );
-    const GOLDEN_DIGEST: &str = "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712";
+    const GOLDEN_DIGEST: &str = "d8dff1cc4f930ff252676f62f66b879c10f3b3507bd89ae3cde5276730c95db0";
 
     const GOLDEN_MINIMAL: &str = concat!(
         r#"{"cancellation":"none","max_payload_bytes":1,"max_result_bytes":1,"progress":null,"#,
-        r#""proof_schemas":[1],"protocol_versions":[1],"request_schemas":[1],"result_schemas":[1],"#,
+        r#""proof_schemas":[1],"protocol_versions":[2],"request_schemas":[1],"result_schemas":[1],"#,
         r#""resume":"none","workload_family":"a"}"#
     );
 
@@ -917,7 +917,7 @@ mod tests {
 
     fn example() -> WorkloadCapabilities {
         WorkloadCapabilities {
-            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
             workload_family: WorkloadFamily::new("recoverme").unwrap(),
             request_schemas: schemas(&[2]),
             result_schemas: schemas(&[1]),
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(digest(&capabilities).as_str(), GOLDEN_DIGEST);
 
         let minimal = WorkloadCapabilities {
-            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
             workload_family: WorkloadFamily::new("a").unwrap(),
             request_schemas: schemas(&[1]),
             result_schemas: schemas(&[1]),
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn required_capability_reports_wire_error_codes() {
         let capabilities = example();
-        let identity = capabilities.negotiate(1).unwrap();
+        let identity = capabilities.negotiate(2).unwrap();
         let required = RequiredCapability {
             capability_digest: digest(&capabilities),
             identity: identity.clone(),
@@ -1033,11 +1033,11 @@ mod tests {
         ));
         assert!(matches!(
             WorkloadIdentity {
-                protocol_version: 2,
+                protocol_version: 1,
                 ..identity
             }
             .accept(&capabilities),
-            Err(CapabilityError::UnsupportedProtocolVersion { required: 2 })
+            Err(CapabilityError::UnsupportedProtocolVersion { required: 1 })
         ));
     }
 
@@ -1051,7 +1051,7 @@ mod tests {
         );
 
         let published = json!({
-            "protocol_versions": [1],
+            "protocol_versions": [2],
             "workload_family": "recoverme",
             "request_schemas": [2],
             "result_schemas": [1],
@@ -1097,7 +1097,7 @@ mod tests {
         capabilities.request_schemas = schemas(&[1, 2, 4]);
         capabilities.result_schemas = schemas(&[1, 3]);
 
-        let identity = capabilities.negotiate(1).unwrap();
+        let identity = capabilities.negotiate(2).unwrap();
         assert_eq!(identity.request_schema.get(), 4);
         assert_eq!(identity.result_schema.get(), 3);
         assert!(identity.accept(&capabilities).is_ok());

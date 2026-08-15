@@ -31,9 +31,9 @@ use cloudeck_core::{
     CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
     QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
     SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest,
-    UnitSummariesRequest, WorkAction, WorkPayloadDigest, WorkProtocolRequest, WorkProtocolResponse,
-    WorkQueueId, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerId, WorkerLogsRequest,
-    WorkerProfileId, WorkerSummariesRequest,
+    UnitSummariesRequest, WORK_PROTOCOL_VERSION, WorkAction, WorkPayloadDigest,
+    WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkUnitId, WorkUnitSpec,
+    WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId, WorkerSummariesRequest,
 };
 use directories::ProjectDirs;
 use reqwest::blocking::{Client, RequestBuilder};
@@ -1344,6 +1344,10 @@ fn queue_definition(client: &ApiClient, queue: &str) -> Result<QueueDefinition, 
     let definition: QueueDefinition = serde_json::from_value(value).map_err(|error| {
         CliError::internal(format!("queue definition response is invalid: {error}"))
     })?;
+    definition
+        .request
+        .validate()
+        .map_err(|error| CliError::internal(format!("queue definition is invalid: {error}")))?;
     if definition.request.queue_id.as_str() != queue {
         return Err(CliError::internal(
             "queue definition belongs to another queue",
@@ -1544,7 +1548,7 @@ fn raw_unit_result_page(body: &[u8]) -> Result<RawResultPage, CliError> {
     let envelope: RawEnvelope = serde_json::from_slice(body).map_err(|error| {
         CliError::internal(format!("unit result response is invalid JSON: {error}"))
     })?;
-    if envelope.version != 1 || envelope.result != "unit_results" {
+    if envelope.version != WORK_PROTOCOL_VERSION || envelope.result != "unit_results" {
         return Err(CliError::internal(
             "unit result response has an unexpected result type",
         ));
@@ -1729,7 +1733,7 @@ fn list_catalog(client: &ApiClient) -> Result<Vec<String>, CliError> {
 
 fn protocol_payload(response: &Value, expected: &str) -> Result<Value, CliError> {
     let version = response.get("version").and_then(Value::as_u64);
-    if version != Some(1) {
+    if version != Some(u64::from(WORK_PROTOCOL_VERSION)) {
         return Err(CliError::internal(
             "protocol response has an unsupported version",
         ));
@@ -2205,7 +2209,7 @@ impl ApiClient {
             true,
         )?;
         let typed: WorkProtocolResponse = serde_json::from_slice(&response).map_err(|error| {
-            CliError::internal(format!("work response does not match protocol v1: {error}"))
+            CliError::internal(format!("work response does not match protocol v2: {error}"))
         })?;
         serde_json::to_value(typed)
             .map_err(|error| CliError::internal(format!("cannot decode work response: {error}")))
@@ -2845,7 +2849,7 @@ mod tests {
 
     #[test]
     fn raw_result_export_preserves_json_bytes() {
-        let body = br#"{"version":1,"result":"unit_results","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","units":[{"unit_id":"u","ordinal":2,"result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result": { "x": 1 }}],"next_after_ordinal":null}}"#;
+        let body = br#"{"version":2,"result":"unit_results","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","units":[{"unit_id":"u","ordinal":2,"result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result": { "x": 1 }}],"next_after_ordinal":null}}"#;
         let page = raw_unit_result_page(body).expect("valid result page");
         assert_eq!(page.queue_id, "01912345-6789-7abc-8def-0123456789ab");
         assert_eq!(

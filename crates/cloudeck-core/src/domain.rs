@@ -30,10 +30,10 @@ const MAX_PROVIDER_INSTANCE_ID_BYTES: usize = 64;
 const MIN_GPU_TEMPERATURE_CELSIUS: i16 = -50;
 const MAX_GPU_TEMPERATURE_CELSIUS: i16 = 150;
 
-/// The default maximum serialized payload size for one work unit
-pub const DEFAULT_PAYLOAD_BYTES: u32 = 64 * 1024;
-/// The hard maximum serialized payload size for one work unit
-pub const MAX_PAYLOAD_BYTES: u32 = 256 * 1024;
+/// The default maximum serialized size for one inline work payload
+pub const DEFAULT_PAYLOAD_BYTES: u32 = 1024 * 1024;
+/// The hard maximum serialized size for one inline work payload
+pub const MAX_PAYLOAD_BYTES: u32 = 1024 * 1024;
 /// The default maximum serialized retained result size
 pub const DEFAULT_RESULT_BYTES: u32 = 64 * 1024;
 /// The hard maximum serialized retained result size
@@ -353,7 +353,7 @@ impl FromStr for WorkPayloadDigest {
 
 serialize_display_from_str!(WorkPayloadDigest);
 
-/// The maximum serialized JSON payload bytes accepted for one work unit
+/// The maximum serialized JSON payload bytes accepted for one inline work payload
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct PayloadSizeLimit(NonZeroU32);
@@ -612,7 +612,11 @@ pub struct QueueRequest {
     pub manifest_digest: WorkPayloadDigest,
     /// Opaque schema identifier shared with the workload
     pub payload_schema: PayloadSchemaId,
-    /// Maximum serialized bytes in each inline unit payload
+    /// Opaque JSON interpreted by the workload and shared by every unit
+    pub workload_payload: Value,
+    /// SHA-256 of the canonical compact workload payload JSON
+    pub workload_payload_digest: WorkPayloadDigest,
+    /// Maximum serialized bytes in each inline unit or queue workload payload
     pub max_payload_bytes: PayloadSizeLimit,
     /// Active lease lifetime in whole seconds
     pub lease_duration_seconds: LeaseDurationSeconds,
@@ -644,6 +648,11 @@ pub fn capability_digest(capabilities: &WorkloadCapabilities) -> CapabilityDiges
 impl QueueRequest {
     /// Validates queue-level invariants that do not require the work manifest
     pub fn validate(&self) -> Result<(), WorkQueueValidationError> {
+        validate_payload(
+            &self.workload_payload,
+            &self.workload_payload_digest,
+            self.max_payload_bytes.get(),
+        )?;
         if self.deadline_unix_seconds <= 0 {
             return Err(WorkQueueValidationError::InvalidDeadline);
         }
@@ -774,22 +783,7 @@ impl WorkUnitSpec {
         &self,
         limit: PayloadSizeLimit,
     ) -> Result<(), WorkQueueValidationError> {
-        let payload = serde_json::to_vec(&self.payload)
-            .map_err(WorkQueueValidationError::PayloadSerialization)?;
-        if payload.len() > limit.get() as usize {
-            return Err(WorkQueueValidationError::PayloadTooLarge {
-                maximum: limit.get(),
-                actual: payload.len(),
-            });
-        }
-        let actual = WorkPayloadDigest::digest(payload);
-        if actual != self.payload_digest {
-            return Err(WorkQueueValidationError::PayloadDigestMismatch {
-                expected: self.payload_digest.clone(),
-                actual,
-            });
-        }
-        Ok(())
+        validate_payload(&self.payload, &self.payload_digest, limit.get())
     }
 }
 
@@ -979,6 +973,10 @@ pub struct WorkAssignment {
     pub queue_id: WorkQueueId,
     /// Assigned unit
     pub unit_id: WorkUnitId,
+    /// Opaque JSON interpreted by the workload and shared by every unit
+    pub workload_payload: Value,
+    /// Expected canonical workload payload digest
+    pub workload_payload_digest: WorkPayloadDigest,
     /// Opaque workload payload
     pub payload: Value,
     /// Expected canonical payload digest
@@ -1005,23 +1003,37 @@ impl WorkAssignment {
         {
             return Err(WorkQueueValidationError::InvalidLeaseWindow);
         }
-        let payload = serde_json::to_vec(&self.payload)
-            .map_err(WorkQueueValidationError::PayloadSerialization)?;
-        if payload.len() > MAX_PAYLOAD_BYTES as usize {
-            return Err(WorkQueueValidationError::PayloadTooLarge {
-                maximum: MAX_PAYLOAD_BYTES,
-                actual: payload.len(),
-            });
-        }
-        let actual = WorkPayloadDigest::digest(payload);
-        if actual != self.payload_digest {
-            return Err(WorkQueueValidationError::PayloadDigestMismatch {
-                expected: self.payload_digest.clone(),
-                actual,
-            });
-        }
+        validate_payload(
+            &self.workload_payload,
+            &self.workload_payload_digest,
+            MAX_PAYLOAD_BYTES,
+        )?;
+        validate_payload(&self.payload, &self.payload_digest, MAX_PAYLOAD_BYTES)?;
         Ok(())
     }
+}
+
+fn validate_payload(
+    payload: &Value,
+    expected_digest: &WorkPayloadDigest,
+    maximum: u32,
+) -> Result<(), WorkQueueValidationError> {
+    let encoded =
+        serde_json::to_vec(payload).map_err(WorkQueueValidationError::PayloadSerialization)?;
+    if encoded.len() > maximum as usize {
+        return Err(WorkQueueValidationError::PayloadTooLarge {
+            maximum,
+            actual: encoded.len(),
+        });
+    }
+    let actual = WorkPayloadDigest::digest(encoded);
+    if actual != *expected_digest {
+        return Err(WorkQueueValidationError::PayloadDigestMismatch {
+            expected: expected_digest.clone(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 /// Aggregate count and fresh-rate queue view
@@ -1264,7 +1276,7 @@ pub enum WorkQueueValidationError {
     /// An absolute deadline is not a positive Unix timestamp
     #[error("queue deadline must be a positive Unix timestamp in seconds")]
     InvalidDeadline,
-    /// A required capability targets a protocol version other than version 1
+    /// A required capability targets a protocol version other than the current version
     #[error(
         "required capability uses worker protocol version {actual}; this service supports version {expected}"
     )]
@@ -1313,7 +1325,7 @@ pub enum WorkQueueValidationError {
     /// A payload body does not match its declared digest
     #[error("payload digest mismatch: expected {expected}, got {actual}")]
     PayloadDigestMismatch {
-        /// Digest declared by the unit
+        /// Digest declared by the payload owner
         expected: WorkPayloadDigest,
         /// Digest computed from the payload
         actual: WorkPayloadDigest,
@@ -1534,11 +1546,14 @@ mod tests {
     }
 
     fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
+        let workload_payload = json!({"campaign": "example"});
         QueueRequest {
             queue_id: "01912345-6789-7abc-8def-0123456789ab".parse().unwrap(),
             workload_revision: WorkloadRevision::digest(b"worker"),
             manifest_digest: QueueRequest::manifest_digest(units).unwrap(),
             payload_schema: PayloadSchemaId::new("example/range-v1").unwrap(),
+            workload_payload_digest: WorkUnitSpec::digest_payload(&workload_payload).unwrap(),
+            workload_payload,
             max_payload_bytes: PayloadSizeLimit::default(),
             lease_duration_seconds: 60_u32.try_into().unwrap(),
             retry_policy: RetryPolicy::new(3, true, true).unwrap(),
@@ -1552,7 +1567,7 @@ mod tests {
 
     fn capabilities() -> WorkloadCapabilities {
         WorkloadCapabilities {
-            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
             workload_family: WorkloadFamily::new("example").unwrap(),
             request_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
             result_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
@@ -1614,10 +1629,17 @@ mod tests {
             Err(WorkQueueValidationError::NonCanonicalOrdinal { .. })
         ));
 
-        let mut changed = units;
+        let mut changed = units.clone();
         changed[0].payload = json!({"range": [0, 11]});
         assert!(matches!(
             request.validate_units(&changed),
+            Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
+        ));
+
+        let mut changed = request.clone();
+        changed.workload_payload = json!({"campaign": "changed"});
+        assert!(matches!(
+            changed.validate_units(&units),
             Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
         ));
     }
@@ -1630,6 +1652,9 @@ mod tests {
         assert_eq!(original, request.request_digest().unwrap());
 
         request.retry_policy = RetryPolicy::new(4, true, true).unwrap();
+        assert_ne!(original, request.request_digest().unwrap());
+
+        request.workload_payload = json!({"campaign": "changed"});
         assert_ne!(original, request.request_digest().unwrap());
     }
 
@@ -1647,6 +1672,8 @@ mod tests {
             "workload_revision": "5eba1d4de2b1f5b9ab5da4bbb42e2c6f1c2cbbfe8e0a04a3b0f5a2cbf0e1a2b3",
             "manifest_digest": "3f2f4d0e1c8a7b6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d",
             "payload_schema": "example/range-v1",
+            "workload_payload": {"campaign":"example"},
+            "workload_payload_digest": "2f80f56b368b88ab532b351fd22f3a90ba41140344c7b68dd353c06bf9d7cf74",
             "max_payload_bytes": 65536,
             "lease_duration_seconds": 60,
             "retry_policy": {
@@ -1667,7 +1694,7 @@ mod tests {
         let bound = QueueRequest {
             required_capability: Some(RequiredCapability {
                 capability_digest: capability_digest(&capabilities),
-                identity: capabilities.negotiate(1).unwrap(),
+                identity: capabilities.negotiate(2).unwrap(),
             }),
             ..request.clone()
         };
@@ -1760,10 +1787,13 @@ mod tests {
 
     #[test]
     fn assignments_bind_payloads_to_valid_lease_windows() {
+        let workload_payload = json!({"campaign": "example"});
         let payload = json!({"range": [0, 10]});
         let mut assignment = WorkAssignment {
             queue_id: "01912345-6789-7abc-8def-0123456789ab".parse().unwrap(),
             unit_id: WorkUnitId::new("first").unwrap(),
+            workload_payload_digest: WorkUnitSpec::digest_payload(&workload_payload).unwrap(),
+            workload_payload,
             payload_digest: WorkUnitSpec::digest_payload(&payload).unwrap(),
             payload,
             progress_total: NonZeroU64::new(10),
@@ -1776,6 +1806,13 @@ mod tests {
         assert!(assignment.validate().is_ok());
 
         assignment.payload = json!({"range": [0, 11]});
+        assert!(matches!(
+            assignment.validate(),
+            Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
+        ));
+
+        assignment.payload = json!({"range": [0, 10]});
+        assignment.workload_payload = json!({"campaign": "changed"});
         assert!(matches!(
             assignment.validate(),
             Err(WorkQueueValidationError::PayloadDigestMismatch { .. })

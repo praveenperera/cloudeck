@@ -14,7 +14,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Issues a lease for the next eligible unit, or reports that none exists
     ///
     /// An empty queue and a terminal queue both answer `claimed` with no
-    /// assignment. Protocol v1 gives a worker no way to tell them apart, and
+    /// assignment. Protocol v2 gives a worker no way to tell them apart, and
     /// changing that needs a protocol version change.
     pub(super) fn claim(
         &mut self,
@@ -26,7 +26,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         self.touch_worker(worker_id, mutation_id)?;
 
         if let Some(lease) = self.store.lease_by_claim(worker_id, mutation_id)? {
-            return self.replay_claim(&queue.queue_id, &lease, mutation_id);
+            return self.replay_claim(&queue, &lease, mutation_id);
         }
         if matches!(
             queue.worker_source,
@@ -94,14 +94,14 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
 
         Ok(WorkResult::Claimed(ClaimOutcome {
             mutation_id: mutation_id.clone(),
-            assignment: Some(self.assignment(&queue.queue_id, &unit, &lease)?),
+            assignment: Some(self.assignment(&queue.queue_id, &queue.request, &unit, &lease)?),
         }))
     }
 
     /// Returns the still-active lease that an earlier delivery of this claim won
     fn replay_claim(
         &self,
-        queue_id: &cloudeck_core::WorkQueueId,
+        queue: &crate::store::QueueRow,
         lease: &LeaseRow,
         mutation_id: &MutationId,
     ) -> Result<WorkResult, ServiceError> {
@@ -111,7 +111,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let unit = self.require_owned_unit(&lease.unit_id)?;
         Ok(WorkResult::Claimed(ClaimOutcome {
             mutation_id: mutation_id.clone(),
-            assignment: Some(self.assignment(queue_id, &unit, lease)?),
+            assignment: Some(self.assignment(&queue.queue_id, &queue.request, &unit, lease)?),
         }))
     }
 }

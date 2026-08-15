@@ -60,11 +60,15 @@ pub fn queue_request(
 ) -> Result<QueueRequest, SmokeError> {
     let invalid =
         |error: cloudeck_core::WorkQueueValidationError| SmokeError::Fixture(error.to_string());
+    let workload_payload = json!({"campaign": "cloudeck-smoke"});
     Ok(QueueRequest {
         queue_id,
         workload_revision: WorkloadRevision::digest(b"cloudeck-smoke"),
         manifest_digest: QueueRequest::manifest_digest(units).map_err(SmokeError::Encode)?,
         payload_schema: PayloadSchemaId::new("cloudeck.smoke.v1").map_err(invalid)?,
+        workload_payload_digest: WorkUnitSpec::digest_payload(&workload_payload)
+            .map_err(SmokeError::Encode)?,
+        workload_payload,
         max_payload_bytes: PayloadSizeLimit::default(),
         lease_duration_seconds: LeaseDurationSeconds::new(LEASE_SECONDS).map_err(invalid)?,
         retry_policy: RetryPolicy::new(3, true, false).map_err(invalid)?,
@@ -98,7 +102,7 @@ pub fn capabilities() -> Result<WorkloadCapabilities, SmokeError> {
     let schemas =
         SchemaVersions::new(vec![SchemaVersion::new(1).map_err(invalid)?]).map_err(invalid)?;
     Ok(WorkloadCapabilities {
-        protocol_versions: ProtocolVersions::new(vec![1]).map_err(invalid)?,
+        protocol_versions: ProtocolVersions::new(vec![2]).map_err(invalid)?,
         workload_family: WorkloadFamily::new("cloudeck-smoke").map_err(invalid)?,
         request_schemas: schemas.clone(),
         result_schemas: schemas.clone(),

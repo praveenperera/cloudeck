@@ -96,7 +96,7 @@ fn units_without_progress(count: usize) -> Vec<WorkUnitSpec> {
 
 fn capabilities() -> WorkloadCapabilities {
     WorkloadCapabilities {
-        protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+        protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
         workload_family: WorkloadFamily::new("test").unwrap(),
         request_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
         result_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
@@ -113,16 +113,19 @@ fn required_capability() -> RequiredCapability {
     let capabilities = capabilities();
     RequiredCapability {
         capability_digest: capability_digest(&capabilities),
-        identity: capabilities.negotiate(1).unwrap(),
+        identity: capabilities.negotiate(2).unwrap(),
     }
 }
 
 fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
+    let workload_payload = json!({"campaign": "test"});
     QueueRequest {
         queue_id: queue_id(),
         workload_revision: WorkloadRevision::digest(b"workload"),
         manifest_digest: QueueRequest::manifest_digest(units).unwrap(),
         payload_schema: PayloadSchemaId::new("test.v1").unwrap(),
+        workload_payload_digest: WorkUnitSpec::digest_payload(&workload_payload).unwrap(),
+        workload_payload,
         max_payload_bytes: PayloadSizeLimit::default(),
         lease_duration_seconds: LeaseDurationSeconds::new(LEASE_SECONDS).unwrap(),
         retry_policy: RetryPolicy::new(3, true, true).unwrap(),

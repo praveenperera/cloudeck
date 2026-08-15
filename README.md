@@ -1,7 +1,7 @@
 # CloudDeck
 
 CloudDeck is a durable pull queue that runs as one Cloudflare Worker
-deployment. It owns work protocol v1. Existing workers that use the same
+deployment. It owns work protocol v2. Existing workers that use the same
 protocol can talk to CloudDeck without change.
 
 CloudDeck can use caller-operated external workers or optional
@@ -234,9 +234,8 @@ just dashboard-deploy
 This first version has no Access configuration and returns `503` for every
 non-loopback dashboard page and API request.
 
-Create a self-hosted Access application for the new `cloudeck-dashboard` Worker
-and include its production and preview deployments. Use one policy with these
-values:
+Create a self-hosted Access application for `https://cd.avencera.com`. Use one
+policy with these values:
 
 | Setting | Value |
 | --- | --- |
@@ -433,7 +432,7 @@ path, and provider ids are intentionally configured.
 | `GET /v1/worker-profiles/{profile_id}` | admin or operator | read one worker profile |
 | `POST /v1/worker-profiles` | admin | create one immutable worker profile |
 | `GET /v1/status?queue_id=…` | operator or worker | queue status |
-| `POST /v1/work` | worker or operator, per action | protocol v1 actions |
+| `POST /v1/work` | worker or operator, per action | protocol v2 actions |
 | `POST /v1/work/handshake` | worker | capability negotiation |
 | `POST /v1/work/bootstrap` | signed, live, unspent bootstrap token | exchange for managed-worker authority |
 
@@ -520,8 +519,16 @@ CLOUDECK_WORK_CREDENTIAL=<queue-worker-token>
 
 #### Computing the digests
 
-Three digests appear in the request, and two of them are checked against the
-data you send.
+The request contains four kinds of digest values: one workload revision, one
+manifest digest, one shared-payload digest, and one digest for each unit
+payload.
+`workload_revision` identifies the workload build. `manifest_digest`,
+`workload_payload_digest`, and each unit's `payload_digest` are checked against
+the data you send.
+
+`workload_payload_digest` is the SHA-256 of the shared `workload_payload` as
+canonical compact JSON. CloudDeck sends this same payload with every
+assignment.
 
 `payload_digest` for each unit is the SHA-256 of the unit payload as canonical
 compact JSON: no whitespace, object keys in lexicographic order. The service
@@ -583,6 +590,8 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/queues \
     "workload_revision": "d106c8e9bdeb0f9845166341e9f247fe3d1623fa3951c3e30ed579ff6ec6eda1",
     "manifest_digest": "e5ed4eed9e59f221c01135c3defa261b61533553a765db1bb8914a3c330f6642",
     "payload_schema": "example/range-v1",
+    "workload_payload": { "campaign": "example" },
+    "workload_payload_digest": "2f80f56b368b88ab532b351fd22f3a90ba41140344c7b68dd353c06bf9d7cf74",
     "max_payload_bytes": 65536,
     "lease_duration_seconds": 60,
     "retry_policy": {
@@ -692,9 +701,12 @@ Field notes:
 - `result_policy` is either `{"mode": "digest_only"}` or
   `{"mode": "retain_json", "max_bytes": N}`. Under `digest_only`, a completion
   that carries a result body is rejected with `result_rejected`.
+- `max_payload_bytes` applies independently to the shared `workload_payload` and
+  to each unit's `payload`. Each serialized JSON value must fit within the
+  limit.
 - `required_capability` is optional. When present, it binds the queue to one
   canonical worker capability digest and one workload identity. The identity
-  must use worker protocol version 1. A bound worker must complete the
+  must use worker protocol version 2. A bound worker must complete the
   capability handshake before it can register or claim work.
 - `deadline_unix_seconds` is an absolute Unix time in whole seconds. It must be
   in the future at creation time and no more than 100 years away, which catches
@@ -778,7 +790,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "unit_summaries",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -800,7 +812,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "unit_inspection",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -813,7 +825,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "unit_inspection",
   "payload": {
     "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -861,7 +873,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "unit_results",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -887,7 +899,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "set_max_active_leases",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -909,7 +921,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "set_queue_claim_mode",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -930,7 +942,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "cancel",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -940,7 +952,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
 ```
 
 ```json
-{"version":1,"result":"cancelled","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b2"}}
+{"version":2,"result":"cancelled","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b2"}}
 ```
 
 Cancellation is immediate for pending units and draining for leased ones. Every
@@ -960,7 +972,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
   -H "Authorization: Bearer $CLOUDECK_OPERATOR_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
-    "version": 1,
+    "version": 2,
     "action": "requeue",
     "payload": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -971,7 +983,7 @@ curl -s -X POST https://cloudeck.example.workers.dev/v1/work \
 ```
 
 ```json
-{"version":1,"result":"requeued","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b3","requeued_units":1}}
+{"version":2,"result":"requeued","payload":{"mutation_id":"01912345-6789-7abc-8def-0123456789b3","requeued_units":1}}
 ```
 
 The selection holds 1 to 10,000 unit ids with no duplicates. Every selected unit
@@ -999,9 +1011,9 @@ A queue can bind the digest and required identity at creation:
 
 ```json
 "required_capability": {
-  "capability_digest": "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712",
+  "capability_digest": "d8dff1cc4f930ff252676f62f66b879c10f3b3507bd89ae3cde5276730c95db0",
   "identity": {
-    "protocol_version": 1,
+    "protocol_version": 2,
     "workload_family": "recoverme",
     "request_schema": 2,
     "result_schema": 1,
@@ -1015,11 +1027,11 @@ Before `register` or `claim`, send the worker document to
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "queue_id": "01912345-6789-7abc-8def-0123456789ab",
   "worker_id": "worker-a",
   "capabilities": {
-    "protocol_versions": [1],
+    "protocol_versions": [2],
     "workload_family": "recoverme",
     "request_schemas": [2],
     "result_schemas": [1],
@@ -1038,15 +1050,15 @@ whether the queue is bound:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "accepted",
   "payload": {
-    "protocol_version": 1,
+    "protocol_version": 2,
     "workload_family": "recoverme",
     "request_schema": 2,
     "result_schema": 1,
     "proof_schema": 1,
-    "capability_digest": "c24517791225a5baaddfc6c0726cffb5b9d875a8a40db9a10ffa9d9da5a93712",
+    "capability_digest": "d8dff1cc4f930ff252676f62f66b879c10f3b3507bd89ae3cde5276730c95db0",
     "capability_bound": true
   }
 }
@@ -1058,11 +1070,11 @@ a live admission active. A failed handshake revokes an earlier admission. A
 new handshake is required after expiry or a worker credential change.
 
 An unbound queue accepts any capability document that supports worker protocol
-version 1 and the queue payload and retained-result limits. Existing unbound
+version 2 and the queue payload and retained-result limits. Existing unbound
 queues still permit `register` and `claim` without a handshake.
 
 `cloudeck-core` also exports the shared content-addressed `ArtifactRef` value
-types. Protocol v1 does not add artifact fields to queue payloads, assignments,
+types. Protocol v2 does not add artifact fields to queue payloads, assignments,
 or results.
 
 ### The envelope
@@ -1071,16 +1083,16 @@ Every action goes to `POST /v1/work` with the queue's worker token and this
 envelope:
 
 ```json
-{ "version": 1, "action": "<name>", "payload": { } }
+{ "version": 2, "action": "<name>", "payload": { } }
 ```
 
 Responses use the matching shape:
 
 ```json
-{ "version": 1, "result": "<name>", "payload": { } }
+{ "version": 2, "result": "<name>", "payload": { } }
 ```
 
-`version` must be 1. The gateway reads it before it decodes the rest of the
+`version` must be 2. The gateway reads it before it decodes the rest of the
 envelope, so any other value returns `unsupported_version` even when the body
 belongs to a protocol version this deployment cannot parse. Unknown fields are
 rejected at every level.
@@ -1105,15 +1117,20 @@ latest observation time.
 `worker_id`, and `mutation_id`. The reply always has result `claimed`, with
 `assignment` set to an assignment or to `null`.
 
+Each assignment carries the queue's shared `workload_payload` and matching
+`workload_payload_digest`. Every unit in the queue receives the same values.
+
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "claimed",
   "payload": {
     "mutation_id": "01912345-6789-7abc-8def-0123456789ad",
     "assignment": {
       "queue_id": "01912345-6789-7abc-8def-0123456789ab",
       "unit_id": "chunk-0",
+      "workload_payload": { "campaign": "example" },
+      "workload_payload_digest": "2f80f56b368b88ab532b351fd22f3a90ba41140344c7b68dd353c06bf9d7cf74",
       "payload": { "range": [0, 10] },
       "payload_digest": "1b1552f1c992ebc8787db19bc5ee934a6cee41b6138f860b6d0cfd81f121c27c",
       "progress_total": 10,
@@ -1127,7 +1144,7 @@ latest observation time.
 }
 ```
 
-`assignment: null` means no unit is available right now. Protocol v1 gives the
+`assignment: null` means no unit is available right now. Protocol v2 gives the
 worker no way to tell an empty queue from a finished one, so check
 `queue_summary` or `GET /v1/status` before deciding to stop.
 
@@ -1142,7 +1159,7 @@ retried before untried work. A claim returns no assignment when the queue is not
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "action": "renew",
   "payload": {
     "lease": {
@@ -1159,7 +1176,7 @@ retried before untried work. A claim returns no assignment when the queue is not
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "renewed",
   "payload": {
     "mutation_id": "01912345-6789-7abc-8def-0123456789ae",
@@ -1179,7 +1196,7 @@ over: stop work and do not complete the unit.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "action": "complete",
   "payload": {
     "lease": {
@@ -1197,7 +1214,7 @@ over: stop work and do not complete the unit.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "completed",
   "payload": {
     "mutation_id": "01912345-6789-7abc-8def-0123456789af",
@@ -1234,7 +1251,7 @@ stored digest. Completing the same unit with a different digest returns
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "action": "fail",
   "payload": {
     "lease": {
@@ -1252,7 +1269,7 @@ stored digest. Completing the same unit with a different digest returns
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "failed",
   "payload": {
     "mutation_id": "01912345-6789-7abc-8def-0123456789b0",
@@ -1344,7 +1361,7 @@ without a GPU still sends a valid observation.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "action": "publish_worker_observation",
   "payload": {
     "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -1373,7 +1390,7 @@ without a GPU still sends a valid observation.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "worker_observation_published",
   "payload": { "mutation_id": "01912345-6789-7abc-8def-0123456789c1" }
 }
@@ -1399,7 +1416,7 @@ Telemetry keeps only the latest sample per worker; it appears as `telemetry` in
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "action": "worker_logs",
   "payload": {
     "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -1412,7 +1429,7 @@ Telemetry keeps only the latest sample per worker; it appears as `telemetry` in
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "worker_logs",
   "payload": {
     "queue_id": "01912345-6789-7abc-8def-0123456789ab",
@@ -1458,7 +1475,7 @@ hours. Export anything you need to keep before that window closes.
 | Queue-catalog request body | 1 KiB |
 | Capability handshake body | 16 KiB |
 | Work units per queue | 1 to 1,000,000 |
-| Unit payload | at most `max_payload_bytes`, which the queue sets between 1 byte and 256 KiB |
+| Shared workload payload and each unit payload | each is at most `max_payload_bytes`, which the queue sets between 1 byte and 1 MiB |
 | Retained result body | at most `result_policy.max_bytes`, which the queue sets between 1 byte and 1 MiB |
 | Failure reason | 1 to 1,024 bytes, no control characters |
 | Unit ids and worker ids | 1 to 128 bytes, no control characters |
@@ -1478,7 +1495,7 @@ hours. Export anything you need to keep before that window closes.
 Queue ids and mutation ids are canonical lowercase UUIDv7 values. Digests are 64
 lowercase hexadecimal digits; lease ids are 32.
 
-`worker_summaries` returns every registered worker in one response. Protocol v1
+`worker_summaries` returns every registered worker in one response. Protocol v2
 has no pagination for that view, so the response grows with the number of
 workers that ever contacted the queue.
 
@@ -1497,7 +1514,7 @@ the same error payload inside its handshake envelope:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "result": "error",
   "payload": { "code": "lease_expired", "message": "lease is no longer active", "retryable": false }
 }
@@ -1506,7 +1523,7 @@ the same error payload inside its handshake envelope:
 | Code | Status | Meaning |
 | --- | --- | --- |
 | `invalid_request` | 400 | the body does not follow the schema, or a bound was violated |
-| `unsupported_version` | 400 | `version` is not 1 |
+| `unsupported_version` | 400 | `version` is not 2 |
 | `result_rejected` | 400 | the result body violates the queue policy or its digest |
 | `unauthorized` | 401 | no credential proved authority for this action |
 | `forbidden` | 403 | a bound worker has no live capability admission |
@@ -1537,7 +1554,7 @@ queue ids exist by watching for 404 instead of 401.
 `worker_not_registered` answers `publish_worker_observation` alone. No other
 action returns it.
 
-Protocol v1 also defines `no_work_available`. CloudDeck does not return it. An
+Protocol v2 also defines `no_work_available`. CloudDeck does not return it. An
 unavailable unit answers `claimed` with no assignment. A client must still
 accept it and codes that a later service adds.
 

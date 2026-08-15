@@ -1,4 +1,4 @@
-//! Typed control-plane requests and observations outside work protocol v1
+//! Typed control-plane requests and observations outside work protocol v2
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;

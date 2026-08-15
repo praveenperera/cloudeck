@@ -15,6 +15,14 @@ fn claims_follow_manifest_order_until_a_unit_is_retried() {
     let second = harness.claim("worker-b", 2).unwrap();
     assert_eq!(first.unit_id, unit_id(0));
     assert_eq!(second.unit_id, unit_id(1));
+    assert_eq!(
+        first.workload_payload,
+        serde_json::json!({"campaign": "test"})
+    );
+    assert_eq!(
+        first.workload_payload_digest,
+        super::WorkPayloadDigest::digest(br#"{"campaign":"test"}"#)
+    );
 
     // returning the first unit to pending gives it a higher attempt count, so it
     // is retried before the untried third unit

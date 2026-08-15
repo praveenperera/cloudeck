@@ -1446,14 +1446,14 @@ mod tests {
     /// cannot decode at all.
     #[test]
     fn the_version_probe_reads_an_envelope_this_build_cannot_decode() {
-        let envelope = r#"{"version":2,"action":"drain","payload":{"lease_token":"opaque"}}"#;
+        let envelope = r#"{"version":3,"action":"drain","payload":{"lease_token":"opaque"}}"#;
 
         assert!(serde_json::from_str::<WorkProtocolRequest>(envelope).is_err());
         assert_eq!(
             serde_json::from_str::<ProtocolVersion>(envelope)
                 .unwrap()
                 .version,
-            2
+            3
         );
     }
 

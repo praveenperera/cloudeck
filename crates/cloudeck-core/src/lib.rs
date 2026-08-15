@@ -1,4 +1,4 @@
-//! CloudDeck's typed leased-work queue domain and its protocol-v1 wire contract
+//! CloudDeck's typed leased-work queue domain and its protocol-v2 wire contract
 //!
 //! The [`domain`] module holds the validated queue, unit, lease, and progress
 //! values that a queue service stores. The [`protocol`] module holds the

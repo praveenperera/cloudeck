@@ -313,7 +313,7 @@ mod tests {
     fn sample_capabilities() -> WorkloadCapabilities {
         let schema = SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap();
         WorkloadCapabilities {
-            protocol_versions: ProtocolVersions::new(vec![1]).unwrap(),
+            protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
             workload_family: WorkloadFamily::new("fixture").unwrap(),
             request_schemas: schema.clone(),
             result_schemas: schema.clone(),
@@ -327,12 +327,17 @@ mod tests {
     }
 
     fn sample_assignment() -> WorkAssignment {
+        let workload_payload = serde_json::json!({"campaign": "fixture"});
         let payload = serde_json::json!({});
         WorkAssignment {
             queue_id: "01912345-6789-7abc-8def-0123456789ab"
                 .parse::<WorkQueueId>()
                 .unwrap(),
             unit_id: WorkUnitId::new("unit-0").unwrap(),
+            workload_payload_digest: WorkPayloadDigest::digest(
+                serde_json::to_vec(&workload_payload).unwrap(),
+            ),
+            workload_payload,
             payload_digest: WorkPayloadDigest::digest(serde_json::to_vec(&payload).unwrap()),
             payload,
             progress_total: None,

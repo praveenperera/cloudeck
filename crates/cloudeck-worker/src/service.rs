@@ -433,16 +433,22 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
     fn assignment(
         &self,
         queue_id: &WorkQueueId,
+        request: &QueueRequest,
         unit: &UnitRow,
         lease: &LeaseRow,
     ) -> Result<WorkAssignment, ServiceError> {
+        request
+            .validate()
+            .map_err(|_| ServiceError::Corrupt("stored queue request payload is invalid"))?;
         let attempt = u16::try_from(lease.attempt)
             .ok()
             .and_then(NonZeroU16::new)
             .ok_or(ServiceError::Corrupt("lease attempt is out of range"))?;
-        Ok(WorkAssignment {
+        let assignment = WorkAssignment {
             queue_id: queue_id.clone(),
             unit_id: unit.unit_id.clone(),
+            workload_payload: request.workload_payload.clone(),
+            workload_payload_digest: request.workload_payload_digest.clone(),
             payload: serde_json::from_str(&unit.payload)
                 .map_err(|_| ServiceError::Corrupt("stored unit payload is not JSON"))?,
             payload_digest: unit.payload_digest.clone(),
@@ -452,7 +458,11 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             attempt,
             issued_at_unix_seconds: lease.issued_at,
             expires_at_unix_seconds: lease.expires_at,
-        })
+        };
+        assignment
+            .validate()
+            .map_err(|_| ServiceError::Corrupt("stored assignment payload is invalid"))?;
+        Ok(assignment)
     }
 
     /// Returns the window within which a worker observation counts as fresh

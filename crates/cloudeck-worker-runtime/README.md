@@ -1,6 +1,6 @@
 # cloudeck-worker-runtime
 
-A reusable worker loop for CloudDeck work protocol v1. An application supplies a
+A reusable worker loop for CloudDeck work protocol v2. An application supplies a
 typed handler; the crate owns the capability handshake, registration, claiming,
 lease renewal, cooperative cancellation, terminal reconciliation, and background
 observability.

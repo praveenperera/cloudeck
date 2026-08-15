@@ -13,7 +13,7 @@ use crate::domain::{
 };
 
 /// Current durable leased-work protocol major version
-pub const WORK_PROTOCOL_VERSION: u16 = 1;
+pub const WORK_PROTOCOL_VERSION: u16 = 2;
 /// Maximum UTF-8 bytes in a worker failure reason
 pub const MAX_FAILURE_REASON_BYTES: usize = 1_024;
 /// Maximum UTF-8 bytes in one worker log line
@@ -142,7 +142,7 @@ enum WorkActionName {
     WorkerLogs,
 }
 
-/// Operations supported by a version-1 leased-work service
+/// Operations supported by a version-2 leased-work service
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum WorkAction {
@@ -1222,7 +1222,7 @@ pub struct WorkProtocolError {
     pub retryable: bool,
 }
 
-/// Stable protocol-v1 leased-work error code
+/// Stable protocol-v2 leased-work error code
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkErrorCode {
     /// Request JSON does not follow the protocol schema
@@ -1355,7 +1355,7 @@ impl<'de> Deserialize<'de> for WorkErrorCode {
     }
 }
 
-/// A protocol primitive violates a version-1 bound or policy
+/// A protocol primitive violates a version-2 bound or policy
 #[derive(Debug, Error)]
 pub enum WorkProtocolValueError {
     /// A failure reason is empty, too long, or contains control characters
@@ -1448,6 +1448,7 @@ mod tests {
         WorkProtocolResponse, WorkProtocolValueError, WorkResult, WorkResultBody, WorkerLogChunk,
         WorkerLogsRequest,
     };
+    use crate::WORK_PROTOCOL_VERSION;
     use crate::domain::{
         LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId, WorkerLogStream,
         WorkerTelemetrySample,
@@ -1470,7 +1471,7 @@ mod tests {
         }));
 
         let json = serde_json::to_value(request).unwrap();
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], WORK_PROTOCOL_VERSION);
         assert_eq!(json["action"], "claim");
         assert_eq!(json["payload"]["queue_id"], queue_id().as_str());
     }
@@ -1485,7 +1486,7 @@ mod tests {
         assert_eq!(
             encoded,
             format!(
-                r#"{{"version":1,"result":"registered","payload":{{"mutation_id":"{}"}}}}"#,
+                r#"{{"version":2,"result":"registered","payload":{{"mutation_id":"{}"}}}}"#,
                 mutation_id()
             )
         );
@@ -1498,7 +1499,7 @@ mod tests {
     #[test]
     fn request_payloads_deny_unknown_fields() {
         let value = json!({
-            "version": 1,
+            "version": 2,
             "action": "claim",
             "payload": {
                 "queue_id": queue_id(),
@@ -1511,7 +1512,7 @@ mod tests {
         assert!(serde_json::from_str::<WorkProtocolRequest>(&value.to_string()).is_err());
 
         let value = json!({
-            "version": 1,
+            "version": 2,
             "action": "claim",
             "payload": {
                 "queue_id": queue_id(),
@@ -1570,7 +1571,7 @@ mod tests {
         let body = r#"{"z":1,  "a":[ 2 ]}"#;
         let digest = WorkPayloadDigest::digest(body);
         let envelope = format!(
-            r#"{{"version":1,"action":"complete","payload":{{"lease":{{"queue_id":"{queue}","unit_id":"unit-a","worker_id":"worker-a","lease_id":"{lease}"}},"mutation_id":"{mutation}","result_digest":"{digest}","result":{body}}}}}"#,
+            r#"{{"version":2,"action":"complete","payload":{{"lease":{{"queue_id":"{queue}","unit_id":"unit-a","worker_id":"worker-a","lease_id":"{lease}"}},"mutation_id":"{mutation}","result_digest":"{digest}","result":{body}}}}}"#,
             queue = queue_id(),
             lease = LeaseId::from_bytes([1; 16]),
             mutation = mutation_id(),
@@ -1611,7 +1612,7 @@ mod tests {
         };
         let response = WorkProtocolResponse::new(WorkResult::QueueClaimModeSet(mode));
         let encoded = serde_json::to_string(&response).unwrap();
-        assert!(encoded.starts_with(r#"{"version":1,"result":"queue_claim_mode_set""#));
+        assert!(encoded.starts_with(r#"{"version":2,"result":"queue_claim_mode_set""#));
         assert!(serde_json::from_str::<WorkProtocolResponse>(&encoded).is_ok());
 
         let control = WorkProtocolResponse::new(WorkResult::QueueClaimControl(QueueClaimControl {
@@ -1621,7 +1622,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&control).unwrap(),
             format!(
-                r#"{{"version":1,"result":"queue_claim_control","payload":{{"queue_id":"{}","claim_mode":"open"}}}}"#,
+                r#"{{"version":2,"result":"queue_claim_control","payload":{{"queue_id":"{}","claim_mode":"open"}}}}"#,
                 queue_id()
             )
         );

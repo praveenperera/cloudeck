@@ -308,7 +308,7 @@ enum AssignmentDisposition {
 
 /// The result of one idempotent claim attempt
 enum ClaimStep {
-    Assignment(WorkAssignment),
+    Assignment(Box<WorkAssignment>),
     Idle,
     Terminal(WorkRuntimeExit),
 }
@@ -424,7 +424,7 @@ impl WorkRuntime {
                 .next_assignment(&mut claims, &mut local_failures)
                 .await?
             {
-                ClaimStep::Assignment(assignment) => assignment,
+                ClaimStep::Assignment(assignment) => *assignment,
                 ClaimStep::Terminal(exit) => return Ok(self.log_exit(&sink, exit)),
                 ClaimStep::Idle => match self.idle_once(&sink, &mut local_failures).await? {
                     Some(exit) => return Ok(self.log_exit(&sink, exit)),
@@ -505,7 +505,7 @@ impl WorkRuntime {
                     *local_failures = 0;
                     claims.advance_after_definitive_result();
                     return Ok(match outcome.assignment {
-                        Some(assignment) => ClaimStep::Assignment(assignment),
+                        Some(assignment) => ClaimStep::Assignment(Box::new(assignment)),
                         None => ClaimStep::Idle,
                     });
                 }

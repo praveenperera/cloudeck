@@ -1,4 +1,4 @@
-//! Authenticated worker and operator client for CloudDeck work protocol v1
+//! Authenticated worker and operator client for CloudDeck work protocol v2
 //!
 //! This crate owns HTTP limits, transient retry policy, one-time managed
 //! bootstrap exchange, capability handshake, and typed work actions. Callers

@@ -181,7 +181,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             ServiceError::InvalidRequest("requeue selection is empty, too large, or repeats a unit")
         })?;
         let mut queue = self.require_queue()?;
-        // hashing stays order-sensitive in protocol v1 even though unit ids are
+        // hashing stays order-sensitive in protocol v2 even though unit ids are
         // a set; changing it would break replay for existing clients
         let digest = mutation_request_digest(MutationOperation::Requeue, &request.unit_ids)?;
         if let Some(outcome) =

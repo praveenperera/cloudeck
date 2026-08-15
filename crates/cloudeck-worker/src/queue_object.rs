@@ -159,6 +159,15 @@ impl QueueDurableObject {
             Ok(None) => return route_error(404, "queue_not_found", "queue does not exist"),
             Err(error) => return route_failure(&ServiceError::Store(error)),
         };
+        let request_digest_matches = queue
+            .request
+            .request_digest()
+            .is_ok_and(|digest| digest == queue.request_digest);
+        if queue.request.validate().is_err() || !request_digest_matches {
+            return route_failure(&ServiceError::Corrupt(
+                "stored queue request identity is invalid",
+            ));
+        }
         Response::from_json(&QueueDefinition {
             request: queue.request,
             request_digest: queue.request_digest,

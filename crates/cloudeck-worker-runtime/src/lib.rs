@@ -1,4 +1,4 @@
-//! Reusable typed worker runtime for CloudDeck work protocol v1
+//! Reusable typed worker runtime for CloudDeck work protocol v2
 //!
 //! This crate owns the capability handshake, local self-check, registration,
 //! claim loop, lease renewal, cooperative cancellation, and terminal lease

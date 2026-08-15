@@ -247,7 +247,7 @@ async fn handshake(
         "handshake accepts the worker capability document",
         accepted
             .as_ref()
-            .is_ok_and(|accepted| accepted.protocol_version == 1 && !accepted.capability_bound),
+            .is_ok_and(|accepted| accepted.protocol_version == 2 && !accepted.capability_bound),
         describe(&accepted),
     );
     Ok(())
@@ -678,7 +678,7 @@ async fn envelope_rejections(
         .post(
             "/v1/work",
             Bearer::Token(&queue.worker_token),
-            r#"{"version":2,"action":"drain","payload":{}}"#.to_owned(),
+            r#"{"version":3,"action":"drain","payload":{}}"#.to_owned(),
         )
         .await?;
     checks.check(
@@ -1072,7 +1072,7 @@ fn complete_envelope(
     let lease = serde_json::to_string(lease).map_err(SmokeError::Encode)?;
     let digest = WorkPayloadDigest::digest(result);
     Ok(format!(
-        r#"{{"version":1,"action":"complete","payload":{{"lease":{lease},"mutation_id":"{mutation_id}","result_digest":"{digest}","result":{result}}}}}"#
+        r#"{{"version":2,"action":"complete","payload":{{"lease":{lease},"mutation_id":"{mutation_id}","result_digest":"{digest}","result":{result}}}}}"#
     ))
 }
 
