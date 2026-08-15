@@ -14,7 +14,7 @@ use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
     ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
     StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow,
-    WorkerRow,
+    WorkerLeaseStats, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -25,6 +25,8 @@ pub struct MemoryQueueStore {
     leases: BTreeMap<LeaseId, LeaseRow>,
     mutations: BTreeMap<MutationId, MutationRow>,
     workers: BTreeMap<WorkerId, WorkerRow>,
+    worker_telemetry: BTreeMap<WorkerId, WorkerTelemetryRow>,
+    worker_logs: Vec<WorkerLogRow>,
     worker_admissions: BTreeMap<WorkerId, WorkerAdmissionRow>,
     managed_worker_admissions: BTreeMap<WorkerId, ManagedWorkerAdmissionRow>,
     events: Vec<(WorkUnitId, WorkUnitEvent)>,
@@ -274,6 +276,84 @@ impl QueueStore for MemoryQueueStore {
         self.workers
             .insert(worker.worker_id.clone(), worker.clone());
         Ok(())
+    }
+
+    fn put_worker_telemetry(&mut self, row: &WorkerTelemetryRow) -> Result<(), StoreError> {
+        self.worker_telemetry
+            .insert(row.worker_id.clone(), row.clone());
+        Ok(())
+    }
+
+    fn worker_telemetry(&self) -> Result<Vec<WorkerTelemetryRow>, StoreError> {
+        Ok(self.worker_telemetry.values().cloned().collect())
+    }
+
+    fn append_worker_logs(&mut self, lines: &[WorkerLogRow]) -> Result<(), StoreError> {
+        for line in lines {
+            let exists = self
+                .worker_logs
+                .iter()
+                .any(|row| row.worker_id == line.worker_id && row.sequence == line.sequence);
+            if !exists {
+                self.worker_logs.push(line.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_worker_logs(
+        &mut self,
+        worker_id: &WorkerId,
+        keep_after_sequence: u64,
+    ) -> Result<(), StoreError> {
+        self.worker_logs
+            .retain(|row| row.worker_id != *worker_id || row.sequence > keep_after_sequence);
+        Ok(())
+    }
+
+    fn worker_logs(
+        &self,
+        worker_id: &WorkerId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkerLogRow>, StoreError> {
+        let mut lines: Vec<WorkerLogRow> = self
+            .worker_logs
+            .iter()
+            .filter(|row| row.worker_id == *worker_id && row.sequence > after_sequence)
+            .cloned()
+            .collect();
+        lines.sort_by_key(|row| row.sequence);
+        lines.truncate(usize::from(limit));
+        Ok(lines)
+    }
+
+    fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError> {
+        let mut stats: Vec<WorkerLeaseStats> = Vec::new();
+        for lease in self.leases.values() {
+            let entry = match stats
+                .iter_mut()
+                .find(|entry| entry.worker_id == lease.worker_id)
+            {
+                Some(entry) => entry,
+                None => {
+                    stats.push(WorkerLeaseStats {
+                        worker_id: lease.worker_id.clone(),
+                        failed: 0,
+                        retryable_failed: 0,
+                        expired: 0,
+                    });
+                    stats.last_mut().expect("row was just pushed")
+                }
+            };
+            match lease.status {
+                LeaseStatus::Failed => entry.failed += 1,
+                LeaseStatus::RetryableFailed => entry.retryable_failed += 1,
+                LeaseStatus::Expired => entry.expired += 1,
+                LeaseStatus::Active | LeaseStatus::Completed | LeaseStatus::Cancelled => {}
+            }
+        }
+        Ok(stats)
     }
 
     fn worker_admission(

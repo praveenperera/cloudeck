@@ -18,9 +18,10 @@ mod tests;
 use std::num::NonZeroU16;
 
 use cloudeck_core::{
-    CapabilityError, LeaseId, MutationId, QueueClaimMode, QueueRequest, QueueState, RandomError,
-    RequestDigest, WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory,
-    WorkPayloadDigest, WorkQueueId, WorkResult, WorkUnitId, WorkUnitState, WorkerId,
+    CapabilityError, LeaseId, MutationId, PublishWorkerObservationRequest, QueueClaimMode,
+    QueueRequest, QueueState, RandomError, RequestDigest, WorkAction, WorkAssignment,
+    WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkResult, WorkUnitId,
+    WorkUnitState, WorkerId, WorkerLogLine, WorkerLogPage, WorkerLogsRequest,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -29,7 +30,7 @@ use thiserror::Error;
 use crate::authority::{QueueAuthority, requires_operator};
 use crate::store::{
     LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError,
-    UnitRow, WorkerRow,
+    UnitRow, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
 
 /// Shortest window for which renewal replay records are kept
@@ -51,6 +52,9 @@ pub const MAX_SAFE_COUNT: u64 = (1 << 53) - 1;
 
 /// Multiplier that turns the lease duration into a worker freshness window
 const FRESHNESS_LEASE_MULTIPLIER: i64 = 2;
+
+/// Retained log lines per worker before the oldest are evicted
+const RETAINED_WORKER_LOG_ROWS: u64 = 1_000;
 
 /// Durable queue transitions bound to one store and one observation time
 pub struct QueueService<'a, S: QueueStore + ?Sized> {
@@ -133,6 +137,12 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             WorkAction::UnitInspection(request) => {
                 Ok(WorkResult::UnitInspection(self.inspect_unit(&request)?))
             }
+            WorkAction::PublishWorkerObservation(request) => {
+                self.publish_worker_observation(&request)
+            }
+            WorkAction::WorkerLogs(request) => {
+                Ok(WorkResult::WorkerLogs(self.worker_logs(&request)?))
+            }
             WorkAction::Cancel(request) => self.cancel(&request),
             WorkAction::Requeue(request) => self.requeue(&request),
             WorkAction::SetMaxActiveLeases(request) => self.set_max_active_leases(&request),
@@ -208,6 +218,93 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         Ok(WorkResult::Heartbeat(cloudeck_core::MutationReceipt {
             mutation_id: mutation_id.clone(),
         }))
+    }
+
+    /// Records a worker's latest telemetry and appends its bounded log lines
+    ///
+    /// A push doubles as liveness like a heartbeat, so the freshness model is
+    /// unchanged. Telemetry keeps only the latest sample; logs are a bounded
+    /// per-worker ring evicted after [`RETAINED_WORKER_LOG_ROWS`] lines.
+    fn publish_worker_observation(
+        &mut self,
+        request: &PublishWorkerObservationRequest,
+    ) -> Result<WorkResult, ServiceError> {
+        self.require_queue()?;
+        request
+            .validate()
+            .map_err(|_| ServiceError::InvalidRequest("worker observation is invalid"))?;
+        self.touch_worker(&request.worker_id, &request.mutation_id)?;
+
+        if let Some(sample) = &request.telemetry {
+            let mut sample = sample.clone();
+            // a worker clock ahead of the service must not stamp a future observation
+            sample.observed_at_unix_seconds = sample.observed_at_unix_seconds.min(self.now);
+            self.store.put_worker_telemetry(&WorkerTelemetryRow {
+                worker_id: request.worker_id.clone(),
+                sample,
+            })?;
+        }
+
+        if !request.logs.is_empty() {
+            let rows: Vec<WorkerLogRow> = request
+                .logs
+                .iter()
+                .map(|chunk| WorkerLogRow {
+                    worker_id: request.worker_id.clone(),
+                    sequence: chunk.sequence,
+                    stream: chunk.stream,
+                    observed_at: chunk.observed_at_unix_seconds.min(self.now),
+                    text: chunk.text.clone(),
+                })
+                .collect();
+            self.store.append_worker_logs(&rows)?;
+            let max_sequence = request
+                .logs
+                .iter()
+                .map(|chunk| chunk.sequence)
+                .max()
+                .unwrap_or(0);
+            let keep_after = max_sequence.saturating_sub(RETAINED_WORKER_LOG_ROWS);
+            if keep_after > 0 {
+                self.store
+                    .prune_worker_logs(&request.worker_id, keep_after)?;
+            }
+        }
+
+        Ok(WorkResult::WorkerObservationPublished(
+            cloudeck_core::MutationReceipt {
+                mutation_id: request.mutation_id.clone(),
+            },
+        ))
+    }
+
+    /// Returns one bounded ascending page of a worker's retained log lines
+    fn worker_logs(&self, request: &WorkerLogsRequest) -> Result<WorkerLogPage, ServiceError> {
+        self.require_queue()?;
+        request
+            .validate()
+            .map_err(|_| ServiceError::InvalidRequest("worker log request is invalid"))?;
+        let rows =
+            self.store
+                .worker_logs(&request.worker_id, request.after_sequence, request.limit)?;
+        let next_after_sequence = (rows.len() == usize::from(request.limit))
+            .then(|| rows.last().map(|row| row.sequence))
+            .flatten();
+        let lines = rows
+            .into_iter()
+            .map(|row| WorkerLogLine {
+                sequence: row.sequence,
+                stream: row.stream,
+                observed_at_unix_seconds: row.observed_at,
+                text: row.text,
+            })
+            .collect();
+        Ok(WorkerLogPage {
+            queue_id: request.queue_id.clone(),
+            worker_id: request.worker_id.clone(),
+            lines,
+            next_after_sequence,
+        })
     }
 
     /// Returns a stored outcome when an idempotency identity is replayed
@@ -584,6 +681,7 @@ fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
         WorkAction::Complete(request) => Some(&request.lease.worker_id),
         WorkAction::Fail(request) => Some(&request.lease.worker_id),
         WorkAction::Heartbeat(request) => Some(&request.worker_id),
+        WorkAction::PublishWorkerObservation(request) => Some(&request.worker_id),
         WorkAction::QueueSummary(_)
         | WorkAction::WorkerSummaries(_)
         | WorkAction::QueueControls(_)
@@ -591,6 +689,7 @@ fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
         | WorkAction::UnitSummaries(_)
         | WorkAction::UnitResults(_)
         | WorkAction::UnitInspection(_)
+        | WorkAction::WorkerLogs(_)
         | WorkAction::Cancel(_)
         | WorkAction::Requeue(_)
         | WorkAction::SetMaxActiveLeases(_)

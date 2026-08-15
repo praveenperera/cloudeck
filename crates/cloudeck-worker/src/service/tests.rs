@@ -7,14 +7,15 @@ use cloudeck_core::{
     ClaimWorkRequest, CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LaunchId,
     LeaseDurationSeconds, ManagedPoolId, MaximumActiveLeases, MutationId, PayloadCapacity,
     PayloadSchemaId, PayloadSizeLimit, ProfileDigest, ProgressUnitLabel, ProtocolVersions,
-    QueueClaimMode, QueueRequest, QueueState, RegisterWorkerRequest, RenewLeaseRequest,
-    RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy, ResultSizeLimit,
-    ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions, SetMaxActiveLeasesRequest,
-    SetQueueClaimModeRequest, Sha256Digest, UnitInspectionRequest, UnitResultsRequest,
-    UnitSummariesRequest, WorkAction, WorkAssignment, WorkFailureCategory, WorkFailureReason,
-    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkRate, WorkResult,
-    WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState, WorkUnitSummaryStatus,
-    WorkerCredential, WorkerId, WorkerState, WorkloadCapabilities, WorkloadFamily,
+    PublishWorkerObservationRequest, QueueClaimMode, QueueRequest, QueueState,
+    RegisterWorkerRequest, RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability,
+    ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion,
+    SchemaVersions, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, Sha256Digest,
+    UnitInspectionRequest, UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkAssignment,
+    WorkFailureCategory, WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress,
+    WorkQueueId, WorkRate, WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState,
+    WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerLogChunk, WorkerLogStream,
+    WorkerLogsRequest, WorkerState, WorkerTelemetrySample, WorkloadCapabilities, WorkloadFamily,
     WorkloadRevision, capability_digest,
 };
 use serde_json::json;
@@ -2115,4 +2116,205 @@ fn a_worker_holding_several_leases_reports_the_latest_one() {
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].active_lease_id, Some(second.lease_id));
     assert_eq!(summaries[0].active_unit_id, Some(unit_id(1)));
+}
+
+fn telemetry_sample(observed_at: i64) -> WorkerTelemetrySample {
+    WorkerTelemetrySample {
+        gpu_name: Some("NVIDIA GeForce RTX 4090".to_owned()),
+        gpu_utilization_percent: Some(97),
+        gpu_temperature_celsius: Some(69),
+        gpu_memory_used_mib: Some(21_800),
+        gpu_memory_total_mib: Some(24_564),
+        provider_instance_id: Some("12345".to_owned()),
+        observed_at_unix_seconds: observed_at,
+    }
+}
+
+fn log_chunk(sequence: u64, text: &str) -> WorkerLogChunk {
+    WorkerLogChunk {
+        sequence,
+        stream: WorkerLogStream::Stdout,
+        observed_at_unix_seconds: NOW,
+        text: text.to_owned(),
+    }
+}
+
+fn observation(
+    name: &str,
+    seed: u8,
+    telemetry: Option<WorkerTelemetrySample>,
+    logs: Vec<WorkerLogChunk>,
+) -> WorkAction {
+    WorkAction::PublishWorkerObservation(PublishWorkerObservationRequest {
+        queue_id: queue_id(),
+        worker_id: worker(name),
+        mutation_id: mutation(seed),
+        telemetry,
+        logs,
+    })
+}
+
+fn worker_summary(harness: &mut Harness, name: &str) -> cloudeck_core::WorkerSummary {
+    harness
+        .service()
+        .worker_summaries()
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.worker_id == worker(name))
+        .expect("worker summary exists")
+}
+
+#[test]
+fn a_worker_observation_surfaces_telemetry_with_zeroed_failure_counts() {
+    let mut harness = Harness::new(2);
+    harness
+        .execute(observation(
+            "gpu-1",
+            0x10,
+            Some(telemetry_sample(NOW)),
+            vec![log_chunk(1, "unit 8841 ok")],
+        ))
+        .unwrap();
+
+    let summary = worker_summary(&mut harness, "gpu-1");
+    let telemetry = summary.telemetry.expect("telemetry present");
+    assert_eq!(telemetry.gpu_utilization_percent, Some(97));
+    assert_eq!(telemetry.gpu_temperature_celsius, Some(69));
+    assert_eq!(summary.failed_attempts, 0);
+    assert_eq!(summary.retryable_failed_attempts, 0);
+    assert_eq!(summary.expired_attempts, 0);
+}
+
+#[test]
+fn a_future_dated_telemetry_sample_is_clamped_to_the_service_clock() {
+    let mut harness = Harness::new(1);
+    harness
+        .execute(observation(
+            "gpu-1",
+            0x11,
+            Some(telemetry_sample(NOW + 10_000)),
+            Vec::new(),
+        ))
+        .unwrap();
+
+    let summary = worker_summary(&mut harness, "gpu-1");
+    assert_eq!(
+        summary.telemetry.unwrap().observed_at_unix_seconds,
+        harness.now
+    );
+}
+
+#[test]
+fn per_worker_counts_attribute_a_terminal_failure_to_its_worker() {
+    let mut harness = Harness::with_request(units(1), |request| {
+        request.retry_policy = RetryPolicy::new(1, false, false).unwrap();
+    });
+    let assignment = harness.claim("gpu-1", 0x20).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "gpu-1",
+            0x21,
+            WorkFailureCategory::HandlerFailed,
+        ))
+        .unwrap();
+
+    let summary = worker_summary(&mut harness, "gpu-1");
+    assert_eq!(summary.failed_attempts, 1);
+    assert_eq!(summary.retryable_failed_attempts, 0);
+}
+
+#[test]
+fn worker_log_lines_page_by_cursor_and_ignore_replayed_sequences() {
+    let mut harness = Harness::new(1);
+    harness
+        .execute(observation(
+            "gpu-1",
+            0x30,
+            None,
+            vec![log_chunk(1, "first"), log_chunk(2, "second")],
+        ))
+        .unwrap();
+    // a resend of sequence 2 plus a new line 3 must not duplicate line 2
+    harness
+        .execute(observation(
+            "gpu-1",
+            0x31,
+            None,
+            vec![log_chunk(2, "second"), log_chunk(3, "third")],
+        ))
+        .unwrap();
+
+    let page = match harness
+        .execute(WorkAction::WorkerLogs(WorkerLogsRequest {
+            queue_id: queue_id(),
+            worker_id: worker("gpu-1"),
+            after_sequence: 0,
+            limit: 2,
+        }))
+        .unwrap()
+    {
+        WorkResult::WorkerLogs(page) => page,
+        other => panic!("expected worker logs, got {other:?}"),
+    };
+    assert_eq!(page.lines.len(), 2);
+    assert_eq!(page.lines[0].sequence, 1);
+    assert_eq!(page.lines[1].sequence, 2);
+    assert_eq!(page.next_after_sequence, Some(2));
+
+    let rest = match harness
+        .execute(WorkAction::WorkerLogs(WorkerLogsRequest {
+            queue_id: queue_id(),
+            worker_id: worker("gpu-1"),
+            after_sequence: 2,
+            limit: 2,
+        }))
+        .unwrap()
+    {
+        WorkResult::WorkerLogs(page) => page,
+        other => panic!("expected worker logs, got {other:?}"),
+    };
+    assert_eq!(rest.lines.len(), 1);
+    assert_eq!(rest.lines[0].sequence, 3);
+    assert_eq!(rest.lines[0].text, "third");
+    assert_eq!(rest.next_after_sequence, None);
+}
+
+#[test]
+fn a_worker_cannot_read_worker_logs_and_an_operator_cannot_publish() {
+    let mut harness = Harness::new(1);
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
+
+    let worker_reads_logs = harness.service().execute(
+        WorkAction::WorkerLogs(WorkerLogsRequest {
+            queue_id: queue_id(),
+            worker_id: worker("gpu-1"),
+            after_sequence: 0,
+            limit: 16,
+        }),
+        QueueAuthority::Worker(credential_hash),
+    );
+    assert!(matches!(worker_reads_logs, Err(ServiceError::Unauthorized)));
+
+    let operator_publishes = harness.service().execute(
+        observation("gpu-1", 0x40, Some(telemetry_sample(NOW)), Vec::new()),
+        QueueAuthority::Operator,
+    );
+    assert!(matches!(
+        operator_publishes,
+        Err(ServiceError::Unauthorized)
+    ));
+}
+
+#[test]
+fn an_out_of_range_telemetry_sample_is_rejected() {
+    let mut harness = Harness::new(1);
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
+    let mut sample = telemetry_sample(NOW);
+    sample.gpu_utilization_percent = Some(150);
+    let rejected = harness.service().execute(
+        observation("gpu-1", 0x50, Some(sample), Vec::new()),
+        QueueAuthority::Worker(credential_hash),
+    );
+    assert!(matches!(rejected, Err(ServiceError::InvalidRequest(_))));
 }

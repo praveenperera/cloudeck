@@ -11,7 +11,7 @@ use std::{cell::Cell, num::NonZeroU64};
 use cloudeck_core::{
     BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
     MaximumActiveLeases, MutationId, QueueRequest, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId,
+    WorkerCredentialHash, WorkerId, WorkerLogStream, WorkerTelemetrySample,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
@@ -20,7 +20,8 @@ use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
     ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow,
     QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
-    UnitSummaryRow, WorkerAdmissionRow, WorkerRow,
+    UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats, WorkerLogRow, WorkerRow,
+    WorkerTelemetryRow,
 };
 use crate::service::{
     claim_mode_label, failure_category_label, parse_claim_mode, parse_failure_category,
@@ -146,6 +147,11 @@ impl SqliteQueueStore {
                 )?;
             }
             self.record_migration(4)?;
+        }
+        if !applied.contains(&5) {
+            self.execute(WORKER_TELEMETRY_V5_SCHEMA, None)?;
+            self.execute(WORKER_LOGS_V5_SCHEMA, None)?;
+            self.record_migration(5)?;
         }
         Ok(())
     }
@@ -621,6 +627,121 @@ impl QueueStore for SqliteQueueStore {
         )
     }
 
+    fn put_worker_telemetry(&mut self, row: &WorkerTelemetryRow) -> Result<(), StoreError> {
+        let sample = &row.sample;
+        self.write(
+            "INSERT OR REPLACE INTO worker_telemetry (worker_id, gpu_name, \
+             gpu_utilization_percent, gpu_temperature_celsius, gpu_memory_used_mib, \
+             gpu_memory_total_mib, provider_instance_id, observed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            Some(vec![
+                row.worker_id.as_str().into(),
+                text(sample.gpu_name.clone()),
+                optional_int(sample.gpu_utilization_percent.map(i64::from)),
+                optional_int(sample.gpu_temperature_celsius.map(i64::from)),
+                optional_int(sample.gpu_memory_used_mib.map(i64::from)),
+                optional_int(sample.gpu_memory_total_mib.map(i64::from)),
+                text(sample.provider_instance_id.clone()),
+                sample.observed_at_unix_seconds.into(),
+            ]),
+        )
+    }
+
+    fn worker_telemetry(&self) -> Result<Vec<WorkerTelemetryRow>, StoreError> {
+        self.query::<WorkerTelemetryDto>(
+            "SELECT worker_id, gpu_name, gpu_utilization_percent, gpu_temperature_celsius, \
+             gpu_memory_used_mib, gpu_memory_total_mib, provider_instance_id, observed_at \
+             FROM worker_telemetry",
+            None,
+        )?
+        .into_iter()
+        .map(WorkerTelemetryDto::into_row)
+        .collect()
+    }
+
+    fn append_worker_logs(&mut self, lines: &[WorkerLogRow]) -> Result<(), StoreError> {
+        for line in lines {
+            self.write(
+                "INSERT OR IGNORE INTO worker_logs (worker_id, sequence, stream, observed_at, \
+                 text) VALUES (?, ?, ?, ?, ?)",
+                Some(vec![
+                    line.worker_id.as_str().into(),
+                    integer(line.sequence)?,
+                    log_stream_label(line.stream).into(),
+                    line.observed_at.into(),
+                    line.text.clone().into(),
+                ]),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prune_worker_logs(
+        &mut self,
+        worker_id: &WorkerId,
+        keep_after_sequence: u64,
+    ) -> Result<(), StoreError> {
+        self.write(
+            "DELETE FROM worker_logs WHERE worker_id = ? AND sequence <= ?",
+            Some(vec![
+                worker_id.as_str().into(),
+                integer(keep_after_sequence)?,
+            ]),
+        )
+    }
+
+    fn worker_logs(
+        &self,
+        worker_id: &WorkerId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkerLogRow>, StoreError> {
+        self.query::<WorkerLogDto>(
+            "SELECT worker_id, sequence, stream, observed_at, text FROM worker_logs \
+             WHERE worker_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?",
+            Some(vec![
+                worker_id.as_str().into(),
+                integer(after_sequence)?,
+                i64::from(limit).into(),
+            ]),
+        )?
+        .into_iter()
+        .map(WorkerLogDto::into_row)
+        .collect()
+    }
+
+    fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError> {
+        let rows = self.query::<WorkerLeaseStatDto>(
+            "SELECT worker_id, status, COUNT(*) AS count FROM leases \
+             GROUP BY worker_id, status",
+            None,
+        )?;
+        let mut stats: Vec<WorkerLeaseStats> = Vec::new();
+        for row in rows {
+            let worker_id: WorkerId = parse(&row.worker_id, "worker id")?;
+            let status = LeaseStatus::parse(&row.status)?;
+            let entry = match stats.iter_mut().find(|entry| entry.worker_id == worker_id) {
+                Some(entry) => entry,
+                None => {
+                    stats.push(WorkerLeaseStats {
+                        worker_id,
+                        failed: 0,
+                        retryable_failed: 0,
+                        expired: 0,
+                    });
+                    stats.last_mut().expect("row was just pushed")
+                }
+            };
+            match status {
+                LeaseStatus::Failed => entry.failed += row.count,
+                LeaseStatus::RetryableFailed => entry.retryable_failed += row.count,
+                LeaseStatus::Expired => entry.expired += row.count,
+                LeaseStatus::Active | LeaseStatus::Completed | LeaseStatus::Cancelled => {}
+            }
+        }
+        Ok(stats)
+    }
+
     fn worker_admission(
         &self,
         worker_id: &WorkerId,
@@ -862,10 +983,32 @@ const SCHEMA: &[&str] = &[
         ON worker_admissions (expires_at)",
     MANAGED_WORKERS_V3_SCHEMA,
     MANAGED_WORKERS_V3_INDEX,
+    WORKER_TELEMETRY_V5_SCHEMA,
+    WORKER_LOGS_V5_SCHEMA,
 ];
 
 const SCHEMA_MIGRATIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY
+)";
+
+const WORKER_TELEMETRY_V5_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS worker_telemetry (
+    worker_id TEXT PRIMARY KEY,
+    gpu_name TEXT,
+    gpu_utilization_percent INTEGER,
+    gpu_temperature_celsius INTEGER,
+    gpu_memory_used_mib INTEGER,
+    gpu_memory_total_mib INTEGER,
+    provider_instance_id TEXT,
+    observed_at INTEGER NOT NULL
+)";
+
+const WORKER_LOGS_V5_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS worker_logs (
+    worker_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    stream TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (worker_id, sequence)
 )";
 
 const QUEUE_CONTROLS_V1_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS queue_controls (
@@ -889,8 +1032,29 @@ fn text(value: Option<String>) -> SqlStorageValue {
     value.map_or(SqlStorageValue::Null, SqlStorageValue::String)
 }
 
+fn optional_int(value: Option<i64>) -> SqlStorageValue {
+    value.map_or(SqlStorageValue::Null, Into::into)
+}
+
 fn optional_count(value: Option<u64>) -> Result<SqlStorageValue, StoreError> {
     value.map_or(Ok(SqlStorageValue::Null), integer)
+}
+
+fn log_stream_label(stream: WorkerLogStream) -> &'static str {
+    match stream {
+        WorkerLogStream::Stdout => "stdout",
+        WorkerLogStream::Stderr => "stderr",
+        WorkerLogStream::System => "system",
+    }
+}
+
+fn parse_log_stream(value: &str) -> Result<WorkerLogStream, StoreError> {
+    match value {
+        "stdout" => Ok(WorkerLogStream::Stdout),
+        "stderr" => Ok(WorkerLogStream::Stderr),
+        "system" => Ok(WorkerLogStream::System),
+        _ => Err(StoreError::Corrupt("unknown worker log stream")),
+    }
 }
 
 /// Binds a count that must survive the JavaScript number boundary intact
@@ -1237,6 +1401,80 @@ impl WorkerDto {
             last_mutation_id: parse(&self.last_mutation_id, "mutation id")?,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct WorkerTelemetryDto {
+    worker_id: String,
+    gpu_name: Option<String>,
+    gpu_utilization_percent: Option<i64>,
+    gpu_temperature_celsius: Option<i64>,
+    gpu_memory_used_mib: Option<i64>,
+    gpu_memory_total_mib: Option<i64>,
+    provider_instance_id: Option<String>,
+    observed_at: i64,
+}
+
+impl WorkerTelemetryDto {
+    fn into_row(self) -> Result<WorkerTelemetryRow, StoreError> {
+        let sample = WorkerTelemetrySample {
+            gpu_name: self.gpu_name,
+            gpu_utilization_percent: self
+                .gpu_utilization_percent
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("stored gpu utilization is out of range"))?,
+            gpu_temperature_celsius: self
+                .gpu_temperature_celsius
+                .map(i16::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("stored gpu temperature is out of range"))?,
+            gpu_memory_used_mib: self
+                .gpu_memory_used_mib
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("stored gpu memory is out of range"))?,
+            gpu_memory_total_mib: self
+                .gpu_memory_total_mib
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("stored gpu memory is out of range"))?,
+            provider_instance_id: self.provider_instance_id,
+            observed_at_unix_seconds: self.observed_at,
+        };
+        Ok(WorkerTelemetryRow {
+            worker_id: parse(&self.worker_id, "worker id")?,
+            sample,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerLogDto {
+    worker_id: String,
+    sequence: u64,
+    stream: String,
+    observed_at: i64,
+    text: String,
+}
+
+impl WorkerLogDto {
+    fn into_row(self) -> Result<WorkerLogRow, StoreError> {
+        Ok(WorkerLogRow {
+            worker_id: parse(&self.worker_id, "worker id")?,
+            sequence: self.sequence,
+            stream: parse_log_stream(&self.stream)?,
+            observed_at: self.observed_at,
+            text: self.text,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerLeaseStatDto {
+    worker_id: String,
+    status: String,
+    count: u64,
 }
 
 #[derive(Deserialize)]

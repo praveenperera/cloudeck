@@ -16,7 +16,7 @@ use cloudeck_core::{
     BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
     MaximumActiveLeases, MutationId, QueueClaimMode, QueueRequest, QueueState, RequestDigest,
     WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId,
+    WorkerCredentialHash, WorkerId, WorkerLogStream, WorkerTelemetrySample,
 };
 use thiserror::Error;
 
@@ -359,6 +359,43 @@ pub struct WorkerRow {
     pub last_mutation_id: MutationId,
 }
 
+/// Latest hardware and provider telemetry for one worker
+#[derive(Debug, Clone)]
+pub struct WorkerTelemetryRow {
+    /// Worker that reported the sample
+    pub worker_id: WorkerId,
+    /// Latest validated telemetry sample
+    pub sample: WorkerTelemetrySample,
+}
+
+/// One retained worker log line
+#[derive(Debug, Clone)]
+pub struct WorkerLogRow {
+    /// Worker that produced the line
+    pub worker_id: WorkerId,
+    /// Per-worker monotonic line sequence
+    pub sequence: u64,
+    /// Origin stream for the line
+    pub stream: WorkerLogStream,
+    /// Line time as Unix seconds
+    pub observed_at: i64,
+    /// Sanitized bounded log text
+    pub text: String,
+}
+
+/// Per-worker lease outcome counts joined into a worker summary
+#[derive(Debug, Clone)]
+pub struct WorkerLeaseStats {
+    /// Worker the counts describe
+    pub worker_id: WorkerId,
+    /// Leases this worker ended in terminal failure
+    pub failed: u64,
+    /// Leases this worker ended in retryable failure
+    pub retryable_failed: u64,
+    /// Leases the service reaped from this worker after expiry
+    pub expired: u64,
+}
+
 /// Durable capability admission for one worker identity
 #[derive(Debug, Clone)]
 pub struct WorkerAdmissionRow {
@@ -550,6 +587,33 @@ pub trait QueueStore {
 
     /// Inserts or replaces one registered worker
     fn put_worker(&mut self, worker: &WorkerRow) -> Result<(), StoreError>;
+
+    /// Inserts or replaces one worker's latest telemetry sample
+    fn put_worker_telemetry(&mut self, row: &WorkerTelemetryRow) -> Result<(), StoreError>;
+
+    /// Returns the latest telemetry sample for every worker that reported one
+    fn worker_telemetry(&self) -> Result<Vec<WorkerTelemetryRow>, StoreError>;
+
+    /// Appends worker log lines, ignoring any whose sequence already exists
+    fn append_worker_logs(&mut self, lines: &[WorkerLogRow]) -> Result<(), StoreError>;
+
+    /// Deletes retained log lines at or below `keep_after_sequence` for one worker
+    fn prune_worker_logs(
+        &mut self,
+        worker_id: &WorkerId,
+        keep_after_sequence: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Returns at most `limit` ascending log lines after `after_sequence`
+    fn worker_logs(
+        &self,
+        worker_id: &WorkerId,
+        after_sequence: u64,
+        limit: u16,
+    ) -> Result<Vec<WorkerLogRow>, StoreError>;
+
+    /// Returns per-worker terminal, retryable, and expired lease counts
+    fn worker_lease_stats(&self) -> Result<Vec<WorkerLeaseStats>, StoreError>;
 
     /// Returns one worker capability admission
     fn worker_admission(

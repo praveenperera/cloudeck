@@ -336,6 +336,8 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let queue = self.require_queue()?;
         let freshness = Self::freshness_window(&queue.request);
         let leases = self.store.active_leases()?;
+        let telemetry = self.store.worker_telemetry()?;
+        let lease_stats = self.store.worker_lease_stats()?;
         let mut summaries = Vec::new();
 
         for worker in self.store.workers()? {
@@ -366,8 +368,14 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 ),
                 _ => None,
             };
+            let sample = telemetry
+                .iter()
+                .find(|row| row.worker_id == worker.worker_id)
+                .map(|row| row.sample.clone());
+            let stats = lease_stats
+                .iter()
+                .find(|row| row.worker_id == worker.worker_id);
             summaries.push(WorkerSummary {
-                worker_id: worker.worker_id,
                 state: if self.now.saturating_sub(worker.last_seen_at) <= freshness {
                     WorkerState::Active
                 } else {
@@ -377,6 +385,11 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 active_unit_id: unit.map(|unit| unit.unit_id),
                 active_lease_id: lease.map(|lease| lease.lease_id),
                 progress,
+                telemetry: sample,
+                failed_attempts: stats.map_or(0, |stats| stats.failed),
+                retryable_failed_attempts: stats.map_or(0, |stats| stats.retryable_failed),
+                expired_attempts: stats.map_or(0, |stats| stats.expired),
+                worker_id: worker.worker_id,
             });
         }
         summaries.sort_by(|left, right| left.worker_id.cmp(&right.worker_id));

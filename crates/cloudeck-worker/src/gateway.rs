@@ -1305,6 +1305,8 @@ pub const fn action_queue_id(action: &WorkAction) -> &WorkQueueId {
         WorkAction::UnitSummaries(request) => &request.queue_id,
         WorkAction::UnitResults(request) => &request.queue_id,
         WorkAction::UnitInspection(request) => &request.queue_id,
+        WorkAction::PublishWorkerObservation(request) => &request.queue_id,
+        WorkAction::WorkerLogs(request) => &request.queue_id,
         WorkAction::Cancel(request) => &request.queue_id,
         WorkAction::Requeue(request) => &request.queue_id,
         WorkAction::SetMaxActiveLeases(request) => &request.queue_id,

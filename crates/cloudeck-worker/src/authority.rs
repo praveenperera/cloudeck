@@ -157,6 +157,7 @@ pub const fn requires_operator(action: &WorkAction) -> bool {
             | WorkAction::UnitSummaries(_)
             | WorkAction::UnitResults(_)
             | WorkAction::UnitInspection(_)
+            | WorkAction::WorkerLogs(_)
             | WorkAction::Cancel(_)
             | WorkAction::Requeue(_)
             | WorkAction::SetMaxActiveLeases(_)
