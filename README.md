@@ -606,6 +606,41 @@ Response:
 }
 ```
 
+#### Parallelize a long search across GPUs, with live progress
+
+A single work unit holds one active lease at a time, so it runs on exactly one
+worker. Submitting a large search, such as a full passphrase keyspace, as one
+unit prevents a second GPU from joining the queue, and the dashboard shows
+`0 / 1` with no rate until that one unit finishes. Split the keyspace into many
+units at creation instead.
+
+Two things make a sharded queue report live progress:
+
+1. Declare `progress_unit` on the queue (for example `"checks"` or `"keys"`),
+   then give each unit a `progress_total` equal to the number of items in its
+   shard. A unit may declare `progress_total` only when the queue declares a
+   `progress_unit`.
+2. In the workload handler, call `report_progress` after each batch with the
+   running completed count and an optional rate. CloudDeck ships the latest
+   value on the next lease renewal, so the dashboard progress bar and the queue
+   `aggregate_rate` and `eta_seconds` advance across partially complete shards.
+
+```rust
+// inside WorkloadHandler::execute, for a shard that declared progress_total = total
+let mut done = 0_u64;
+for batch in shard.batches() {
+    done += batch.check(&assignment)?;
+    let rate = WorkRate::new(batch.checks_per_second()).ok();
+    let _ = context.report_progress(WorkProgress::new(done, assignment.progress_total, rate)?);
+}
+```
+
+Set `max_active_leases` to the number of GPUs you want running at once so the
+shards fan out. Units are fixed at creation and cannot be added later, so choose
+the shard count up front; the manifest holds 1 to 1,000,000 units, but the
+8 MiB creation-request limit is the practical ceiling (tens of thousands of
+shards). To add more work, create a new queue.
+
 #### Add an operator label
 
 Queue IDs are durable identities, not useful operator descriptions. After queue
