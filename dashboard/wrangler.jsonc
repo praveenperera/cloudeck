@@ -1,10 +1,10 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "cloudeck-dashboard",
+  "name": "cloudeck",
   "main": ".svelte-kit/cloudflare/_worker.js",
   "compatibility_date": "2026-08-07",
   "compatibility_flags": ["nodejs_compat"],
   "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" },
-  "services": [{ "binding": "CLOUDECK_API", "service": "cloudeck" }],
+  "services": [{ "binding": "CLOUDECK_API", "service": "cloudeck-control-plane" }],
   "observability": { "enabled": true }
 }

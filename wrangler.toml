@@ -1,4 +1,4 @@
-name = "cloudeck"
+name = "cloudeck-control-plane"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-08-07"
 
@@ -13,6 +13,21 @@ bindings = [
   { name = "MANAGED_POOLS", class_name = "ManagedWorkerPoolDurableObject" },
 ]
 
+# This worker was renamed from "cloudeck" to "cloudeck-control-plane" so the
+# dashboard can take the "cloudeck" name. These migrations create the classes on
+# a fresh deploy. Renaming an already-deployed control plane does NOT move the
+# Durable Objects that hold live queue state: a fresh "cloudeck-control-plane"
+# starts empty, and the old "cloudeck" script keeps that data. To carry existing
+# queues across the rename, first deploy this worker with a one-time transfer
+# migration instead, before the dashboard overwrites the old "cloudeck" script:
+#   [[migrations]]
+#   tag = "v5-rename"
+#   transferred_classes = [
+#     { from = "QueueDurableObject", from_script = "cloudeck", to = "QueueDurableObject" },
+#     { from = "QueueCatalogDurableObject", from_script = "cloudeck", to = "QueueCatalogDurableObject" },
+#     { from = "WorkerProfileCatalogDurableObject", from_script = "cloudeck", to = "WorkerProfileCatalogDurableObject" },
+#     { from = "ManagedWorkerPoolDurableObject", from_script = "cloudeck", to = "ManagedWorkerPoolDurableObject" },
+#   ]
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["QueueDurableObject"]

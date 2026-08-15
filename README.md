@@ -189,7 +189,7 @@ is git-ignored. Create it with these values:
 ```
 CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
 CLOUDECK_OPERATOR_TOKEN=<a different value>
-CLOUDECK_API_BASE_URL=https://cloudeck.avencera.workers.dev
+CLOUDECK_API_BASE_URL=https://cloudeck-control-plane.avencera.workers.dev
 CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=<64-character Access application audience>
 CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com

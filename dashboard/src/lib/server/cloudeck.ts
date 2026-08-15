@@ -8,7 +8,7 @@ type ServiceTarget = { kind: 'service'; fetcher: { fetch(request: Request): Prom
 type UrlTarget = { kind: 'url'; baseUrl: string };
 type UpstreamTarget = ServiceTarget | UrlTarget;
 
-const DEFAULT_CLOUDECK_API_BASE_URL = 'https://cloudeck.avencera.workers.dev';
+const DEFAULT_CLOUDECK_API_BASE_URL = 'https://cloudeck-control-plane.avencera.workers.dev';
 
 export class UpstreamFailure extends Error {
   constructor(
