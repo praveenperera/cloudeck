@@ -193,6 +193,7 @@ CLOUDECK_API_BASE_URL=https://cloudeck-control-plane.avencera.workers.dev
 CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=<64-character Access application audience>
 CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
+VAST_API_KEY=<optional read-only Vast.ai instance key>
 ```
 
 Copy `.dev.vars.example` to `.dev.vars` and replace the token values and Access
@@ -202,6 +203,11 @@ store. The SvelteKit dashboard reads the operator token only on its server. It
 does not send the token to the browser. The Vite development server listens on
 the LAN and permits unauthenticated HTTP only from loopback and private-network
 addresses. Production builds do not include the private-network exception.
+
+`VAST_API_KEY` is optional and is read only by the dashboard server. It shows
+live Vast.ai instance state for a worker that reported a provider instance id.
+Use a key restricted to instance reads. Without the key the worker view still
+works and the provider panel reports that the key is not configured.
 
 ### Dashboard access and deployment
 
@@ -249,6 +255,7 @@ CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=<64-character Access application audience>
 CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
 CLOUDECK_OPERATOR_TOKEN=<operator token>
+VAST_API_KEY=<optional read-only Vast.ai instance key>
 ```
 
 Upload all dashboard secrets in one change:
@@ -277,9 +284,11 @@ The dashboard shows registered queues, queue health, workers, unit pages, unit
 event details, and whether claims are open or paused. It can show only active
 queues and clear finished queue registrations without deleting their results.
 It also supports the active lease limit, queue cancellation, and failed-unit
-requeue. The queue list reads one bounded overview page instead of issuing a
-browser request for every queue. Status polling pauses while the browser tab is
-hidden, and the last successful data stays visible when a later request fails.
+requeue. Each worker row shows its latest GPU telemetry and can expand to the
+retained log tail. The queue list reads one bounded overview page instead of
+issuing a browser request for every queue. Status polling pauses while the
+browser tab is hidden, and the last successful data stays visible when a later
+request fails.
 
 The queue transitions are plain synchronous functions over a storage trait, so
 `just test` exercises them on the host without the Workers runtime.
@@ -317,6 +326,7 @@ cloudeck queue scale <queue-id> --leases 8
 cloudeck queue findings <queue-id>
 cloudeck queue export <queue-id> --output ./results --verify
 cloudeck worker list <queue-id>
+cloudeck worker logs <worker-id> --queue <queue-id>
 cloudeck unit inspect <unit-id>
 cloudeck queue pause <queue-id>
 cloudeck queue resume <queue-id>
@@ -330,6 +340,14 @@ cloudeck pool cancel <pool-id> --yes
 Use `--json` for one machine-readable JSON document. Mutating commands generate
 one UUIDv7 mutation identity and reuse it for safe retries. Use
 `--mutation-id <uuid>` to retry an earlier uncertain outcome.
+
+`worker list` shows each worker's freshness, last observation time, and latest
+GPU telemetry. `worker logs` reads that worker's retained log tail as
+`HH:MM:SS out|err|sys text` in UTC, and prints the resume cursor when more lines
+remain. Use `--after <sequence>` to continue from a cursor, `--limit <count>`
+for a smaller page, and `--follow` to keep printing new lines until you
+interrupt the command. Follow polls every 2 seconds and reads without waiting
+while a backlog remains.
 
 Unit identifiers are scoped to a queue. Without `--queue`, `unit inspect`
 searches the registered queue catalog and rejects an ambiguous identifier. Use
@@ -437,8 +455,8 @@ checks readiness. It cannot read queue status or run a work action.
 
 **Operator** (`CLOUDECK_OPERATOR_TOKEN`) reads full status for any queue in the
 deployment and runs the intervention and deep-inspection actions:
-`worker_summaries`, `queue_controls`, `queue_claim_control`, `unit_summaries`,
-`unit_results`, `unit_inspection`, `cancel`, `requeue`,
+`worker_summaries`, `worker_logs`, `queue_controls`, `queue_claim_control`,
+`unit_summaries`, `unit_results`, `unit_inspection`, `cancel`, `requeue`,
 `set_max_active_leases`, and `set_queue_claim_mode`. It cannot claim, renew,
 complete, or fail work.
 
@@ -447,8 +465,9 @@ queue is created. Only its SHA-256 verifier is stored, inside that queue's
 Durable Object; the plaintext value never reaches durable state or a log. The
 gateway cannot recognize it, so it forwards the credential to the object, which
 verifies it against the stored hash in constant time. A worker token runs
-`register`, `claim`, `renew`, `complete`, `fail`, `heartbeat`, and
-`queue_summary`, and reads the reduced form of `GET /v1/status`.
+`register`, `claim`, `renew`, `complete`, `fail`, `heartbeat`,
+`publish_worker_observation`, and `queue_summary`, and reads the reduced form of
+`GET /v1/status`.
 
 An operator cannot call `queue_summary` over `/v1/work`; the operator view of
 the same data is `GET /v1/status`.
@@ -1312,6 +1331,124 @@ When the queue deadline passes, every pending unit fails with
 - `register` and `heartbeat` only refresh the worker's latest observation, so
   repeating them is always safe.
 
+### Worker telemetry and logs
+
+A worker reports its hardware state and its recent log lines with
+`publish_worker_observation`. An operator reads the retained log tail with
+`worker_logs`. Both actions travel in the same protocol envelope on
+`POST /v1/work`.
+
+**publish_worker_observation** carries an optional telemetry sample, a bounded
+batch of log lines, or both. Every field of the sample is optional, so a worker
+without a GPU still sends a valid observation.
+
+```json
+{
+  "version": 1,
+  "action": "publish_worker_observation",
+  "payload": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "worker_id": "worker-a",
+    "mutation_id": "01912345-6789-7abc-8def-0123456789c1",
+    "telemetry": {
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_utilization_percent": 97,
+      "gpu_temperature_celsius": 69,
+      "gpu_memory_used_mib": 21800,
+      "gpu_memory_total_mib": 24564,
+      "provider_instance_id": "12345",
+      "observed_at_unix_seconds": 1755000060
+    },
+    "logs": [
+      {
+        "sequence": 1755000061044,
+        "stream": "stdout",
+        "observed_at_unix_seconds": 1755000061,
+        "text": "decoded chunk 4 of 32"
+      }
+    ]
+  }
+}
+```
+
+```json
+{
+  "version": 1,
+  "result": "worker_observation_published",
+  "payload": { "mutation_id": "01912345-6789-7abc-8def-0123456789c1" }
+}
+```
+
+The worker must already be registered. An observation from an unknown worker is
+rejected with `worker_not_registered`, so a push alone cannot materialize a
+worker that never registered. A push also refreshes liveness exactly like a
+heartbeat.
+
+`sequence` is chosen by the worker and must strictly increase inside one batch
+and across batches for the life of the worker identity. The service stores a
+line under `(worker_id, sequence)` and ignores a repeat, so a worker that is
+unsure whether its batch arrived resends the same batch without duplicating
+lines. `stream` is `stdout`, `stderr`, or `system`. `text` must have no control
+characters. An `observed_at_unix_seconds` ahead of the service clock is stored
+as the service time, so a fast worker clock cannot stamp a future line.
+
+Telemetry keeps only the latest sample per worker; it appears as `telemetry` in
+`worker_summaries` and in the operator view of `GET /v1/status`.
+
+**worker_logs** returns one ascending page of retained lines for one worker.
+
+```json
+{
+  "version": 1,
+  "action": "worker_logs",
+  "payload": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "worker_id": "worker-a",
+    "after_sequence": 0,
+    "limit": 256
+  }
+}
+```
+
+```json
+{
+  "version": 1,
+  "result": "worker_logs",
+  "payload": {
+    "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+    "worker_id": "worker-a",
+    "lines": [
+      {
+        "sequence": 1755000061044,
+        "stream": "stdout",
+        "observed_at_unix_seconds": 1755000061,
+        "text": "decoded chunk 4 of 32"
+      }
+    ],
+    "next_after_sequence": null
+  }
+}
+```
+
+`next_after_sequence` is present only when the page is full. Pass it back as
+`after_sequence` to read the next page. To follow a live worker, keep the
+sequence of the last line you read and poll with it.
+
+| Bound | Value |
+| --- | --- |
+| Log line | 1 to 1,024 bytes, no control characters |
+| Log lines in one observation push | at most 64 |
+| Log lines in one `worker_logs` page | 1 to 256 |
+| Retained log lines per worker | the newest 1,000 |
+| Telemetry samples per worker | the latest 1 |
+| Retention after the queue is terminal | at least 24 hours |
+
+The reference worker runtime samples GPU telemetry every 5 seconds and flushes
+its log tail every 2 seconds. Telemetry and logs are durable queue state, not a
+log service. Older lines fall out of the per-worker ring while the queue runs,
+and the queue's telemetry and logs are deleted once it has been terminal for 24
+hours. Export anything you need to keep before that window closes.
+
 ## Limits
 
 | Bound | Value |
@@ -1345,6 +1482,8 @@ lowercase hexadecimal digits; lease ids are 32.
 has no pagination for that view, so the response grows with the number of
 workers that ever contacted the queue.
 
+Worker telemetry and log bounds are in "Worker telemetry and logs" above.
+
 ## Errors
 
 Routes outside the work protocol answer with a flat error:
@@ -1372,6 +1511,7 @@ the same error payload inside its handshake envelope:
 | `unauthorized` | 401 | no credential proved authority for this action |
 | `forbidden` | 403 | a bound worker has no live capability admission |
 | `queue_not_found` | 404 | no queue exists for this id, and the caller holds an operator credential |
+| `worker_not_registered` | 404 | an observation push named a worker that never registered |
 | `capability_mismatch` | 409 | the worker capability document has another canonical digest |
 | `capability_unsupported` | 409 | the worker does not support the required identity or size limits |
 | `queue_closed` | 409 | the queue no longer accepts this change |
@@ -1394,9 +1534,12 @@ answer: `unauthorized`. Only an operator credential distinguishes them and gets
 `queue_not_found`. Without that rule an unauthenticated caller could learn which
 queue ids exist by watching for 404 instead of 401.
 
-Protocol v1 also defines `worker_not_registered` and `no_work_available`.
-CloudDeck does not return them. An unavailable unit answers `claimed` with no
-assignment. A client must still accept them and codes that a later service adds.
+`worker_not_registered` answers `publish_worker_observation` alone. No other
+action returns it.
+
+Protocol v1 also defines `no_work_available`. CloudDeck does not return it. An
+unavailable unit answers `claimed` with no assignment. A client must still
+accept it and codes that a later service adds.
 
 Error messages are sanitized. Storage and internal failures reach the Worker log
 only; the caller receives the code alone.
