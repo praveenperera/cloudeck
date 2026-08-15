@@ -1,0 +1,39 @@
+version: 2
+
+# One grouped pull request per ecosystem, once a month, to keep review batched
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: "/dashboard"
+    schedule:
+      interval: monthly
+    groups:
+      dashboard:
+        patterns:
+          - "*"
+
+  - package-ecosystem: uv
+    directory: "/providers/modal"
+    schedule:
+      interval: monthly
+    groups:
+      modal:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - "*"

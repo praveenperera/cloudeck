@@ -1,0 +1,47 @@
+name: Audit
+
+# Kept out of ci.yml so a newly published advisory never blocks an unrelated pull request
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  push:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - dashboard/pnpm-lock.yaml
+      - providers/modal/uv.lock
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - dashboard/pnpm-lock.yaml
+      - providers/modal/uv.lock
+      - .github/workflows/audit.yml
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  pnpm-audit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.13.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm audit --prod --audit-level high
