@@ -18,11 +18,34 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache worker-build
+        id: worker-build-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-0.8.5-${{ runner.os }}
+      - if: steps.worker-build-cache.outputs.cache-hit != 'true'
+        run: cargo install worker-build --version 0.8.5 --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-targets --all-features
-      - run: cargo install worker-build --version 0.8.5 --locked
       - run: worker-build crates/cloudeck-worker --release --out-dir ../../build
+      # boots a real wrangler dev, drives every protocol flow, restarts the
+      # deployment, and asserts the durable state survived
+      - run: ./scripts/smoke.sh
+
+  modal:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: providers/modal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --group dev pytest
 
   dashboard:
     runs-on: ubuntu-latest

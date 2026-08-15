@@ -5,6 +5,7 @@ members = [
     "crates/cloudeck-worker-runtime",
     "crates/cloudeck-worker",
     "crates/cloudeck-cli",
+    "crates/cloudeck-smoke",
     "providers/vm",
 ]
 resolver = "3"

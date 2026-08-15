@@ -304,6 +304,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudeck-smoke"
+version = "0.1.0"
+dependencies = [
+ "cloudeck-client",
+ "cloudeck-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cloudeck-vm-provider"
 version = "0.1.0"
 dependencies = [

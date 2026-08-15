@@ -13,6 +13,9 @@ modal-test:
 vm-test:
     cargo test -p cloudeck-vm-provider --all-targets
 
+smoke:
+    ./scripts/smoke.sh
+
 wasm:
     worker-build crates/cloudeck-worker --release --out-dir ../../build
 
