@@ -7,6 +7,7 @@ members = [
     "crates/cloudeck-cli",
     "crates/cloudeck-smoke",
     "providers/vm",
+    "providers/vast",
 ]
 resolver = "3"
 

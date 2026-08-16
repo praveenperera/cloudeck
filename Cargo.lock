@@ -319,6 +319,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudeck-vast-provider"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "cloudeck-core",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cloudeck-vm-provider"
 version = "0.1.0"
 dependencies = [

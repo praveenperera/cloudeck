@@ -1,0 +1,23 @@
+[Unit]
+Description=CloudDeck Vast.ai provider adapter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudeck-vast-provider
+Group=cloudeck-vast-provider
+EnvironmentFile=/etc/cloudeck-vast-provider/environment
+ExecStart=/usr/local/bin/cloudeck-vast-provider
+StateDirectory=cloudeck-vast-provider
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cloudeck-vast-provider
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
