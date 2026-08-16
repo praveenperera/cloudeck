@@ -98,8 +98,8 @@ npx wrangler secret put CLOUDECK_ADMIN_TOKEN
 npx wrangler secret put CLOUDECK_OPERATOR_TOKEN
 ```
 
-Managed pools also need the bootstrap signing key and public CloudDeck URL. Configure the Modal or
-VM adapter URL and token for each provider that you enable. See
+Managed pools also need the bootstrap signing key and public CloudDeck URL. Configure the Modal,
+VM, or Vast.ai adapter URL and token for each provider that you enable. See
 [Managed worker pools](docs/managed-worker-pools.md#configure-managed-pools).
 
 If either secret is missing, malformed, or equal to the other, the deployment
@@ -370,7 +370,10 @@ If the package is published but the catalog update fails, the command keeps the
 package, reports a warning, and returns the export result.
 
 CloudDeck controls queue leases. This CLI does not create Vast.ai or RunPod
-instances. Use the provider tools to create those worker instances.
+instances. Use the provider tools to create those worker instances, or let
+CloudDeck create them: a managed pool with a `vast_ai` worker profile creates
+and terminates the exact Vast.ai instances for you. See
+[Managed worker pools](docs/managed-worker-pools.md).
 
 ### Automatic provider cleanup
 

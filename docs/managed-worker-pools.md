@@ -71,6 +71,12 @@ fallback. Recovery is one describe by that shared token; an uncertain result doe
 second instance. It records each accepted provider resource and each exact per-run Tailscale
 device. Termination deletes only that resource and device. Absence proof checks both identities.
 
+The Vast.ai adapter uses the exact instance label `cloudeck-<launch_uuid>`. It fences the launch in
+its local store before the create call. If create returns an uncertain result, the adapter does one
+exact label lookup. It does not create a second instance while the first result is uncertain. A
+delete acknowledgement is not absence evidence. Absence proof checks the exact instance id, and,
+for a launch that never received an id, one exact label lookup that finds no instance.
+
 ## Configure managed pools
 
 CloudDeck needs the bootstrap and public URL bindings plus the bindings for each enabled adapter:
@@ -81,6 +87,8 @@ npx wrangler secret put CLOUDECK_MODAL_PROVIDER_URL
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_MODAL_PROVIDER_TOKEN
 npx wrangler secret put CLOUDECK_VM_PROVIDER_URL
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_VM_PROVIDER_TOKEN
+npx wrangler secret put CLOUDECK_VAST_PROVIDER_URL
+openssl rand -hex 32 | npx wrangler secret put CLOUDECK_VAST_PROVIDER_TOKEN
 npx wrangler secret put CLOUDECK_PUBLIC_URL
 ```
 
@@ -110,6 +118,23 @@ hostname and tag are absent before CloudDeck accepts teardown.
 Deploy the CloudDeck Worker before the VM adapter daemon. `InspectWorkerResponse` denies unknown
 fields, so an older Worker rejects an inspect body that includes `interruption`. Register a Spot
 profile only after both are current: an older daemon rejects `spot` on `ensure_worker`.
+
+The Vast.ai adapter is in `providers/vast`. Its README lists the Vast account, image, and secret
+requirements. `CLOUDECK_VAST_PROVIDER_URL` is the HTTPS URL of that daemon. The same
+`CLOUDECK_VAST_PROVIDER_TOKEN` value must be in the CloudDeck deployment and in the daemon
+environment variable `CLOUDECK_VAST_ADAPTER_TOKEN`. The daemon also needs `VAST_API_KEY`, a Vast key
+that can search offers and create, show, and destroy instances. That key is not the read-only key
+that the dashboard uses. Optional daemon settings are `CLOUDECK_VAST_STATE_PATH` (default
+`/var/lib/cloudeck-vast-provider/state.sqlite3`), `CLOUDECK_VAST_LISTEN_ADDR` (default
+`127.0.0.1:8789`), `CLOUDECK_VAST_OFFER_CANDIDATES` (default `5`), and `VAST_API_URL` (default
+`https://console.vast.ai`). The daemon reads every credential from its process environment only. No
+credential enters a request, its store, a response, or a log.
+
+Vast throttles each endpoint and needs a few seconds between calls. The adapter answers HTTP 429 in
+that case, and CloudDeck retries.
+
+Deploy the CloudDeck Worker before the Vast.ai adapter daemon. Register a `vast_ai` profile only
+after both are current: an older Worker rejects the unknown provider tag.
 
 ## Create an immutable profile
 
@@ -180,6 +205,74 @@ changing it changes `profile_digest`.
 repeat the primary type or each other. `fallback` is `spot_only` or `on_demand`. The adapter
 tries the primary type as one-time Spot, then each extra type as Spot, then the primary type
 on-demand when `fallback` is `on_demand`.
+
+### Vast.ai profiles
+
+A `vast_ai` provider selects a rented GPU host by filter, not by a fixed machine identity.
+
+```json
+{
+  "profile_id": "vast-recoverme-4090",
+  "provider": {
+    "provider": "vast_ai",
+    "gpu_name": "RTX_4090",
+    "num_gpus": 1,
+    "min_reliability_percent": 95,
+    "max_hourly_price_cents": 60,
+    "disk_gb": 40,
+    "min_cuda": "12.8",
+    "geolocations": ["US", "CA"],
+    "verified_only": true
+  },
+  "image": {
+    "repository": "ghcr.io/praveenperera/recoverme-cloudeck-worker",
+    "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "command": ["run"],
+  "cpu_millis": 4000,
+  "memory_mib": 16384,
+  "timeout_seconds": 21600,
+  "network": "egress",
+  "registry_auth_secret": "ghcr_pull",
+  "allowed_secrets": [],
+  "capacity_limit": 4,
+  "capability_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+}
+```
+
+`min_cuda` and `geolocations` are optional. `geolocations` are ISO 3166-1 alpha-2 country codes. An
+empty list accepts any country.
+
+`cpu_millis` and `memory_mib` are minimum host requirements. The adapter uses them as offer filters
+on `cpu_cores_effective` and `cpu_ram`. They are not container limits.
+
+The adapter searches on-demand offers, sorted by hourly price, that match the profile. It tries up
+to `CLOUDECK_VAST_OFFER_CANDIDATES` offers. If it can rent none of them, it answers HTTP 503 with
+`capacity_unavailable`, and CloudDeck retries.
+
+For `registry_auth_secret`, the named binding is resolved in the adapter process from
+`CLOUDECK_SECRET_<binding>`. Its value is `username:password`. For GHCR, use the GitHub user name
+and a fine-grained personal access token that has only `read:packages`. The adapter gives the value
+to Vast as the create-time image login for `ghcr.io`, so that the host can pull the private,
+digest-pinned image. The adapter does not inject the registry credential into the worker. Public
+images use `null`.
+
+Each binding in `allowed_secrets` is resolved from `CLOUDECK_SECRET_<binding>` and given to the
+container as an environment variable with the binding name, as for the VM adapter.
+
+The container runs the image ENTRYPOINT with `command` as its arguments. It receives
+`CLOUDECK_BOOTSTRAP_URL`, `CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID`, and
+`CLOUDECK_WORKER_ID`.
+
+A `vast_ai` profile must use `network: "egress"`. Vast.ai cannot host a managed service worker, so
+the pool `service` field must be `null`.
+
+Vast.ai enforces no maximum lifetime. The adapter enforces `timeout_seconds` itself with a periodic
+reaper that destroys each past-deadline instance that it launched. CloudDeck still proves absence
+after that.
+
+Vast.ai reports no exit code. A worker whose instance is `exited`, `stopped`, `frozen`, `unknown`,
+or `offline` is observed as `exited`. A destroyed instance is observed as `absent`.
 
 Creating the same profile again is idempotent. Reusing its `profile_id` with other content returns
 `profile_conflict`. The response contains `profile_digest`; use that exact value in the pool
@@ -260,8 +353,10 @@ TCP services use `"protocol": "tcp"` and a readiness object with `"kind": "tcp"`
 `"deadline_seconds"`. A Modal service profile uses `egress_private_ipv6`; CloudDeck accepts only a
 canonical private IPv6 endpoint from that adapter. An AWS or DigitalOcean VM service profile uses
 `egress_private_overlay`; CloudDeck accepts only an IP endpoint that also contains the exact
-Tailscale device ID and launch ID. CloudDeck publishes an endpoint only after the provider probe
-and the requested semantic check pass. The endpoint is immutable for that worker launch.
+Tailscale device ID and launch ID. A `vast_ai` profile uses `egress` only and cannot host a service;
+a pool that uses such a profile must set `service` to `null`. CloudDeck publishes an endpoint only
+after the provider probe and the requested semantic check pass. The endpoint is immutable for that
+worker launch.
 
 Managed pools do not define application barriers. The application owns facts such as server
 initialization, client release, measurement start, drain completion, and result acceptance.
@@ -301,10 +396,11 @@ CloudDeck retries network uncertainty, HTTP 408, HTTP 425, HTTP 429, and provide
 The VM adapter returns HTTP 503 with `capacity_unavailable` when every Spot candidate, and the
 optional on-demand fallback, fails on EC2 capacity. CloudDeck retries that status as a provider
 5xx response. After that definite exhaustion the adapter resets the launch fence so the next
-`ensure_worker` can submit again. CloudDeck treats authority rejection, identity conflict, and
-invalid provider responses as terminal provider failures. A service that does not become ready
-before its requested readiness deadline is also terminal. A terminal pool failure drains every
-accepted provider resource before absence can be proved.
+`ensure_worker` can submit again. The Vast.ai adapter returns the same status and code when it can
+rent none of the offers that match the profile. CloudDeck treats authority rejection, identity
+conflict, and invalid provider responses as terminal provider failures. A service that does not
+become ready before its requested readiness deadline is also terminal. A terminal pool failure
+drains every accepted provider resource before absence can be proved.
 
 ## Cost and isolation
 

@@ -13,3 +13,5 @@ CLOUDECK_MODAL_PROVIDER_URL=https://example--cloudeck-modal-provider-api.modal.r
 CLOUDECK_MODAL_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
 CLOUDECK_VM_PROVIDER_URL=https://example-cloudeck-vm-provider.example.com
 CLOUDECK_VM_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
+CLOUDECK_VAST_PROVIDER_URL=https://example-cloudeck-vast-provider.example.com
+CLOUDECK_VAST_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
