@@ -791,8 +791,6 @@ mod tests {
         );
     }
 
-    // --- repair-pass regressions -------------------------------------------
-
     #[test]
     fn absence_is_refused_while_a_fenced_creation_may_still_be_invisible() {
         let api = FakeVast::with_offers(&[11]);

@@ -244,6 +244,11 @@ pub fn parse_instance_list(status: u16, body: &str) -> Result<Vec<InstanceObserv
         return Err(read_error(status));
     }
     let value = decode(body)?;
+    // a 200 that reports failure has listed nothing, so it must not read as
+    // an empty match
+    if value.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(ApiError::Rejected);
+    }
     let instances = value
         .get("instances")
         .and_then(Value::as_array)
@@ -251,7 +256,13 @@ pub fn parse_instance_list(status: u16, body: &str) -> Result<Vec<InstanceObserv
     let continues = value
         .get("next_token")
         .is_some_and(|token| !token.is_null());
-    if continues || instances.len() >= usize::from(LIST_PAGE_LIMIT) {
+    // `instances_found` is the provider's own match count; a page that holds
+    // fewer rows than that count is not the whole answer
+    let undercounted = value
+        .get("instances_found")
+        .and_then(Value::as_u64)
+        .is_some_and(|found| found != instances.len() as u64);
+    if continues || undercounted || instances.len() >= usize::from(LIST_PAGE_LIMIT) {
         return Err(ApiError::ListIncomplete);
     }
     instances.iter().map(observation).collect()
@@ -436,6 +447,21 @@ mod tests {
             .join(",");
         assert_eq!(
             parse_instance_list(200, &format!(r#"{{"instances": [{full}]}}"#)),
+            Err(ApiError::ListIncomplete)
+        );
+    }
+
+    #[test]
+    fn a_list_that_reports_failure_or_a_higher_match_count_is_not_an_empty_match() {
+        assert_eq!(
+            parse_instance_list(200, r#"{"success": false, "instances": []}"#),
+            Err(ApiError::Rejected)
+        );
+        assert_eq!(
+            parse_instance_list(
+                200,
+                r#"{"instances_found": 2, "instances": [], "next_token": null}"#
+            ),
             Err(ApiError::ListIncomplete)
         );
     }
