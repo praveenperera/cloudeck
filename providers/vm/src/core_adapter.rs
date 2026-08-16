@@ -201,7 +201,9 @@ fn provider_profile(provider: &ManagedProvider) -> Result<VmProviderProfile, Ada
             size: profile.size.clone(),
             image: profile.image.clone(),
         }),
-        ManagedProvider::Modal(_) => Err(AdapterError::InvalidConfiguration),
+        ManagedProvider::Modal(_) | ManagedProvider::VastAi(_) => {
+            Err(AdapterError::InvalidConfiguration)
+        }
     }
 }
 

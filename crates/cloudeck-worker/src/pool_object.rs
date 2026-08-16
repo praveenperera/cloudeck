@@ -36,6 +36,8 @@ const MODAL_PROVIDER_URL_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_URL";
 const MODAL_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_TOKEN";
 const VM_PROVIDER_URL_BINDING: &str = "CLOUDECK_VM_PROVIDER_URL";
 const VM_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VM_PROVIDER_TOKEN";
+const VAST_PROVIDER_URL_BINDING: &str = "CLOUDECK_VAST_PROVIDER_URL";
+const VAST_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VAST_PROVIDER_TOKEN";
 const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
 const RECONCILE_SECONDS: i64 = 15;
 const BOOTSTRAP_LIFETIME_SECONDS: i64 = 10 * 60;
@@ -58,6 +60,7 @@ impl From<worker::Error> for ReconcileError {
 enum ProviderAdapter {
     Modal,
     Vm,
+    VastAi,
 }
 
 impl ProviderAdapter {
@@ -65,6 +68,7 @@ impl ProviderAdapter {
         match &profile.provider {
             ManagedProvider::Modal(_) => Self::Modal,
             ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => Self::Vm,
+            ManagedProvider::VastAi(_) => Self::VastAi,
         }
     }
 
@@ -77,6 +81,10 @@ impl ProviderAdapter {
             Self::Vm => ProviderBindings {
                 url: VM_PROVIDER_URL_BINDING,
                 token: VM_PROVIDER_TOKEN_BINDING,
+            },
+            Self::VastAi => ProviderBindings {
+                url: VAST_PROVIDER_URL_BINDING,
+                token: VAST_PROVIDER_TOKEN_BINDING,
             },
         }
     }
@@ -890,6 +898,14 @@ fn accept_service_endpoint(
         ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => endpoint
             .validate_for_launch(service, &row.worker.launch_id)
             .map_err(|error| worker::Error::RustError(error.to_string()))?,
+        // pool services need a private network and Vast.ai profiles are
+        // egress-only, so validation never reaches this arm; it fails closed
+        // rather than trusting an endpoint the pool cannot reach privately
+        ManagedProvider::VastAi(_) => {
+            return Err(worker::Error::RustError(
+                "Vast.ai workers do not expose managed services".to_owned(),
+            ));
+        }
     }
     if row
         .worker
@@ -1180,22 +1196,27 @@ struct SlotDto {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeSet,
+        num::{NonZeroU8, NonZeroU16, NonZeroU32},
+    };
 
     use cloudeck_core::{
         AwsEc2ProviderProfile, CapabilityDigest, ContainerImage, CpuMillis,
         DigitalOceanDropletProviderProfile, InspectWorkerResponse, LaunchId, ManagedPoolId,
         ManagedPoolRequest, ManagedProvider, ManagedReusePolicy, ManagedRuntime, ManagedWorker,
         ManagedWorkerLifecycle, MemoryMib, NetworkPolicy, PoolCapacity, ProfileDigest,
-        ProviderResourceId, ProviderWorkerState, RegionName, Sha256Digest, WorkQueueId, WorkerId,
-        WorkerInterruption, WorkerProfile, WorkerProfileId, WorkerTimeoutSeconds,
+        ProviderResourceId, ProviderWorkerState, RegionName, Sha256Digest, VastAiProviderProfile,
+        WorkQueueId, WorkerId, WorkerInterruption, WorkerProfile, WorkerProfileId,
+        WorkerTimeoutSeconds,
     };
 
     use super::{
         MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING, ManagedPoolInitializationRequest,
         PoolRow, PoolWorkerRow, ProviderAdapter, ProviderBindingError, ProviderBindings,
-        ProviderCredentials, VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING,
-        interruption_failure, provider_http_failure, readiness_expired, select_worker,
+        ProviderCredentials, VAST_PROVIDER_TOKEN_BINDING, VAST_PROVIDER_URL_BINDING,
+        VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING, interruption_failure,
+        provider_http_failure, readiness_expired, select_worker,
     };
 
     fn profile(provider: ManagedProvider) -> WorkerProfile {
@@ -1249,6 +1270,19 @@ mod tests {
                 image: "ubuntu-24-04".to_owned(),
             },
         ))
+    }
+
+    fn vast_profile() -> WorkerProfile {
+        profile(ManagedProvider::vast_ai(VastAiProviderProfile {
+            gpu_name: "RTX_4090".to_owned(),
+            num_gpus: NonZeroU8::new(1).unwrap(),
+            min_reliability_percent: 98,
+            max_hourly_price_cents: NonZeroU32::new(75).unwrap(),
+            disk_gb: NonZeroU16::new(64).unwrap(),
+            min_cuda: None,
+            geolocations: BTreeSet::new(),
+            verified_only: true,
+        }))
     }
 
     fn worker(slot: u16, lifecycle: ManagedWorkerLifecycle) -> (u16, PoolWorkerRow) {
@@ -1344,6 +1378,18 @@ mod tests {
             ProviderAdapter::for_profile(&digitalocean_profile()),
             ProviderAdapter::Vm
         );
+    }
+
+    #[test]
+    fn vast_profiles_route_to_their_own_adapter_and_bindings() {
+        assert_eq!(
+            ProviderAdapter::for_profile(&vast_profile()),
+            ProviderAdapter::VastAi
+        );
+
+        let bindings = ProviderAdapter::VastAi.bindings();
+        assert_eq!(bindings.url, VAST_PROVIDER_URL_BINDING);
+        assert_eq!(bindings.token, VAST_PROVIDER_TOKEN_BINDING);
     }
 
     #[test]

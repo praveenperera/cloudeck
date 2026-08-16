@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU8, NonZeroU16, NonZeroU32},
     str::FromStr,
 };
 
@@ -843,6 +843,129 @@ impl DigitalOceanDropletProviderProfile {
     }
 }
 
+/// Immutable Vast.ai on-demand offer selection and container settings
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VastAiProviderProfile {
+    /// GPU model in Vast.ai search form, such as `RTX_4090`
+    pub gpu_name: String,
+    /// Exact GPU count per instance
+    pub num_gpus: NonZeroU8,
+    /// Minimum host reliability in percent
+    pub min_reliability_percent: u8,
+    /// Maximum on-demand price in USD cents per hour
+    pub max_hourly_price_cents: NonZeroU32,
+    /// Container disk allocation in GB
+    pub disk_gb: NonZeroU16,
+    /// Minimum CUDA version the host driver must support, such as `12.8`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cuda: Option<CudaVersion>,
+    /// Allowed host countries as ISO 3166-1 alpha-2 codes; empty means any
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub geolocations: BTreeSet<String>,
+    /// Restrict to Vast.ai verified hosts
+    pub verified_only: bool,
+}
+
+/// Host CUDA driver version as an exact major and single-digit minor pair, such as `12.8`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CudaVersion {
+    major: u8,
+    minor: u8,
+}
+
+impl CudaVersion {
+    /// Returns the major version
+    #[must_use]
+    pub fn major(self) -> u8 {
+        self.major
+    }
+
+    /// Returns the minor version
+    #[must_use]
+    pub fn minor(self) -> u8 {
+        self.minor
+    }
+}
+
+impl fmt::Display for CudaVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.major, self.minor)
+    }
+}
+
+impl FromStr for CudaVersion {
+    type Err = WorkerProfileValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid =
+            || WorkerProfileValidationError::InvalidProviderProfile("Vast.ai CUDA version");
+        let (major, minor) = value.split_once('.').ok_or_else(invalid)?;
+        // `u8::from_str` also accepts a leading `+`, so the digits are checked
+        // separately to keep the wire form canonical
+        if [major, minor]
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(invalid());
+        }
+        let version = Self {
+            major: major.parse().map_err(|_| invalid())?,
+            minor: minor.parse().map_err(|_| invalid())?,
+        };
+        // Vast.ai compares CUDA versions as one decimal number, so a two-digit
+        // minor such as `12.10` cannot be expressed without colliding with `12.1`
+        if version.minor >= 10 {
+            return Err(invalid());
+        }
+        Ok(version)
+    }
+}
+
+impl Serialize for CudaVersion {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CudaVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+impl VastAiProviderProfile {
+    /// Validates the provider-owned offer filters
+    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
+        validate_provider_text(&self.gpu_name, "Vast.ai GPU name")?;
+        // Vast.ai reports host reliability as a percentage, so a bound above
+        // 100 can never match an offer
+        if self.min_reliability_percent > 100 {
+            return Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "Vast.ai",
+            ));
+        }
+        if self
+            .geolocations
+            .iter()
+            .any(|code| code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()))
+        {
+            return Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "Vast.ai",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Maximum number of security groups retained in one immutable EC2 profile
 const MAX_SECURITY_GROUPS: usize = 32;
 /// Maximum extra Spot instance-type candidates after the primary type
@@ -873,6 +996,9 @@ pub enum ManagedProvider {
     /// DigitalOcean Droplet
     #[serde(rename = "digital_ocean")]
     DigitalOceanDroplet(DigitalOceanDropletProviderProfile),
+    /// Vast.ai on-demand GPU instance
+    #[serde(rename = "vast_ai")]
+    VastAi(VastAiProviderProfile),
 }
 
 impl ManagedProvider {
@@ -884,6 +1010,7 @@ impl ManagedProvider {
             }
             Self::AwsEc2(profile) => profile.validate(),
             Self::DigitalOceanDroplet(profile) => profile.validate(),
+            Self::VastAi(profile) => profile.validate(),
         }
     }
 
@@ -897,6 +1024,12 @@ impl ManagedProvider {
     #[must_use]
     pub fn digital_ocean(profile: DigitalOceanDropletProviderProfile) -> Self {
         Self::DigitalOceanDroplet(profile)
+    }
+
+    /// Constructs a Vast.ai provider selection
+    #[must_use]
+    pub fn vast_ai(profile: VastAiProviderProfile) -> Self {
+        Self::VastAi(profile)
     }
 }
 
@@ -940,6 +1073,12 @@ impl WorkerProfile {
             | (
                 ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_),
                 NetworkPolicy::Egress | NetworkPolicy::EgressPrivateIpv6,
+            )
+            | (
+                ManagedProvider::VastAi(_),
+                NetworkPolicy::Isolated
+                | NetworkPolicy::EgressPrivateIpv6
+                | NetworkPolicy::EgressPrivateOverlay,
             ) => return Err(WorkerProfileValidationError::InvalidNetworkPolicy),
             _ => {}
         }
@@ -1265,9 +1404,10 @@ mod tests {
         ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService,
         ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib, ModalWorkerProfile,
         NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest, ProviderResourceId,
-        RegionName, ServicePort, SpotFallback, WorkerProfile, WorkerProfileId,
-        WorkerProfileValidationError, WorkerTimeoutSeconds,
+        RegionName, ServicePort, SpotFallback, VastAiProviderProfile, WorkerProfile,
+        WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
     };
+    use super::{CudaVersion, NonZeroU8, NonZeroU16, NonZeroU32};
     use crate::{CapabilityDigest, Sha256Digest, WorkQueueId, WorkerId};
     use serde_json::json;
 
@@ -1496,6 +1636,97 @@ mod tests {
                 "image": "ubuntu-24-04-x64"
             })
         );
+    }
+
+    fn vast_profile() -> WorkerProfile {
+        let mut vast = profile(4);
+        // the shared helper already selects public egress, which is the only
+        // policy a Vast.ai profile accepts
+        vast.provider = ManagedProvider::vast_ai(VastAiProviderProfile {
+            gpu_name: "RTX_4090".to_owned(),
+            num_gpus: NonZeroU8::new(2).unwrap(),
+            min_reliability_percent: 98,
+            max_hourly_price_cents: NonZeroU32::new(75).unwrap(),
+            disk_gb: NonZeroU16::new(64).unwrap(),
+            min_cuda: Some("12.8".parse().unwrap()),
+            geolocations: BTreeSet::from(["US".to_owned(), "DE".to_owned()]),
+            verified_only: true,
+        });
+        vast
+    }
+
+    #[test]
+    fn vast_profiles_use_a_typed_wire_shape_and_require_public_egress() {
+        let vast = vast_profile();
+        assert!(vast.validate().is_ok());
+
+        let wire = serde_json::to_string(&vast).unwrap();
+        assert!(wire.contains(r#""provider":{"provider":"vast_ai","#));
+        assert_eq!(
+            serde_json::to_value(&vast.provider).unwrap(),
+            json!({
+                "provider": "vast_ai",
+                "gpu_name": "RTX_4090",
+                "num_gpus": 2,
+                "min_reliability_percent": 98,
+                "max_hourly_price_cents": 75,
+                "disk_gb": 64,
+                "min_cuda": "12.8",
+                "geolocations": ["DE", "US"],
+                "verified_only": true
+            })
+        );
+        let decoded: WorkerProfile = serde_json::from_str(&wire).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
+
+        let mut overlay = vast_profile();
+        overlay.network = NetworkPolicy::EgressPrivateOverlay;
+        assert!(matches!(
+            overlay.validate(),
+            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
+        ));
+    }
+
+    #[test]
+    fn cuda_versions_accept_only_a_major_and_minor_pair() {
+        let cuda = "12.8".parse::<CudaVersion>().unwrap();
+        assert_eq!((cuda.major(), cuda.minor()), (12, 8));
+        assert_eq!(serde_json::to_value(cuda).unwrap(), json!("12.8"));
+        assert_eq!(
+            serde_json::from_value::<CudaVersion>(json!("12.8")).unwrap(),
+            cuda
+        );
+
+        for invalid in ["12", "12.8.1", "12.10", "a.b"] {
+            assert!(invalid.parse::<CudaVersion>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn vast_offer_filters_reject_unmatchable_bounds() {
+        let mut vast = vast_profile();
+        let ManagedProvider::VastAi(settings) = &mut vast.provider else {
+            unreachable!("helper always creates a Vast.ai profile");
+        };
+        settings.geolocations = BTreeSet::from(["usa".to_owned()]);
+        assert!(matches!(
+            vast.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "Vast.ai"
+            ))
+        ));
+
+        let mut vast = vast_profile();
+        let ManagedProvider::VastAi(settings) = &mut vast.provider else {
+            unreachable!("helper always creates a Vast.ai profile");
+        };
+        settings.min_reliability_percent = 101;
+        assert!(matches!(
+            vast.validate(),
+            Err(WorkerProfileValidationError::InvalidProviderProfile(
+                "Vast.ai"
+            ))
+        ));
     }
 
     fn ec2_profile() -> WorkerProfile {

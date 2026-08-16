@@ -61,13 +61,13 @@ pub use domain::{
 pub use managed::{
     AbsenceProof, AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId,
     BootstrapSigningKey, BootstrapToken, BootstrapTokenError, CapacityError, ContainerImage,
-    CpuMillis, DigitalOceanDropletProviderProfile, LaunchId, ManagedPoolId, ManagedPoolRequest,
-    ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService,
-    ManagedServiceEndpoint, ManagedServiceProtocol, ManagedWorker, ManagedWorkerFailure,
-    ManagedWorkerLifecycle, MemoryMib, ModalWorkerProfile, NetworkPolicy, OverlayDeviceId,
-    PoolCapacity, ProfileDigest, ProviderResourceId, RegionName, SecretBindingName, ServicePort,
-    SpotFallback, WorkerProfile, WorkerProfileId, WorkerProfileValidationError,
-    WorkerTimeoutSeconds,
+    CpuMillis, CudaVersion, DigitalOceanDropletProviderProfile, LaunchId, ManagedPoolId,
+    ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime,
+    ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, ManagedWorker,
+    ManagedWorkerFailure, ManagedWorkerLifecycle, MemoryMib, ModalWorkerProfile, NetworkPolicy,
+    OverlayDeviceId, PoolCapacity, ProfileDigest, ProviderResourceId, RegionName,
+    SecretBindingName, ServicePort, SpotFallback, VastAiProviderProfile, WorkerProfile,
+    WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
 };
 pub use protocol::{
     ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
