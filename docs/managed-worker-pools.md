@@ -328,7 +328,15 @@ returns a conflict.
 ## Choose command workers or service workers
 
 Most queues use command workers. Set `service` to `null` or omit it. The worker claims units and
-returns results through the normal lease protocol.
+returns results through the normal lease protocol. After authentication, a command worker that
+holds no active lease for five continuous minutes can no longer claim work. CloudDeck stores this
+claim fence before it starts provider termination. The same rule applies while the queue is paused.
+
+CloudDeck replaces an idle worker only when claims are open, work is pending, and the queue has
+unused active-lease capacity. It permits one replacement generation. If that replacement also
+stays idle for five minutes while the same demand is eligible, CloudDeck records a terminal pool
+failure and drains the pool. It does not replace an idle worker while claims are paused or when no
+work can receive a lease.
 
 Use a service worker when one managed worker must expose a private endpoint to other managed
 workers. For example, a benchmark can start a server pool first, wait for its ready endpoint, and
@@ -357,6 +365,12 @@ Tailscale device ID and launch ID. A `vast_ai` profile uses `egress` only and ca
 a pool that uses such a profile must set `service` to `null`. CloudDeck publishes an endpoint only
 after the provider probe and the requested semantic check pass. The endpoint is immutable for that
 worker launch.
+
+A managed service profile has a hard maximum lifetime of 12 hours. CloudDeck rejects new service
+pools whose profile timeout is longer. A pool created by an older release with a longer service
+timeout enters drain on its next reconciliation. Command profiles can still use the general
+seven-day provider-timeout limit, but the five-minute no-lease rule normally stops an unused
+command worker much earlier.
 
 Managed pools do not define application barriers. The application owns facts such as server
 initialization, client release, measurement start, drain completion, and result acceptance.
@@ -408,9 +422,14 @@ drains every accepted provider resource before absence can be proved.
 - `single_lease` creates more provider resources and gives stronger per-unit isolation.
 - `queue_lifetime` reduces startup cost but requires the worker process to clean its own temporary
   state between leases.
+- An authenticated command worker gets a durable claim fence after five minutes with no active
+  lease, including when the queue is paused.
+- Eligible demand permits one idle replacement. A second idle generation drains the pool.
+- Managed services have a hard 12-hour profile timeout.
 - A pool drains automatically when its queue becomes terminal.
 - Operator cancellation drains the pool even if the queue is still active.
-- Provider timeout is a final safety bound. Set it after the queue deadline with enough teardown
+- Provider timeout is a final safety bound. Command profiles allow at most seven days. Service
+  profiles allow at most 12 hours. Set the timeout after the queue deadline with enough teardown
   time.
 - CloudDeck does not autoscale from queue demand. Change capacity by creating a new pool request
   with a new pool identity.

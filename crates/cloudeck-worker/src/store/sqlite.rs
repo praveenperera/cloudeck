@@ -18,7 +18,8 @@ use worker::{SqlStorage, SqlStorageValue};
 
 use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
-    ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow,
+    ManagedClaimsCloseReason, ManagedWorkerAdmissionRow, ManagedWorkerAdmissionState,
+    ManagedWorkerLeaseActivity, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow,
     QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
     UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats, WorkerLogRow, WorkerRow,
     WorkerTelemetryRow,
@@ -152,6 +153,41 @@ impl SqliteQueueStore {
             self.execute(WORKER_TELEMETRY_V5_SCHEMA, None)?;
             self.execute(WORKER_LOGS_V5_SCHEMA, None)?;
             self.record_migration(5)?;
+        }
+        if !applied.contains(&6) {
+            let columns =
+                self.rows::<SchemaColumnDto>("PRAGMA table_info(managed_workers)", None)?;
+            if !columns
+                .iter()
+                .any(|column| column.name == "claims_closed_at")
+            {
+                self.execute(
+                    "ALTER TABLE managed_workers ADD COLUMN claims_closed_at INTEGER",
+                    None,
+                )?;
+            }
+            if !columns
+                .iter()
+                .any(|column| column.name == "claims_close_reason")
+            {
+                self.execute(
+                    "ALTER TABLE managed_workers ADD COLUMN claims_close_reason TEXT",
+                    None,
+                )?;
+            }
+            self.execute(
+                "UPDATE managed_workers
+                 SET claims_closed_at = lease_finished_at,
+                     claims_close_reason = 'single_lease_finished'
+                 WHERE lease_finished_at IS NOT NULL
+                   AND claims_closed_at IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM queue
+                       WHERE singleton = 0 AND worker_source = 'managed_single_lease'
+                   )",
+                None,
+            )?;
+            self.record_migration(6)?;
         }
         Ok(())
     }
@@ -817,7 +853,8 @@ impl QueueStore for SqliteQueueStore {
         worker_id: &WorkerId,
     ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
         self.query_one::<ManagedWorkerAdmissionDto>(
-            "SELECT worker_id, claims, credential_hash, consumed_at, lease_finished_at \
+            "SELECT worker_id, claims, credential_hash, consumed_at, claims_closed_at, \
+                    claims_close_reason \
              FROM managed_workers \
              WHERE worker_id = ?",
             Some(vec![worker_id.as_str().into()]),
@@ -826,12 +863,25 @@ impl QueueStore for SqliteQueueStore {
         .transpose()
     }
 
+    fn managed_worker_admissions(&self) -> Result<Vec<ManagedWorkerAdmissionRow>, StoreError> {
+        self.query::<ManagedWorkerAdmissionDto>(
+            "SELECT worker_id, claims, credential_hash, consumed_at, claims_closed_at,
+                    claims_close_reason
+             FROM managed_workers ORDER BY worker_id ASC",
+            None,
+        )?
+        .into_iter()
+        .map(ManagedWorkerAdmissionDto::into_row)
+        .collect()
+    }
+
     fn managed_worker_admission_by_credential(
         &self,
         credential_hash: WorkerCredentialHash,
     ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError> {
         self.query_one::<ManagedWorkerAdmissionDto>(
-            "SELECT worker_id, claims, credential_hash, consumed_at, lease_finished_at \
+            "SELECT worker_id, claims, credential_hash, consumed_at, claims_closed_at, \
+                    claims_close_reason \
              FROM managed_workers \
              WHERE credential_hash = ?",
             Some(vec![credential_hash.to_hex().into()]),
@@ -844,26 +894,47 @@ impl QueueStore for SqliteQueueStore {
         &mut self,
         admission: &ManagedWorkerAdmissionRow,
     ) -> Result<(), StoreError> {
+        let (credential_hash, consumed_at, claims_closed_at, claims_close_reason) =
+            admission_state_columns(&admission.state);
         self.write(
             "INSERT OR REPLACE INTO managed_workers \
-             (worker_id, claims, credential_hash, consumed_at, lease_finished_at) \
-             VALUES (?, ?, ?, ?, ?)",
+             (worker_id, claims, credential_hash, consumed_at, lease_finished_at,
+              claims_closed_at, claims_close_reason) \
+             VALUES (?, ?, ?, ?, NULL, ?, ?)",
             Some(vec![
                 admission.claims.worker_id.as_str().into(),
                 serde_json::to_string(&admission.claims)
                     .map_err(StoreError::backend)?
                     .into(),
-                admission
-                    .credential_hash
-                    .map_or(SqlStorageValue::Null, |hash| hash.to_hex().into()),
-                admission
-                    .consumed_at
-                    .map_or(SqlStorageValue::Null, Into::into),
-                admission
-                    .lease_finished_at
-                    .map_or(SqlStorageValue::Null, Into::into),
+                credential_hash.map_or(SqlStorageValue::Null, |hash| hash.to_hex().into()),
+                consumed_at.map_or(SqlStorageValue::Null, Into::into),
+                claims_closed_at.map_or(SqlStorageValue::Null, Into::into),
+                claims_close_reason.map_or(SqlStorageValue::Null, Into::into),
             ]),
         )
+    }
+
+    fn managed_worker_lease_activity(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<ManagedWorkerLeaseActivity, StoreError> {
+        let active = self
+            .query_one::<CountDto>(
+                "SELECT COUNT(*) AS count FROM leases
+                 WHERE worker_id = ? AND status = 'active'",
+                Some(vec![worker_id.as_str().into()]),
+            )?
+            .is_some_and(|row| row.count > 0);
+        if active {
+            return Ok(ManagedWorkerLeaseActivity::Leased);
+        }
+        let latest_finished_at = self
+            .query_one::<ExpiryDto>(
+                "SELECT MAX(finished_at) AS expiry FROM leases WHERE worker_id = ?",
+                Some(vec![worker_id.as_str().into()]),
+            )?
+            .and_then(|row| row.expiry);
+        Ok(ManagedWorkerLeaseActivity::Idle { latest_finished_at })
     }
 
     fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {
@@ -1042,7 +1113,9 @@ const MANAGED_WORKERS_V3_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS managed_work
     claims TEXT NOT NULL,
     credential_hash TEXT,
     consumed_at INTEGER,
-    lease_finished_at INTEGER
+    lease_finished_at INTEGER,
+    claims_closed_at INTEGER,
+    claims_close_reason TEXT
 )";
 
 const MANAGED_WORKERS_V3_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS \
@@ -1059,6 +1132,34 @@ fn optional_int(value: Option<i64>) -> SqlStorageValue {
 
 fn optional_count(value: Option<u64>) -> Result<SqlStorageValue, StoreError> {
     value.map_or(Ok(SqlStorageValue::Null), integer)
+}
+
+fn admission_state_columns(
+    state: &ManagedWorkerAdmissionState,
+) -> (
+    Option<WorkerCredentialHash>,
+    Option<i64>,
+    Option<i64>,
+    Option<&'static str>,
+) {
+    match state {
+        ManagedWorkerAdmissionState::PendingBootstrap => (None, None, None, None),
+        ManagedWorkerAdmissionState::ClaimsOpen {
+            credential_hash,
+            authenticated_at,
+        } => (Some(*credential_hash), Some(*authenticated_at), None, None),
+        ManagedWorkerAdmissionState::ClaimsClosed {
+            credential_hash,
+            authenticated_at,
+            closed_at,
+            reason,
+        } => (
+            Some(*credential_hash),
+            Some(*authenticated_at),
+            Some(*closed_at),
+            Some(reason.as_str()),
+        ),
+    }
 }
 
 fn log_stream_label(stream: WorkerLogStream) -> &'static str {
@@ -1527,7 +1628,8 @@ struct ManagedWorkerAdmissionDto {
     claims: String,
     credential_hash: Option<String>,
     consumed_at: Option<i64>,
-    lease_finished_at: Option<i64>,
+    claims_closed_at: Option<i64>,
+    claims_close_reason: Option<String>,
 }
 
 impl ManagedWorkerAdmissionDto {
@@ -1539,17 +1641,40 @@ impl ManagedWorkerAdmissionDto {
                 "stored bootstrap worker differs from its key",
             ));
         }
-        Ok(ManagedWorkerAdmissionRow {
-            claims,
-            credential_hash: self
-                .credential_hash
-                .as_deref()
-                .map(WorkerCredentialHash::from_hex)
-                .transpose()
-                .map_err(|_| StoreError::Corrupt("managed credential hash is not valid"))?,
-            consumed_at: self.consumed_at,
-            lease_finished_at: self.lease_finished_at,
-        })
+        let credential_hash = self
+            .credential_hash
+            .as_deref()
+            .map(WorkerCredentialHash::from_hex)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt("managed credential hash is not valid"))?;
+        let state = match (
+            credential_hash,
+            self.consumed_at,
+            self.claims_closed_at,
+            self.claims_close_reason.as_deref(),
+        ) {
+            (None, None, None, None) => ManagedWorkerAdmissionState::PendingBootstrap,
+            (Some(credential_hash), Some(authenticated_at), None, None) => {
+                ManagedWorkerAdmissionState::ClaimsOpen {
+                    credential_hash,
+                    authenticated_at,
+                }
+            }
+            (Some(credential_hash), Some(authenticated_at), Some(closed_at), Some(reason)) => {
+                ManagedWorkerAdmissionState::ClaimsClosed {
+                    credential_hash,
+                    authenticated_at,
+                    closed_at,
+                    reason: ManagedClaimsCloseReason::parse(reason)?,
+                }
+            }
+            _ => {
+                return Err(StoreError::Corrupt(
+                    "managed worker admission state is not valid",
+                ));
+            }
+        };
+        Ok(ManagedWorkerAdmissionRow { claims, state })
     }
 }
 

@@ -12,9 +12,10 @@ use cloudeck_core::{
 
 use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
-    ManagedWorkerAdmissionRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore,
-    StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow,
-    WorkerLeaseStats, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
+    ManagedWorkerAdmissionRow, ManagedWorkerLeaseActivity, MutationOperation, MutationRow,
+    NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
+    UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats, WorkerLogRow, WorkerRow,
+    WorkerTelemetryRow,
 };
 
 /// Durable queue state held in memory for one queue
@@ -419,6 +420,10 @@ impl QueueStore for MemoryQueueStore {
         Ok(self.managed_worker_admissions.get(worker_id).cloned())
     }
 
+    fn managed_worker_admissions(&self) -> Result<Vec<ManagedWorkerAdmissionRow>, StoreError> {
+        Ok(self.managed_worker_admissions.values().cloned().collect())
+    }
+
     fn managed_worker_admission_by_credential(
         &self,
         credential_hash: WorkerCredentialHash,
@@ -426,7 +431,7 @@ impl QueueStore for MemoryQueueStore {
         Ok(self
             .managed_worker_admissions
             .values()
-            .find(|admission| admission.credential_hash == Some(credential_hash))
+            .find(|admission| admission.state.credential_hash() == Some(credential_hash))
             .cloned())
     }
 
@@ -437,6 +442,26 @@ impl QueueStore for MemoryQueueStore {
         self.managed_worker_admissions
             .insert(admission.claims.worker_id.clone(), admission.clone());
         Ok(())
+    }
+
+    fn managed_worker_lease_activity(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<ManagedWorkerLeaseActivity, StoreError> {
+        if self
+            .leases
+            .values()
+            .any(|lease| lease.worker_id == *worker_id && lease.status == LeaseStatus::Active)
+        {
+            return Ok(ManagedWorkerLeaseActivity::Leased);
+        }
+        let latest_finished_at = self
+            .leases
+            .values()
+            .filter(|lease| lease.worker_id == *worker_id)
+            .filter_map(|lease| lease.finished_at)
+            .max();
+        Ok(ManagedWorkerLeaseActivity::Idle { latest_finished_at })
     }
 
     fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError> {

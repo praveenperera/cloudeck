@@ -33,8 +33,8 @@ use crate::{
     store::{QueueRow, QueueStore, sqlite::SqliteQueueStore},
     unix_seconds,
     wire::{
-        BootstrapExchangeRequest, BootstrapExchangeResponse, ManagedWorkerRegistrationRequest,
-        ManagedWorkerRevocationRequest, ManagedWorkerStatusRequest, ManagedWorkerStatusResponse,
+        BootstrapExchangeRequest, BootstrapExchangeResponse, ManagedPoolReconcileRequest,
+        ManagedWorkerRegistrationRequest, ManagedWorkerRevocationRequest,
         QueueInitializationRequest, WorkerStatus,
     },
 };
@@ -79,8 +79,8 @@ impl DurableObject for QueueDurableObject {
                 self.register_managed_worker(&mut request, authority, now)
                     .await
             }
-            "/managed-worker/status" => {
-                self.managed_worker_status(&mut request, authority, now)
+            "/managed-pool/reconcile" => {
+                self.reconcile_managed_pool(&mut request, authority, now)
                     .await
             }
             "/managed-worker/revoke" => {
@@ -174,8 +174,8 @@ impl QueueDurableObject {
         })
     }
 
-    /// Returns durable queue facts used by the managed pool reconciler
-    async fn managed_worker_status(
+    /// Reconciles queue-owned worker activity for one managed pool
+    async fn reconcile_managed_pool(
         &self,
         request: &mut Request,
         authority: GatewayAuthority,
@@ -185,29 +185,31 @@ impl QueueDurableObject {
             return route_error(
                 401,
                 "unauthorized",
-                "managed worker status needs internal authority",
+                "managed pool reconciliation needs internal authority",
             );
         }
         let Ok(body) = request.text().await else {
-            return route_error(400, "invalid_request", "managed worker status is not valid");
+            return route_error(
+                400,
+                "invalid_request",
+                "managed pool reconciliation is not valid",
+            );
         };
-        let Ok(request) = serde_json::from_str::<ManagedWorkerStatusRequest>(&body) else {
-            return route_error(400, "invalid_request", "managed worker status is not valid");
+        let Ok(request) = serde_json::from_str::<ManagedPoolReconcileRequest>(&body) else {
+            return route_error(
+                400,
+                "invalid_request",
+                "managed pool reconciliation is not valid",
+            );
         };
         let mut store = match self.open_existing() {
             Ok(store) => store,
             Err(error) => return route_failure(&error),
         };
         match QueueService::new(&mut store, now)
-            .managed_worker_status(&request.worker_id, &request.launch_id)
+            .reconcile_managed_pool(&request.pool_id, request.close_idle_claims)
         {
-            Ok(Some((authenticated, lease_finished))) => {
-                Response::from_json(&ManagedWorkerStatusResponse {
-                    authenticated,
-                    lease_finished,
-                })
-            }
-            Ok(None) => route_error(404, "worker_not_found", "managed worker is not registered"),
+            Ok(status) => Response::from_json(&status),
             Err(error) => route_failure(&error),
         }
     }
