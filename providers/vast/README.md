@@ -169,7 +169,8 @@ A background pass every 60 seconds handles at most 16 expired launches:
 - an accepted launch has its recorded instance destroyed;
 - a fenced launch with no recorded instance has every exact-label match destroyed, which covers the
   contract an uncertain creation may have left running;
-- a missing instance is a successful reap, and each launch is reaped exactly once;
+- after a destroy acknowledgement, the reaper checks the exact id or exact label again;
+- only a missing instance is a successful reap, and each launch is reaped exactly once;
 - one launch that cannot be destroyed does not stop the pass; it stays unreaped and the next pass
   retries it.
 

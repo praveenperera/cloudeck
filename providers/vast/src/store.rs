@@ -27,7 +27,7 @@ pub struct LaunchRecord {
     pub accepted_at: Option<i64>,
     /// Time after which the reaper destroys anything this launch owns.
     pub deadline_at: i64,
-    /// Time the reaper destroyed the expired launch.
+    /// Time the reaper proved the expired launch absent
     pub reaped_at: Option<i64>,
 }
 
@@ -129,7 +129,7 @@ pub trait StateStore: Send + Sync {
     /// Returns at most `limit` unreaped launches past their enforced deadline.
     fn expired(&self, now: i64, limit: u32) -> Result<Vec<ExpiredLaunch>, StoreError>;
 
-    /// Records that the reaper destroyed one expired launch.
+    /// Records that the reaper proved one expired launch absent
     fn mark_reaped(&self, launch_id: &LaunchId, now: i64) -> Result<(), StoreError>;
 }
 

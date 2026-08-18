@@ -363,10 +363,19 @@ where
         }
     }
 
-    /// Destroys everything one expired launch may own.
+    /// Destroys everything one expired launch may own and proves it is gone
     fn destroy_launch(&self, launch: &ExpiredLaunch) -> Result<(), AdapterError> {
         if let Some(instance_id) = launch.instance_id {
-            return self.destroy(instance_id).map_err(AdapterError::Provider);
+            self.destroy(instance_id).map_err(AdapterError::Provider)?;
+            if self
+                .api
+                .show_instance(instance_id)
+                .map_err(AdapterError::Provider)?
+                .is_some()
+            {
+                return Err(AdapterError::StillPresent);
+            }
+            return Ok(());
         }
         // the launch was fenced but never recorded an identity, so the label is
         // the only handle on whatever the uncertain creation left behind
@@ -374,7 +383,11 @@ where
             self.destroy(observation.id)
                 .map_err(AdapterError::Provider)?;
         }
-        Ok(())
+        if self.labelled(&launch.label)?.is_empty() {
+            Ok(())
+        } else {
+            Err(AdapterError::StillPresent)
+        }
     }
 
     /// Destroys one instance, treating an already absent one as done.

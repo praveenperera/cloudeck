@@ -96,6 +96,7 @@ mod tests {
         create_errors: Mutex<VecDeque<ApiError>>,
         destroy_calls: Mutex<Vec<InstanceId>>,
         destroy_errors: Mutex<BTreeMap<u64, ApiError>>,
+        delayed_destroy: Mutex<BTreeSet<u64>>,
         search_queries: Mutex<Vec<OfferQuery>>,
         /// Rows the listing returns whatever label was asked for.
         unfiltered_rows: Mutex<Vec<InstanceObservation>>,
@@ -128,6 +129,14 @@ mod tests {
 
         fn fail_destroy(&self, id: u64, error: ApiError) {
             self.destroy_errors.lock().unwrap().insert(id, error);
+        }
+
+        fn delay_destroy(&self, id: u64) {
+            self.delayed_destroy.lock().unwrap().insert(id);
+        }
+
+        fn release_destroy(&self, id: u64) {
+            self.delayed_destroy.lock().unwrap().remove(&id);
         }
 
         /// Inserts an instance the adapter did not observe being created.
@@ -215,6 +224,9 @@ mod tests {
             self.destroy_calls.lock().unwrap().push(id);
             if let Some(error) = self.destroy_errors.lock().unwrap().get(&id.get()) {
                 return Err(error.clone());
+            }
+            if self.delayed_destroy.lock().unwrap().contains(&id.get()) {
+                return Ok(());
             }
             if self.instances.lock().unwrap().remove(&id.get()).is_some() {
                 Ok(())
@@ -789,6 +801,40 @@ mod tests {
             adapter.store().get(&launch_id()).unwrap().unwrap().state,
             LaunchState::Accepted
         );
+    }
+
+    #[test]
+    fn the_reaper_does_not_commit_a_delayed_destroy_acknowledgement() {
+        let api = FakeVast::with_offers(&[11]);
+        let adapter = adapter(&api);
+        let created = adapter
+            .ensure_worker(&ensure_request(profile(false), "token-1"))
+            .unwrap();
+        let instance_id = created
+            .provider_resource_id
+            .as_str()
+            .parse::<u64>()
+            .unwrap();
+        api.delay_destroy(instance_id);
+        let deadline = deadline_of(&adapter);
+
+        assert!(matches!(
+            adapter.reap_expired(deadline),
+            Err(AdapterError::StillPresent)
+        ));
+        assert_eq!(
+            adapter
+                .store()
+                .get(&launch_id())
+                .unwrap()
+                .unwrap()
+                .reaped_at,
+            None
+        );
+
+        api.release_destroy(instance_id);
+        assert_eq!(adapter.reap_expired(deadline + 1).unwrap(), 1);
+        assert_eq!(api.destroyed(), vec![instance_id, instance_id]);
     }
 
     #[test]
