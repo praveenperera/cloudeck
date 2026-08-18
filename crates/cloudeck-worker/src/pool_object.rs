@@ -6,19 +6,22 @@
 
 #![allow(missing_docs)]
 
+use std::collections::BTreeMap;
+
 use cloudeck_core::{
     BootstrapClaims, BootstrapId, BootstrapSigningKey, EnsureWorkerRequest, EnsureWorkerResponse,
-    InspectWorkerRequest, InspectWorkerResponse, LaunchId, ManagedPoolRequest, ManagedPoolStatus,
-    ManagedProvider, ManagedReusePolicy, ManagedWorker, ManagedWorkerFailure,
-    ManagedWorkerLifecycle, OperatorStatus, ProveAbsenceRequest, ProveAbsenceResponse,
-    ProviderWorkerState, ProviderWorkerTarget, Sha256Digest, TerminateWorkerRequest,
-    TerminateWorkerResponse, WorkerId, WorkerInterruption, WorkerProfile,
+    InspectWorkerRequest, InspectWorkerResponse, LaunchId, MAX_MANAGED_SERVICE_LIFETIME_SECONDS,
+    ManagedPoolRequest, ManagedPoolStatus, ManagedProvider, ManagedWorker, ManagedWorkerFailure,
+    ManagedWorkerLifecycle, ProveAbsenceRequest, ProveAbsenceResponse, ProviderWorkerState,
+    ProviderWorkerTarget, QueueClaimMode, QueueOverviewStatus, Sha256Digest,
+    TerminateWorkerRequest, TerminateWorkerResponse, WorkerId, WorkerInterruption, WorkerProfile,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use worker::{
     DurableObject, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result, SqlStorage,
-    State, console_error, durable::ScheduledTime, durable_object, js_sys, wasm_bindgen::JsValue,
+    State, console_error, console_log, durable::ScheduledTime, durable_object, js_sys,
+    wasm_bindgen::JsValue,
 };
 
 use crate::{
@@ -26,8 +29,9 @@ use crate::{
     gateway::{QUEUE_NAMESPACE_BINDING, route_error},
     unix_seconds,
     wire::{
-        ManagedWorkerRegistrationRequest, ManagedWorkerRevocationRequest,
-        ManagedWorkerStatusRequest, ManagedWorkerStatusResponse,
+        ManagedClaimsCloseReasonWire, ManagedPoolReconcileRequest, ManagedPoolReconcileResponse,
+        ManagedWorkerActivity, ManagedWorkerActivityStatus, ManagedWorkerRegistrationRequest,
+        ManagedWorkerRevocationRequest,
     },
 };
 
@@ -40,8 +44,17 @@ const VAST_PROVIDER_URL_BINDING: &str = "CLOUDECK_VAST_PROVIDER_URL";
 const VAST_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VAST_PROVIDER_TOKEN";
 const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
 const RECONCILE_SECONDS: i64 = 15;
+const URGENT_RECONCILE_SECONDS: i64 = 3;
 const BOOTSTRAP_LIFETIME_SECONDS: i64 = 10 * 60;
+const IDLE_REPLACEMENT_LIMIT: u8 = 1;
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleTimeoutDecision {
+    ScaleDown,
+    Replace { attempt: u8 },
+    Exhausted { attempts: u8 },
+}
 
 type ReconcileResult<T> = std::result::Result<T, ReconcileError>;
 
@@ -153,6 +166,10 @@ struct PoolWorkerRow {
     worker: ManagedWorker,
     bootstrap_claims: Option<BootstrapClaims>,
     readiness_started_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    idle_replacement_attempts: u8,
+    #[serde(default)]
+    handled_claims_closed_at_unix_seconds: Option<i64>,
 }
 
 #[durable_object(alarm)]
@@ -185,9 +202,8 @@ impl DurableObject for ManagedWorkerPoolDurableObject {
         if let Err(error) = self.reconcile().await {
             console_error!("cloudeck: managed pool reconcile failed: {error}");
         }
-        if self.needs_reconcile()? {
-            self.schedule(unix_seconds().saturating_add(RECONCILE_SECONDS))
-                .await?;
+        if let Some(delay) = self.reconcile_delay()? {
+            self.schedule(unix_seconds().saturating_add(delay)).await?;
         }
         Response::empty()
     }
@@ -247,6 +263,8 @@ impl ManagedWorkerPoolDurableObject {
                     },
                     bootstrap_claims: None,
                     readiness_started_at_unix_seconds: None,
+                    idle_replacement_attempts: 0,
+                    handled_claims_closed_at_unix_seconds: None,
                 },
             )?;
         }
@@ -296,15 +314,40 @@ impl ManagedWorkerPoolDurableObject {
         let Some(mut pool) = load_pool(&sql)? else {
             return Ok(());
         };
+        let mut activities = BTreeMap::new();
         if !pool.draining {
-            let queue = self.queue_status(&pool).await?;
-            if queue.summary.state.is_terminal() {
+            if service_lifetime_exceeds_limit(&pool) {
                 pool.draining = true;
                 pool.updated_at_unix_seconds = unix_seconds();
+                let failure = managed_failure(
+                    "service_lifetime_too_long",
+                    "managed service profile exceeds the 12-hour lifetime limit",
+                    false,
+                );
+                self.record_pool_failure(&sql, &failure)?;
                 save_pool(&sql, &pool)?;
                 self.mark_all_draining(&sql)?;
-            } else if queue.summary.pending_units > 0 {
-                self.refill_absent_slots(&sql, &mut pool, queue.summary.pending_units)?;
+            } else {
+                let status = self.managed_pool_queue_status(&pool).await?;
+                for worker in status.workers {
+                    activities.insert(worker.worker_id.clone(), worker);
+                }
+                if status.queue.summary.state.is_terminal() {
+                    pool.draining = true;
+                    pool.updated_at_unix_seconds = unix_seconds();
+                    save_pool(&sql, &pool)?;
+                    self.mark_all_draining(&sql)?;
+                } else {
+                    self.apply_worker_activities(&sql, &mut pool, &status.queue, &activities)?;
+                    if pool.draining {
+                        self.mark_all_draining(&sql)?;
+                    } else {
+                        let replacement_demand = replacement_demand(&status.queue);
+                        if replacement_demand > 0 {
+                            self.refill_absent_slots(&sql, &mut pool, replacement_demand)?;
+                        }
+                    }
+                }
             }
         }
         let workers = load_workers(&sql)?;
@@ -318,7 +361,10 @@ impl ManagedWorkerPoolDurableObject {
         };
         pool.updated_at_unix_seconds = unix_seconds();
         save_pool(&sql, &pool)?;
-        match self.reconcile_worker(&mut pool, &mut row).await {
+        let activity = activities
+            .get(&row.worker.worker_id)
+            .map(|status| &status.activity);
+        match self.reconcile_worker(&mut pool, &mut row, activity).await {
             Ok(()) => {
                 save_pool(&sql, &pool)?;
                 save_worker(&sql, slot, &row)
@@ -354,6 +400,7 @@ impl ManagedWorkerPoolDurableObject {
         &self,
         pool: &mut PoolRow,
         row: &mut PoolWorkerRow,
+        activity: Option<&ManagedWorkerActivity>,
     ) -> ReconcileResult<()> {
         match &row.worker.lifecycle {
             ManagedWorkerLifecycle::Requested => {
@@ -428,17 +475,20 @@ impl ManagedWorkerPoolDurableObject {
                     )
                     .await?;
                 record_interruption(pool, row, &observation);
-                let status = self.managed_worker_queue_status(row).await?;
                 if observation.state != ProviderWorkerState::Active
                     || row
                         .bootstrap_claims
                         .as_ref()
                         .is_some_and(|claims| !claims.is_live_at(unix_seconds()))
+                    || matches!(activity, Some(ManagedWorkerActivity::ClaimsClosed { .. }))
                 {
                     row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
                         provider_resource_id,
                     };
-                } else if status.authenticated && accept_service_endpoint(pool, row, &observation)?
+                } else if !matches!(
+                    activity,
+                    None | Some(ManagedWorkerActivity::PendingBootstrap)
+                ) && accept_service_endpoint(pool, row, &observation)?
                 {
                     row.worker.lifecycle = ManagedWorkerLifecycle::Active {
                         provider_resource_id,
@@ -466,13 +516,11 @@ impl ManagedWorkerPoolDurableObject {
                     )
                     .await?;
                 record_interruption(pool, row, &observation);
-                let status = self.managed_worker_queue_status(row).await?;
                 let service_ready = accept_service_endpoint(pool, row, &observation)?;
                 if pool.draining
                     || observation.state != ProviderWorkerState::Active
                     || !service_ready
-                    || (pool.initialization.pool.reuse == ManagedReusePolicy::SingleLease
-                        && status.lease_finished)
+                    || matches!(activity, Some(ManagedWorkerActivity::ClaimsClosed { .. }))
                 {
                     row.worker.lifecycle = ManagedWorkerLifecycle::Draining {
                         provider_resource_id,
@@ -642,16 +690,13 @@ impl ManagedWorkerPoolDurableObject {
         Ok(())
     }
 
-    async fn managed_worker_queue_status(
+    async fn managed_pool_queue_status(
         &self,
-        row: &PoolWorkerRow,
-    ) -> Result<ManagedWorkerStatusResponse> {
-        let claims = row.bootstrap_claims.as_ref().ok_or_else(|| {
-            worker::Error::RustError("managed worker has no bootstrap claims".to_owned())
-        })?;
-        let body = serde_json::to_string(&ManagedWorkerStatusRequest {
-            worker_id: row.worker.worker_id.clone(),
-            launch_id: row.worker.launch_id.clone(),
+        pool: &PoolRow,
+    ) -> Result<ManagedPoolReconcileResponse> {
+        let body = serde_json::to_string(&ManagedPoolReconcileRequest {
+            pool_id: pool.initialization.pool.pool_id.clone(),
+            close_idle_claims: pool.initialization.pool.service.is_none(),
         })
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
         let headers = Headers::new();
@@ -661,26 +706,7 @@ impl ManagedWorkerPoolDurableObject {
             .with_headers(headers)
             .with_body(Some(JsValue::from_str(&body)));
         let request =
-            Request::new_with_init(&format!("{INTERNAL_ORIGIN}/managed-worker/status"), &init)?;
-        let stub = self
-            .env
-            .durable_object(QUEUE_NAMESPACE_BINDING)?
-            .get_by_name(claims.queue_id.as_str())?;
-        let mut response = stub.fetch_with_request(request).await?;
-        if response.status_code() >= 300 {
-            return Err(worker::Error::RustError(
-                "queue rejected managed worker status".to_owned(),
-            ));
-        }
-        response.json().await
-    }
-
-    async fn queue_status(&self, pool: &PoolRow) -> Result<OperatorStatus> {
-        let headers = Headers::new();
-        headers.set(AUTHORITY_HEADER, GatewayAuthority::Operator.as_str())?;
-        let mut init = RequestInit::new();
-        init.with_method(Method::Get).with_headers(headers);
-        let request = Request::new_with_init(&format!("{INTERNAL_ORIGIN}/status"), &init)?;
+            Request::new_with_init(&format!("{INTERNAL_ORIGIN}/managed-pool/reconcile"), &init)?;
         let stub = self
             .env
             .durable_object(QUEUE_NAMESPACE_BINDING)?
@@ -688,10 +714,10 @@ impl ManagedWorkerPoolDurableObject {
         let mut response = stub.fetch_with_request(request).await?;
         if response.status_code() >= 300 {
             return Err(worker::Error::RustError(
-                "managed queue status is unavailable".to_owned(),
+                "queue rejected managed pool reconciliation".to_owned(),
             ));
         }
-        response.json::<OperatorStatus>().await
+        response.json().await
     }
 
     async fn revoke_managed_worker(&self, row: &PoolWorkerRow) -> Result<()> {
@@ -789,6 +815,106 @@ impl ManagedWorkerPoolDurableObject {
         BootstrapSigningKey::new(value).map_err(|error| worker::Error::RustError(error.to_string()))
     }
 
+    fn apply_worker_activities(
+        &self,
+        sql: &SqlStorage,
+        pool: &mut PoolRow,
+        queue: &QueueOverviewStatus,
+        activities: &BTreeMap<WorkerId, ManagedWorkerActivityStatus>,
+    ) -> Result<()> {
+        let eligible_demand = replacement_demand(queue) > 0;
+        for (slot, mut row) in load_workers(sql)? {
+            let Some(status) = activities.get(&row.worker.worker_id) else {
+                continue;
+            };
+            if status.launch_id != row.worker.launch_id {
+                continue;
+            }
+            match status.activity {
+                ManagedWorkerActivity::Leased => row.idle_replacement_attempts = 0,
+                ManagedWorkerActivity::ClaimsClosed {
+                    reason: ManagedClaimsCloseReasonWire::IdleTimeout,
+                    closed_at_unix_seconds,
+                    ..
+                } => {
+                    if row.handled_claims_closed_at_unix_seconds == Some(closed_at_unix_seconds) {
+                        continue;
+                    }
+                    row.handled_claims_closed_at_unix_seconds = Some(closed_at_unix_seconds);
+                    let decision =
+                        idle_timeout_decision(eligible_demand, row.idle_replacement_attempts);
+                    row.idle_replacement_attempts = match decision {
+                        IdleTimeoutDecision::ScaleDown => 0,
+                        IdleTimeoutDecision::Replace { attempt } => attempt,
+                        IdleTimeoutDecision::Exhausted { attempts } => attempts,
+                    };
+                    let exhausted = matches!(decision, IdleTimeoutDecision::Exhausted { .. });
+                    row.worker.last_failure = Some(managed_failure(
+                        if exhausted {
+                            "worker_idle_restart_exhausted"
+                        } else {
+                            "worker_idle_timeout"
+                        },
+                        if exhausted {
+                            "managed worker replacement also stayed idle with eligible work"
+                        } else {
+                            "managed worker held no active lease for five minutes"
+                        },
+                        !exhausted,
+                    ));
+                    if let Some(provider_resource_id) = provider_resource_id(&row.worker.lifecycle)
+                    {
+                        row.worker.lifecycle = ManagedWorkerLifecycle::Draining {
+                            provider_resource_id,
+                        };
+                    }
+                    if exhausted {
+                        pool.draining = true;
+                        pool.updated_at_unix_seconds = unix_seconds();
+                        console_error!(
+                            "Managed pool {} stopped after {} idle worker generations",
+                            pool.initialization.pool.pool_id,
+                            row.idle_replacement_attempts
+                        );
+                    } else {
+                        console_log!(
+                            "Managed worker {} stopped after five idle minutes; replacement={}",
+                            row.worker.worker_id,
+                            eligible_demand
+                        );
+                    }
+                }
+                ManagedWorkerActivity::ClaimsClosed {
+                    reason: ManagedClaimsCloseReasonWire::SingleLeaseFinished,
+                    closed_at_unix_seconds,
+                    ..
+                } => {
+                    if row.handled_claims_closed_at_unix_seconds == Some(closed_at_unix_seconds) {
+                        continue;
+                    }
+                    row.handled_claims_closed_at_unix_seconds = Some(closed_at_unix_seconds);
+                    if let Some(provider_resource_id) = provider_resource_id(&row.worker.lifecycle)
+                    {
+                        row.worker.lifecycle = ManagedWorkerLifecycle::Draining {
+                            provider_resource_id,
+                        };
+                    }
+                }
+                ManagedWorkerActivity::PendingBootstrap | ManagedWorkerActivity::Idle { .. } => {}
+            }
+            save_worker(sql, slot, &row)?;
+        }
+        Ok(())
+    }
+
+    fn record_pool_failure(&self, sql: &SqlStorage, failure: &ManagedWorkerFailure) -> Result<()> {
+        for (slot, mut row) in load_workers(sql)? {
+            row.worker.last_failure = Some(failure.clone());
+            save_worker(sql, slot, &row)?;
+        }
+        Ok(())
+    }
+
     fn mark_all_draining(&self, sql: &SqlStorage) -> Result<()> {
         for (slot, mut row) in load_workers(sql)? {
             row.worker.lifecycle = match row.worker.lifecycle {
@@ -838,6 +964,8 @@ impl ManagedWorkerPoolDurableObject {
                     },
                     bootstrap_claims: None,
                     readiness_started_at_unix_seconds: None,
+                    idle_replacement_attempts: row.idle_replacement_attempts,
+                    handled_claims_closed_at_unix_seconds: None,
                 },
             )?;
             remaining -= 1;
@@ -845,16 +973,31 @@ impl ManagedWorkerPoolDurableObject {
         save_pool(sql, pool)
     }
 
-    fn needs_reconcile(&self) -> Result<bool> {
+    fn reconcile_delay(&self) -> Result<Option<i64>> {
         let sql = self.state.storage().sql();
         create_schema(&sql)?;
         let Some(pool) = load_pool(&sql)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(!pool.draining
-            || load_workers(&sql)?.iter().any(|(_, row)| {
-                !matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Absent { .. })
-            }))
+        let workers = load_workers(&sql)?;
+        if pool.draining
+            && workers.iter().all(|(_, row)| {
+                matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Absent { .. })
+            })
+        {
+            return Ok(None);
+        }
+        let urgent = workers.iter().any(|(_, row)| {
+            !matches!(
+                row.worker.lifecycle,
+                ManagedWorkerLifecycle::Active { .. } | ManagedWorkerLifecycle::Absent { .. }
+            )
+        });
+        Ok(Some(if urgent {
+            URGENT_RECONCILE_SECONDS
+        } else {
+            RECONCILE_SECONDS
+        }))
     }
 
     async fn schedule(&self, at_unix_seconds: i64) -> Result<()> {
@@ -919,6 +1062,35 @@ fn accept_service_endpoint(
     }
     row.worker.service_endpoint = Some(endpoint.clone());
     Ok(true)
+}
+
+fn service_lifetime_exceeds_limit(pool: &PoolRow) -> bool {
+    pool.initialization.pool.service.is_some()
+        && pool.initialization.profile.timeout_seconds.get() > MAX_MANAGED_SERVICE_LIFETIME_SECONDS
+}
+
+fn replacement_demand(queue: &QueueOverviewStatus) -> u64 {
+    if queue.claim_mode != QueueClaimMode::Open || queue.summary.pending_units == 0 {
+        return 0;
+    }
+    let available_leases =
+        u64::from(queue.max_active_leases.get()).saturating_sub(queue.summary.leased_units);
+    queue.summary.pending_units.min(available_leases)
+}
+
+const fn idle_timeout_decision(
+    eligible_demand: bool,
+    previous_attempts: u8,
+) -> IdleTimeoutDecision {
+    if !eligible_demand {
+        return IdleTimeoutDecision::ScaleDown;
+    }
+    let attempts = previous_attempts.saturating_add(1);
+    if attempts > IDLE_REPLACEMENT_LIMIT {
+        IdleTimeoutDecision::Exhausted { attempts }
+    } else {
+        IdleTimeoutDecision::Replace { attempt: attempts }
+    }
 }
 
 fn readiness_deadline_exceeded(pool: &PoolRow, row: &PoolWorkerRow, now: i64) -> bool {
@@ -1205,18 +1377,20 @@ mod tests {
         AwsEc2ProviderProfile, CapabilityDigest, ContainerImage, CpuMillis,
         DigitalOceanDropletProviderProfile, InspectWorkerResponse, LaunchId, ManagedPoolId,
         ManagedPoolRequest, ManagedProvider, ManagedReusePolicy, ManagedRuntime, ManagedWorker,
-        ManagedWorkerLifecycle, MemoryMib, NetworkPolicy, PoolCapacity, ProfileDigest,
-        ProviderResourceId, ProviderWorkerState, RegionName, Sha256Digest, VastAiProviderProfile,
-        WorkQueueId, WorkerId, WorkerInterruption, WorkerProfile, WorkerProfileId,
-        WorkerTimeoutSeconds,
+        ManagedWorkerLifecycle, MaximumActiveLeases, MemoryMib, NetworkPolicy, PoolCapacity,
+        ProfileDigest, ProviderResourceId, ProviderWorkerState, QueueClaimMode,
+        QueueOverviewStatus, QueueState, QueueSummary, RegionName, Sha256Digest,
+        VastAiProviderProfile, WorkQueueId, WorkerId, WorkerInterruption, WorkerProfile,
+        WorkerProfileId, WorkerTimeoutSeconds,
     };
 
     use super::{
-        MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING, ManagedPoolInitializationRequest,
-        PoolRow, PoolWorkerRow, ProviderAdapter, ProviderBindingError, ProviderBindings,
-        ProviderCredentials, VAST_PROVIDER_TOKEN_BINDING, VAST_PROVIDER_URL_BINDING,
-        VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING, interruption_failure,
-        provider_http_failure, readiness_expired, select_worker,
+        IdleTimeoutDecision, MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING,
+        ManagedPoolInitializationRequest, PoolRow, PoolWorkerRow, ProviderAdapter,
+        ProviderBindingError, ProviderBindings, ProviderCredentials, VAST_PROVIDER_TOKEN_BINDING,
+        VAST_PROVIDER_URL_BINDING, VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING,
+        idle_timeout_decision, interruption_failure, provider_http_failure, readiness_expired,
+        replacement_demand, select_worker,
     };
 
     fn profile(provider: ManagedProvider) -> WorkerProfile {
@@ -1298,6 +1472,8 @@ mod tests {
                 },
                 bootstrap_claims: None,
                 readiness_started_at_unix_seconds: None,
+                idle_replacement_attempts: 0,
+                handled_claims_closed_at_unix_seconds: None,
             },
         )
     }
@@ -1310,6 +1486,34 @@ mod tests {
                 authenticated_at_unix_seconds: 1,
             },
         )
+    }
+
+    fn queue_status(
+        claim_mode: QueueClaimMode,
+        pending_units: u64,
+        leased_units: u64,
+        max_active_leases: u32,
+    ) -> QueueOverviewStatus {
+        QueueOverviewStatus {
+            summary: QueueSummary {
+                queue_id: "01912345-6789-7abc-8def-0123456789ab".parse().unwrap(),
+                state: QueueState::Active,
+                total_units: pending_units + leased_units,
+                pending_units,
+                leased_units,
+                completed_units: 0,
+                failed_units: 0,
+                cancelled_units: 0,
+                reschedule_count: 0,
+                attempt_count: leased_units,
+                active_workers: 0,
+                stale_workers: 0,
+                aggregate_rate: None,
+                eta_seconds: None,
+            },
+            max_active_leases: MaximumActiveLeases::new(max_active_leases).unwrap(),
+            claim_mode,
+        }
     }
 
     #[test]
@@ -1333,6 +1537,42 @@ mod tests {
         assert!(!readiness_expired(100, 30, 129));
         assert!(readiness_expired(100, 30, 130));
         assert!(readiness_expired(i64::MAX, 30, i64::MAX));
+    }
+
+    #[test]
+    fn idle_replacement_needs_open_claims_pending_work_and_lease_capacity() {
+        assert_eq!(
+            replacement_demand(&queue_status(QueueClaimMode::Open, 3, 1, 4)),
+            3
+        );
+        assert_eq!(
+            replacement_demand(&queue_status(QueueClaimMode::Paused, 3, 1, 4)),
+            0
+        );
+        assert_eq!(
+            replacement_demand(&queue_status(QueueClaimMode::Open, 0, 1, 4)),
+            0
+        );
+        assert_eq!(
+            replacement_demand(&queue_status(QueueClaimMode::Open, 3, 4, 4)),
+            0
+        );
+    }
+
+    #[test]
+    fn one_idle_replacement_is_allowed_before_the_pool_stops() {
+        assert_eq!(
+            idle_timeout_decision(false, 1),
+            IdleTimeoutDecision::ScaleDown
+        );
+        assert_eq!(
+            idle_timeout_decision(true, 0),
+            IdleTimeoutDecision::Replace { attempt: 1 }
+        );
+        assert_eq!(
+            idle_timeout_decision(true, 1),
+            IdleTimeoutDecision::Exhausted { attempts: 2 }
+        );
     }
 
     #[test]

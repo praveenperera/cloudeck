@@ -1,8 +1,8 @@
 //! Wire types for the routes that sit outside the versioned work protocol
 
 use cloudeck_core::{
-    BootstrapClaims, BootstrapToken, LaunchId, QueueRequest, QueueState, QueueSummary, WorkQueueId,
-    WorkUnitSpec, WorkerCredential, WorkerId,
+    BootstrapClaims, BootstrapToken, LaunchId, ManagedPoolId, QueueOverviewStatus, QueueRequest,
+    QueueState, QueueSummary, WorkQueueId, WorkUnitSpec, WorkerCredential, WorkerId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,27 +32,82 @@ pub struct ManagedWorkerRegistrationRequest {
     pub claims: BootstrapClaims,
 }
 
-/// Internal query for one managed worker's durable queue facts
+/// Internal request to reconcile one managed pool with queue-owned activity
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ManagedWorkerStatusRequest {
+pub struct ManagedPoolReconcileRequest {
+    /// Exact pool bound to this queue
+    pub pool_id: ManagedPoolId,
+    /// Whether lease-idle command workers must have claims closed
+    pub close_idle_claims: bool,
+}
+
+/// Stable reason the queue closed new claims for a managed worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedClaimsCloseReasonWire {
+    /// The pool permits only one accepted lease outcome
+    SingleLeaseFinished,
+    /// The worker held no lease for the fixed idle window
+    IdleTimeout,
+}
+
+/// Queue-owned activity for one exact managed worker generation
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManagedWorkerActivity {
+    /// The one-time bootstrap token has not been consumed
+    PendingBootstrap,
+    /// At least one lease is active
+    Leased,
+    /// The authenticated worker has no active lease
+    Idle {
+        /// Start of the current idle interval
+        since_unix_seconds: i64,
+        /// Whether this worker generation has held a completed lease
+        had_lease: bool,
+    },
+    /// New claims are durably closed before provider teardown
+    ClaimsClosed {
+        /// Stable close reason
+        reason: ManagedClaimsCloseReasonWire,
+        /// Time at which the claim fence was stored
+        closed_at_unix_seconds: i64,
+        /// Whether this worker generation has held a completed lease
+        had_lease: bool,
+    },
+}
+
+/// Activity result for one exact managed worker generation
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerActivityStatus {
     /// Exact worker identity
     pub worker_id: WorkerId,
     /// Exact provider launch identity
     pub launch_id: LaunchId,
+    /// Queue-owned activity state
+    pub activity: ManagedWorkerActivity,
+}
+
+/// Durable queue and worker facts used by one pool reconciliation
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedPoolReconcileResponse {
+    /// Queue demand and claim controls from the same durable observation
+    pub queue: QueueOverviewStatus,
+    /// Activity for every admission owned by this pool
+    pub workers: Vec<ManagedWorkerActivityStatus>,
 }
 
 /// Internal revocation after exact provider absence is proved
-pub type ManagedWorkerRevocationRequest = ManagedWorkerStatusRequest;
-
-/// Durable queue facts used by pool reconciliation
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ManagedWorkerStatusResponse {
-    /// Whether the worker consumed its one-time bootstrap
-    pub authenticated: bool,
-    /// Whether the queue accepted its first lease outcome
-    pub lease_finished: bool,
+pub struct ManagedWorkerRevocationRequest {
+    /// Exact worker identity
+    pub worker_id: WorkerId,
+    /// Exact provider launch identity
+    pub launch_id: LaunchId,
 }
 
 /// Public one-time bootstrap exchange

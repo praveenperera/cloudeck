@@ -5,12 +5,14 @@ use super::{
     ManagedPoolId, MemoryQueueStore, NOW, ProfileDigest, QueueAuthority, QueueInitialization,
     QueueReservation, QueueService, QueueStore, QueueWorkerSource, RegisterWorkerRequest,
     RenewLeaseRequest, RetryPolicy, ServiceError, Sha256Digest, WorkAction, WorkProgress,
-    WorkResult, WorkUnitSpec, WorkUnitState, WorkerCredential, initialize, lease_identity,
-    mutation, queue_id, queue_request, set_max_active_leases, unit_id, units,
+    WorkResult, WorkUnitSpec, WorkUnitState, WorkerCredential, assignment, complete, initialize,
+    lease_identity, mutation, queue_id, queue_request, set_max_active_leases, unit_id, units,
     units_without_progress, worker,
 };
 use serde_json::json;
 use std::num::NonZeroU64;
+
+use crate::wire::{ManagedClaimsCloseReasonWire, ManagedWorkerActivity};
 
 #[test]
 fn managed_queue_bootstrap_is_one_time_and_binds_one_worker_identity() {
@@ -88,6 +90,159 @@ fn managed_queue_bootstrap_is_one_time_and_binds_one_worker_identity() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn managed_idle_reconciliation_closes_claims_at_five_minutes_but_not_during_a_lease() {
+    let manifest = units(2);
+    let pool_id = ManagedPoolId::new();
+    let credential = WorkerCredential::generate().unwrap();
+    let claims = BootstrapClaims {
+        queue_id: queue_id(),
+        pool_id: pool_id.clone(),
+        worker_id: worker("managed-idle"),
+        launch_id: LaunchId::new(),
+        profile_digest: ProfileDigest::from_digest("2".repeat(64).parse::<Sha256Digest>().unwrap()),
+        expires_at_unix_seconds: NOW + 600,
+        bootstrap_id: BootstrapId::new().unwrap(),
+    };
+    let mut store = MemoryQueueStore::new();
+    QueueService::new(&mut store, NOW)
+        .initialize(&QueueInitialization {
+            request: queue_request(&manifest),
+            units: manifest,
+            worker_source: QueueWorkerSource::Managed {
+                pool_id: pool_id.clone(),
+                reuse: cloudeck_core::ManagedReusePolicy::QueueLifetime,
+            },
+        })
+        .unwrap();
+    QueueService::new(&mut store, NOW)
+        .register_managed_worker(&claims)
+        .unwrap();
+    QueueService::new(&mut store, NOW)
+        .consume_managed_bootstrap(&claims, &credential)
+        .unwrap();
+
+    let before = QueueService::new(&mut store, NOW + 299)
+        .reconcile_managed_pool(&pool_id, true)
+        .unwrap();
+    assert!(matches!(
+        before.workers[0].activity,
+        ManagedWorkerActivity::Idle {
+            since_unix_seconds: NOW,
+            had_lease: false,
+        }
+    ));
+
+    let credential_hash = credential.hash();
+    let authority = QueueAuthority::ManagedWorker {
+        credential_hash,
+        worker_id: claims.worker_id.clone(),
+    };
+    QueueService::new(&mut store, NOW + 299)
+        .execute(
+            WorkAction::Register(RegisterWorkerRequest {
+                queue_id: queue_id(),
+                worker_id: claims.worker_id.clone(),
+                mutation_id: mutation(80),
+            }),
+            authority.clone(),
+        )
+        .unwrap();
+    let claim = QueueService::new(&mut store, NOW + 299)
+        .execute(
+            WorkAction::Claim(ClaimWorkRequest {
+                queue_id: queue_id(),
+                worker_id: claims.worker_id.clone(),
+                mutation_id: mutation(81),
+            }),
+            authority.clone(),
+        )
+        .unwrap();
+    assert!(matches!(
+        &claim,
+        WorkResult::Claimed(cloudeck_core::ClaimOutcome {
+            assignment: Some(_),
+            ..
+        })
+    ));
+    let leased = QueueService::new(&mut store, NOW + 300)
+        .reconcile_managed_pool(&pool_id, true)
+        .unwrap();
+    assert!(matches!(
+        leased.workers[0].activity,
+        ManagedWorkerActivity::Leased
+    ));
+    let assignment = assignment(claim).unwrap();
+    QueueService::new(&mut store, NOW + 301)
+        .execute(complete(&assignment, "managed-idle", 83, "{}"), authority)
+        .unwrap();
+    let after_lease = QueueService::new(&mut store, NOW + 600)
+        .reconcile_managed_pool(&pool_id, true)
+        .unwrap();
+    assert!(matches!(
+        after_lease.workers[0].activity,
+        ManagedWorkerActivity::Idle {
+            since_unix_seconds,
+            had_lease: true,
+        } if since_unix_seconds == NOW + 301
+    ));
+    let after_lease_timeout = QueueService::new(&mut store, NOW + 601)
+        .reconcile_managed_pool(&pool_id, true)
+        .unwrap();
+    assert!(matches!(
+        after_lease_timeout.workers[0].activity,
+        ManagedWorkerActivity::ClaimsClosed {
+            reason: ManagedClaimsCloseReasonWire::IdleTimeout,
+            had_lease: true,
+            ..
+        }
+    ));
+
+    let mut fresh_store = MemoryQueueStore::new();
+    let fresh_manifest = units(1);
+    QueueService::new(&mut fresh_store, NOW)
+        .initialize(&QueueInitialization {
+            request: queue_request(&fresh_manifest),
+            units: fresh_manifest,
+            worker_source: QueueWorkerSource::Managed {
+                pool_id: pool_id.clone(),
+                reuse: cloudeck_core::ManagedReusePolicy::QueueLifetime,
+            },
+        })
+        .unwrap();
+    QueueService::new(&mut fresh_store, NOW)
+        .register_managed_worker(&claims)
+        .unwrap();
+    QueueService::new(&mut fresh_store, NOW)
+        .consume_managed_bootstrap(&claims, &credential)
+        .unwrap();
+    let service_exempt = QueueService::new(&mut fresh_store, NOW + 300)
+        .reconcile_managed_pool(&pool_id, false)
+        .unwrap();
+    assert!(matches!(
+        service_exempt.workers[0].activity,
+        ManagedWorkerActivity::Idle { .. }
+    ));
+    let closed = QueueService::new(&mut fresh_store, NOW + 301)
+        .reconcile_managed_pool(&pool_id, true)
+        .unwrap();
+    assert!(matches!(
+        closed.workers[0].activity,
+        ManagedWorkerActivity::ClaimsClosed {
+            reason: ManagedClaimsCloseReasonWire::IdleTimeout,
+            closed_at_unix_seconds,
+            had_lease: false,
+        } if closed_at_unix_seconds == NOW + 301
+    ));
+    assert!(matches!(
+        QueueService::new(&mut fresh_store, NOW + 302).claim(&claims.worker_id, &mutation(82)),
+        Ok(WorkResult::Claimed(cloudeck_core::ClaimOutcome {
+            assignment: None,
+            ..
+        }))
+    ));
 }
 
 #[test]

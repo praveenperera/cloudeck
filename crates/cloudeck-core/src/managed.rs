@@ -25,6 +25,9 @@ const MIN_SIGNING_KEY_BYTES: usize = 32;
 const MAX_SIGNING_KEY_BYTES: usize = 256;
 const BOOTSTRAP_TOKEN_PREFIX: &str = "v1";
 
+/// Hard provider lifetime limit for managed service workers
+pub const MAX_MANAGED_SERVICE_LIFETIME_SECONDS: u32 = 12 * 60 * 60;
+
 macro_rules! bounded_string {
     ($name:ident, $field:literal, $maximum:expr) => {
         impl $name {
@@ -1161,6 +1164,9 @@ impl ManagedPoolRequest {
             ) {
                 return Err(CapacityError::InvalidService);
             }
+            if profile.timeout_seconds.get() > MAX_MANAGED_SERVICE_LIFETIME_SECONDS {
+                return Err(CapacityError::ServiceLifetimeTooLong);
+            }
         }
         Ok(())
     }
@@ -1325,6 +1331,9 @@ pub enum CapacityError {
     /// Service request and profile network policy are incompatible
     #[error("managed service request is invalid for the worker profile")]
     InvalidService,
+    /// Service workers may not use a day-scale provider lifetime
+    #[error("managed service lifetime exceeds 12 hours")]
+    ServiceLifetimeTooLong,
     /// The profile content no longer matches the requested revision
     #[error("managed worker profile digest changed")]
     ProfileChanged,
@@ -1400,12 +1409,12 @@ mod tests {
     use super::{
         AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId, BootstrapSigningKey,
         BootstrapToken, CapacityError, ContainerImage, CpuMillis,
-        DigitalOceanDropletProviderProfile, LaunchId, ManagedPoolId, ManagedPoolRequest,
-        ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService,
-        ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib, ModalWorkerProfile,
-        NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest, ProviderResourceId,
-        RegionName, ServicePort, SpotFallback, VastAiProviderProfile, WorkerProfile,
-        WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
+        DigitalOceanDropletProviderProfile, LaunchId, MAX_MANAGED_SERVICE_LIFETIME_SECONDS,
+        ManagedPoolId, ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy,
+        ManagedRuntime, ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib,
+        ModalWorkerProfile, NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest,
+        ProviderResourceId, RegionName, ServicePort, SpotFallback, VastAiProviderProfile,
+        WorkerProfile, WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
     };
     use super::{CudaVersion, NonZeroU8, NonZeroU16, NonZeroU32};
     use crate::{CapabilityDigest, Sha256Digest, WorkQueueId, WorkerId};
@@ -1457,6 +1466,49 @@ mod tests {
                 requested: 5,
                 maximum: 4
             })
+        ));
+    }
+
+    #[test]
+    fn managed_service_profiles_are_limited_to_twelve_hours() {
+        let mut profile = profile(1);
+        profile.network = NetworkPolicy::EgressPrivateIpv6;
+        profile.timeout_seconds =
+            WorkerTimeoutSeconds::new(MAX_MANAGED_SERVICE_LIFETIME_SECONDS).unwrap();
+        let request = ManagedPoolRequest {
+            pool_id: ManagedPoolId::new(),
+            queue_id: "01912345-6789-7abc-8def-0123456789ab"
+                .parse::<WorkQueueId>()
+                .unwrap(),
+            profile_id: profile.profile_id.clone(),
+            profile_digest: profile.validate().unwrap(),
+            capacity: PoolCapacity::new(1).unwrap(),
+            reuse: ManagedReusePolicy::QueueLifetime,
+            service: Some(ManagedService {
+                protocol: ManagedServiceProtocol::Tcp,
+                port: ServicePort::new(8080).unwrap(),
+                readiness: ManagedReadiness::Tcp {
+                    deadline_seconds: 60,
+                },
+            }),
+        };
+
+        assert!(request.validate_for(&profile).is_ok());
+        profile.timeout_seconds =
+            WorkerTimeoutSeconds::new(MAX_MANAGED_SERVICE_LIFETIME_SECONDS + 1).unwrap();
+
+        assert!(matches!(
+            request.validate_for(&profile),
+            Err(CapacityError::ProfileChanged)
+        ));
+
+        let overlong = ManagedPoolRequest {
+            profile_digest: profile.validate().unwrap(),
+            ..request
+        };
+        assert!(matches!(
+            overlong.validate_for(&profile),
+            Err(CapacityError::ServiceLifetimeTooLong)
         ));
     }
 

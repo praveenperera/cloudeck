@@ -1,14 +1,11 @@
 //! Deterministic claim selection and claim replay
 
 use cloudeck_core::{
-    ClaimOutcome, ManagedReusePolicy, MutationId, QueueClaimMode, QueueState, WorkResult,
-    WorkUnitState, WorkerId,
+    ClaimOutcome, MutationId, QueueClaimMode, QueueState, WorkResult, WorkUnitState, WorkerId,
 };
 
 use super::{QueueService, ServiceError};
-use crate::store::{
-    LeaseRow, LeaseStatus, NewUnitEvent, QueueStore, QueueWorkerSource, UnitEventKind,
-};
+use crate::store::{LeaseRow, LeaseStatus, NewUnitEvent, QueueStore, UnitEventKind};
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Issues a lease for the next eligible unit, or reports that none exists
@@ -28,16 +25,10 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         if let Some(lease) = self.store.lease_by_claim(worker_id, mutation_id)? {
             return self.replay_claim(&queue, &lease, mutation_id);
         }
-        if matches!(
-            queue.worker_source,
-            QueueWorkerSource::Managed {
-                reuse: ManagedReusePolicy::SingleLease,
-                ..
-            }
-        ) && self
+        if self
             .store
             .managed_worker_admission(worker_id)?
-            .is_some_and(|admission| admission.lease_finished_at.is_some())
+            .is_some_and(|admission| !admission.state.claims_are_open())
         {
             return Ok(empty_claim(mutation_id));
         }

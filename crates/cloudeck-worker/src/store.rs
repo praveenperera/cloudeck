@@ -409,17 +409,117 @@ pub struct WorkerAdmissionRow {
     pub expires_at: i64,
 }
 
+/// Reason new claims are closed for one managed worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedClaimsCloseReason {
+    /// The pool permits only one accepted lease outcome
+    SingleLeaseFinished,
+    /// The worker held no lease for the fixed idle window
+    IdleTimeout,
+}
+
+impl ManagedClaimsCloseReason {
+    /// Returns the stable stored label
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleLeaseFinished => "single_lease_finished",
+            Self::IdleTimeout => "idle_timeout",
+        }
+    }
+
+    /// Parses one stable stored label
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "single_lease_finished" => Ok(Self::SingleLeaseFinished),
+            "idle_timeout" => Ok(Self::IdleTimeout),
+            _ => Err(StoreError::Corrupt(
+                "managed claim close reason is not valid",
+            )),
+        }
+    }
+}
+
+/// Runtime authority state for one expected managed worker
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedWorkerAdmissionState {
+    /// The provider launch has not exchanged its one-time bootstrap token
+    PendingBootstrap,
+    /// The worker is authenticated and may create new leases
+    ClaimsOpen {
+        /// Worker-specific runtime credential verifier
+        credential_hash: WorkerCredentialHash,
+        /// Time at which the one-time bootstrap was consumed
+        authenticated_at: i64,
+    },
+    /// The credential remains valid for teardown, but new claims are closed
+    ClaimsClosed {
+        /// Worker-specific runtime credential verifier
+        credential_hash: WorkerCredentialHash,
+        /// Time at which the one-time bootstrap was consumed
+        authenticated_at: i64,
+        /// Time at which new claims were closed
+        closed_at: i64,
+        /// Durable reason new claims were closed
+        reason: ManagedClaimsCloseReason,
+    },
+}
+
+impl ManagedWorkerAdmissionState {
+    /// Returns the credential verifier after bootstrap
+    #[must_use]
+    pub const fn credential_hash(&self) -> Option<WorkerCredentialHash> {
+        match self {
+            Self::PendingBootstrap => None,
+            Self::ClaimsOpen {
+                credential_hash, ..
+            }
+            | Self::ClaimsClosed {
+                credential_hash, ..
+            } => Some(*credential_hash),
+        }
+    }
+
+    /// Returns the authentication time after bootstrap
+    #[must_use]
+    pub const fn authenticated_at(&self) -> Option<i64> {
+        match self {
+            Self::PendingBootstrap => None,
+            Self::ClaimsOpen {
+                authenticated_at, ..
+            }
+            | Self::ClaimsClosed {
+                authenticated_at, ..
+            } => Some(*authenticated_at),
+        }
+    }
+
+    /// Returns whether this worker may create a new lease
+    #[must_use]
+    pub const fn claims_are_open(&self) -> bool {
+        matches!(self, Self::ClaimsOpen { .. })
+    }
+}
+
 /// One expected or consumed managed worker bootstrap admission
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedWorkerAdmissionRow {
     /// Exact signed claims registered before provider launch
     pub claims: BootstrapClaims,
-    /// Worker-specific runtime credential verifier after exchange
-    pub credential_hash: Option<WorkerCredentialHash>,
-    /// Time at which the one-time bootstrap was consumed
-    pub consumed_at: Option<i64>,
-    /// Time of the first accepted lease completion or failure
-    pub lease_finished_at: Option<i64>,
+    /// Current runtime authority state
+    pub state: ManagedWorkerAdmissionState,
+}
+
+/// Durable lease activity for one managed worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedWorkerLeaseActivity {
+    /// At least one lease is active
+    Leased,
+    /// No lease is active
+    Idle {
+        /// Latest lease end, or `None` before the first lease
+        latest_finished_at: Option<i64>,
+    },
 }
 
 /// Stable append-only unit event kind
@@ -650,6 +750,9 @@ pub trait QueueStore {
         worker_id: &WorkerId,
     ) -> Result<Option<ManagedWorkerAdmissionRow>, StoreError>;
 
+    /// Returns every managed worker admission
+    fn managed_worker_admissions(&self) -> Result<Vec<ManagedWorkerAdmissionRow>, StoreError>;
+
     /// Returns a managed worker admission by runtime credential verifier
     fn managed_worker_admission_by_credential(
         &self,
@@ -661,6 +764,12 @@ pub trait QueueStore {
         &mut self,
         admission: &ManagedWorkerAdmissionRow,
     ) -> Result<(), StoreError>;
+
+    /// Returns current and latest completed lease activity for one worker
+    fn managed_worker_lease_activity(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Result<ManagedWorkerLeaseActivity, StoreError>;
 
     /// Deletes one exact managed worker bootstrap admission
     fn delete_managed_worker_admission(&mut self, worker_id: &WorkerId) -> Result<(), StoreError>;

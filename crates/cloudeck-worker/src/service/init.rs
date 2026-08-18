@@ -1,14 +1,19 @@
 //! Idempotent queue initialization
 
 use cloudeck_core::{
-    BootstrapClaims, LaunchId, QueueRequest, QueueState, WorkUnitSpec, WorkUnitState,
-    WorkerCredential, WorkerCredentialHash, WorkerId,
+    BootstrapClaims, LaunchId, ManagedPoolId, ManagedReusePolicy, QueueRequest, QueueState,
+    WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerCredentialHash, WorkerId,
 };
 
 use super::{MAX_SAFE_COUNT, QueueService, ServiceError};
 use crate::store::{
-    ManagedWorkerAdmissionRow, NewUnitEvent, QueueControlRow, QueueRow, QueueStore,
+    ManagedClaimsCloseReason, ManagedWorkerAdmissionRow, ManagedWorkerAdmissionState,
+    ManagedWorkerLeaseActivity, NewUnitEvent, QueueControlRow, QueueRow, QueueStore,
     QueueWorkerSource, UnitEventKind, UnitRow,
+};
+use crate::wire::{
+    ManagedClaimsCloseReasonWire, ManagedPoolReconcileResponse, ManagedWorkerActivity,
+    ManagedWorkerActivityStatus,
 };
 
 /// Longest accepted distance between the observation time and a queue deadline
@@ -18,6 +23,9 @@ use crate::store::{
 /// enforcement for the life of the queue and hand the alarm a `Date` far
 /// outside the range the runtime can schedule.
 const MAX_DEADLINE_HORIZON_SECONDS: i64 = 100 * 365 * 24 * 60 * 60;
+
+/// Maximum time an authenticated command worker may hold no active lease
+pub const MANAGED_COMMAND_IDLE_TIMEOUT_SECONDS: i64 = 5 * 60;
 
 /// One immutable queue definition and its exclusive worker authority source
 #[derive(Debug)]
@@ -159,7 +167,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             QueueWorkerSource::Managed { .. } => Ok(self
                 .store
                 .managed_worker_admission_by_credential(credential_hash)?
-                .and_then(|admission| admission.consumed_at.map(|_| credential_hash))),
+                .and_then(|admission| admission.state.credential_hash().map(|_| credential_hash))),
         }
     }
 
@@ -188,9 +196,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         self.store
             .put_managed_worker_admission(&ManagedWorkerAdmissionRow {
                 claims: claims.clone(),
-                credential_hash: None,
-                consumed_at: None,
-                lease_finished_at: None,
+                state: ManagedWorkerAdmissionState::PendingBootstrap,
             })
             .map_err(Into::into)
     }
@@ -207,11 +213,18 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let Some(mut admission) = self.store.managed_worker_admission(&claims.worker_id)? else {
             return Err(ServiceError::Unauthorized);
         };
-        if admission.claims != *claims || admission.consumed_at.is_some() {
+        if admission.claims != *claims
+            || !matches!(
+                admission.state,
+                ManagedWorkerAdmissionState::PendingBootstrap
+            )
+        {
             return Err(ServiceError::Unauthorized);
         }
-        admission.credential_hash = Some(credential.hash());
-        admission.consumed_at = Some(self.now);
+        admission.state = ManagedWorkerAdmissionState::ClaimsOpen {
+            credential_hash: credential.hash(),
+            authenticated_at: self.now,
+        };
         self.store.put_managed_worker_admission(&admission)?;
         Ok(())
     }
@@ -225,26 +238,95 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         Ok(self
             .store
             .managed_worker_admission_by_credential(credential_hash)?
-            .filter(|admission| admission.consumed_at.is_some())
+            .filter(|admission| admission.state.authenticated_at().is_some())
             .map(|admission| (credential_hash, admission.claims.worker_id)))
     }
 
-    /// Returns durable authentication and first-lease completion state
-    pub fn managed_worker_status(
-        &self,
-        worker_id: &cloudeck_core::WorkerId,
-        launch_id: &cloudeck_core::LaunchId,
-    ) -> Result<Option<(bool, bool)>, ServiceError> {
-        Ok(self
-            .store
-            .managed_worker_admission(worker_id)?
-            .filter(|admission| admission.claims.launch_id == *launch_id)
-            .map(|admission| {
-                (
-                    admission.consumed_at.is_some(),
-                    admission.lease_finished_at.is_some(),
-                )
-            }))
+    /// Atomically observes pool demand and closes claims for idle command workers
+    pub fn reconcile_managed_pool(
+        &mut self,
+        pool_id: &ManagedPoolId,
+        close_idle_claims: bool,
+    ) -> Result<ManagedPoolReconcileResponse, ServiceError> {
+        let queue = self.require_queue()?;
+        if !matches!(
+            queue.worker_source,
+            QueueWorkerSource::Managed {
+                pool_id: ref expected,
+                ..
+            } if expected == pool_id
+        ) {
+            return Err(ServiceError::InvalidRequest(
+                "managed pool does not own this queue",
+            ));
+        }
+
+        let mut workers = Vec::new();
+        for mut admission in self.store.managed_worker_admissions()? {
+            if admission.claims.pool_id != *pool_id {
+                continue;
+            }
+            let lease_activity = self
+                .store
+                .managed_worker_lease_activity(&admission.claims.worker_id)?;
+            let had_lease = match lease_activity {
+                ManagedWorkerLeaseActivity::Leased => true,
+                ManagedWorkerLeaseActivity::Idle { latest_finished_at } => {
+                    latest_finished_at.is_some()
+                }
+            };
+            let activity = match admission.state.clone() {
+                ManagedWorkerAdmissionState::PendingBootstrap => {
+                    ManagedWorkerActivity::PendingBootstrap
+                }
+                ManagedWorkerAdmissionState::ClaimsOpen {
+                    credential_hash,
+                    authenticated_at,
+                } => match lease_activity {
+                    ManagedWorkerLeaseActivity::Leased => ManagedWorkerActivity::Leased,
+                    ManagedWorkerLeaseActivity::Idle { latest_finished_at } => {
+                        let since_unix_seconds = latest_finished_at.unwrap_or(authenticated_at);
+                        if close_idle_claims
+                            && self.now
+                                >= since_unix_seconds
+                                    .saturating_add(MANAGED_COMMAND_IDLE_TIMEOUT_SECONDS)
+                        {
+                            admission.state = ManagedWorkerAdmissionState::ClaimsClosed {
+                                credential_hash,
+                                authenticated_at,
+                                closed_at: self.now,
+                                reason: ManagedClaimsCloseReason::IdleTimeout,
+                            };
+                            self.store.put_managed_worker_admission(&admission)?;
+                            ManagedWorkerActivity::ClaimsClosed {
+                                reason: ManagedClaimsCloseReasonWire::IdleTimeout,
+                                closed_at_unix_seconds: self.now,
+                                had_lease,
+                            }
+                        } else {
+                            ManagedWorkerActivity::Idle {
+                                since_unix_seconds,
+                                had_lease,
+                            }
+                        }
+                    }
+                },
+                ManagedWorkerAdmissionState::ClaimsClosed {
+                    closed_at, reason, ..
+                } => ManagedWorkerActivity::ClaimsClosed {
+                    reason: close_reason_wire(reason),
+                    closed_at_unix_seconds: closed_at,
+                    had_lease,
+                },
+            };
+            workers.push(ManagedWorkerActivityStatus {
+                worker_id: admission.claims.worker_id,
+                launch_id: admission.claims.launch_id,
+                activity,
+            });
+        }
+        let queue = self.queue_overview_status()?;
+        Ok(ManagedPoolReconcileResponse { queue, workers })
     }
 
     /// Records the first accepted lease outcome for a managed worker
@@ -252,13 +334,31 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         &mut self,
         worker_id: &cloudeck_core::WorkerId,
     ) -> Result<(), ServiceError> {
+        let queue = self.require_queue()?;
+        let QueueWorkerSource::Managed { reuse, .. } = queue.worker_source else {
+            return Err(ServiceError::Unauthorized);
+        };
+        if reuse != ManagedReusePolicy::SingleLease {
+            return Ok(());
+        }
         let Some(mut admission) = self.store.managed_worker_admission(worker_id)? else {
             return Err(ServiceError::Unauthorized);
         };
-        if admission.consumed_at.is_none() {
-            return Err(ServiceError::Unauthorized);
-        }
-        admission.lease_finished_at.get_or_insert(self.now);
+        admission.state = match admission.state {
+            ManagedWorkerAdmissionState::ClaimsOpen {
+                credential_hash,
+                authenticated_at,
+            } => ManagedWorkerAdmissionState::ClaimsClosed {
+                credential_hash,
+                authenticated_at,
+                closed_at: self.now,
+                reason: ManagedClaimsCloseReason::SingleLeaseFinished,
+            },
+            ManagedWorkerAdmissionState::ClaimsClosed { .. } => return Ok(()),
+            ManagedWorkerAdmissionState::PendingBootstrap => {
+                return Err(ServiceError::Unauthorized);
+            }
+        };
         self.store.put_managed_worker_admission(&admission)?;
         Ok(())
     }
@@ -283,5 +383,14 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         }
         self.store.delete_managed_worker_admission(worker_id)?;
         Ok(())
+    }
+}
+
+const fn close_reason_wire(reason: ManagedClaimsCloseReason) -> ManagedClaimsCloseReasonWire {
+    match reason {
+        ManagedClaimsCloseReason::SingleLeaseFinished => {
+            ManagedClaimsCloseReasonWire::SingleLeaseFinished
+        }
+        ManagedClaimsCloseReason::IdleTimeout => ManagedClaimsCloseReasonWire::IdleTimeout,
     }
 }
