@@ -7,14 +7,17 @@
 #![allow(missing_docs)]
 
 use cloudeck_core::{
-    BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus, QueueDefinition,
-    QueueIdentity, QueueInitializationResponse, QueueState, WORK_PROTOCOL_VERSION, WorkErrorCode,
-    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest,
-    WorkProtocolResponse, WorkerCredential,
+    ArtifactAccessGrant, ArtifactAccessOperation, ArtifactAccessResolution,
+    ArtifactAccessRetryReason, ArtifactAccessRetryable, ArtifactAccessUrl, ArtifactIssuerId,
+    ArtifactLocation, BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus,
+    QueueDefinition, QueueIdentity, QueueInitializationResponse, QueueState,
+    ResolveArtifactAccessRequest, WorkAction, WorkErrorCode, WorkHandshakeRequest,
+    WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest, WorkProtocolResponse,
+    WorkProtocolVersion, WorkResult, WorkerCredential,
 };
 use worker::{
-    DurableObject, Env, Request, Response, Result, State, console_error, durable::ScheduledTime,
-    durable_object, js_sys, wasm_bindgen::JsValue,
+    DurableObject, Env, Headers, Method, Request, RequestInit, Response, Result, State,
+    console_error, durable::ScheduledTime, durable_object, js_sys, wasm_bindgen::JsValue,
 };
 
 use crate::{
@@ -22,12 +25,9 @@ use crate::{
         AUTHORITY_HEADER, BOOTSTRAP_SIGNING_KEY_BINDING, GatewayAuthority, QueueAuthority,
         bearer_credential,
     },
-    gateway::{
-        action_queue_id, handshake_error, handshake_error_with_message, protocol_error,
-        protocol_error_with_message, route_error,
-    },
+    gateway::{action_queue_id, handshake_error, route_error},
     service::{
-        QueueService, ServiceError,
+        ArtifactAccessAuthorization, QueueService, ServiceError,
         init::{QueueInitialization, QueueReservation},
     },
     store::{QueueRow, QueueStore, sqlite::SqliteQueueStore},
@@ -44,6 +44,9 @@ use crate::{
 /// Cloudflare retries a failing alarm a limited number of times, so the handler
 /// schedules its own later alarm instead of relying on that budget.
 const ALARM_RETRY_SECONDS: i64 = 30;
+
+/// Fixed private service binding whose worker owns the issuer registry
+const ARTIFACT_ISSUER_BINDING: &str = "ARTIFACT_ISSUER";
 
 /// The durable owner of one queue's state
 ///
@@ -512,29 +515,54 @@ impl QueueDurableObject {
         now: i64,
     ) -> Result<Response> {
         let Ok(body) = request.text().await else {
-            return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+            return protocol_error_for_version(None, 400, WorkErrorCode::InvalidRequest, false);
         };
         let Ok(protocol_request) = serde_json::from_str::<WorkProtocolRequest>(&body) else {
-            return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+            return protocol_error_for_version(
+                request_protocol_version(&body),
+                400,
+                WorkErrorCode::InvalidRequest,
+                false,
+            );
         };
 
         let mut store = match self.open_existing() {
             Ok(store) => store,
-            Err(error) => return protocol_failure(&error),
+            Err(error) => {
+                return protocol_failure_for_version(Some(protocol_request.version), &error);
+            }
         };
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
-            Err(error) => return protocol_failure(&error),
+            Err(error) => {
+                return protocol_failure_for_version(Some(protocol_request.version), &error);
+            }
         };
+        let request_version = protocol_request.version;
         let action = protocol_request.action;
         let queue = match store.queue() {
             Ok(queue) => queue,
-            Err(error) => return protocol_failure(&error.into()),
+            Err(error) => {
+                return protocol_failure_for_version(Some(request_version), &error.into());
+            }
         };
         // the gateway routes by the action's queue id, so a mismatch here means
         // a routing fault rather than a caller error
         let Some(queue) = queue.filter(|queue| queue.queue_id == *action_queue_id(&action)) else {
-            return protocol_error(404, WorkErrorCode::QueueNotFound, false);
+            return protocol_error_for_version(
+                Some(request_version),
+                404,
+                WorkErrorCode::QueueNotFound,
+                false,
+            );
+        };
+        if request_version != queue.protocol.version {
+            return protocol_error_for_version(
+                Some(request_version),
+                400,
+                WorkErrorCode::UnsupportedVersion,
+                false,
+            );
         };
 
         if action.is_mutating() {
@@ -544,11 +572,186 @@ impl QueueDurableObject {
             self.reconcile_alarm(Some(predicted_alarm(&queue, now)), AlarmUpdate::OnlyEarlier)
                 .await?;
         }
+        if let WorkAction::ResolveArtifactAccess(resolve) = action {
+            return self
+                .resolve_artifact_access(
+                    &mut store,
+                    resolve,
+                    queue_authority,
+                    queue.protocol.version,
+                    now,
+                )
+                .await;
+        }
         let result = match QueueService::new(&mut store, now).execute(action, queue_authority) {
             Ok(result) => result,
-            Err(error) => return protocol_failure(&error),
+            Err(error) => {
+                return protocol_failure_for_version(Some(queue.protocol.version), &error);
+            }
         };
-        Response::from_json(&WorkProtocolResponse::new(result))
+        let response = WorkProtocolResponse::for_version(queue.protocol.version, result)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        Response::from_json(&response)
+    }
+
+    /// Authorizes and resolves one lease-scoped artifact through the configured issuer
+    async fn resolve_artifact_access(
+        &self,
+        store: &mut SqliteQueueStore,
+        request: ResolveArtifactAccessRequest,
+        authority: QueueAuthority,
+        protocol_version: WorkProtocolVersion,
+        now: i64,
+    ) -> Result<Response> {
+        if !matches!(
+            authority,
+            QueueAuthority::Worker(_) | QueueAuthority::ManagedWorker { .. }
+        ) {
+            return protocol_error_for_version(
+                Some(protocol_version),
+                401,
+                WorkErrorCode::Unauthorized,
+                false,
+            );
+        }
+        if let Some(expected) = authority.managed_worker_id()
+            && expected != &request.lease.worker_id
+        {
+            return protocol_error_for_version(
+                Some(protocol_version),
+                401,
+                WorkErrorCode::Unauthorized,
+                false,
+            );
+        }
+        let authorization = match QueueService::new(store, now).authorize_artifact_access(&request)
+        {
+            Ok(authorization) => authorization,
+            Err(error) => return protocol_failure_for_version(Some(protocol_version), &error),
+        };
+        let plan = match authorization {
+            ArtifactAccessAuthorization::Authorized(plan) => plan,
+            ArtifactAccessAuthorization::Terminal(outcome) => {
+                return artifact_access_response(
+                    protocol_version,
+                    WorkResult::ArtifactAccessResolved(ArtifactAccessResolution::Terminal(outcome)),
+                );
+            }
+        };
+
+        let issuer_result = self.call_artifact_issuer(&plan).await;
+        let recheck_now = unix_seconds();
+        let mut fresh_store = self.open_existing().map_err(|error| {
+            worker::Error::RustError(format!("artifact authorization recheck failed: {error}"))
+        })?;
+        let fresh_authorization = match QueueService::new(&mut fresh_store, recheck_now)
+            .authorize_artifact_access(&request)
+        {
+            Ok(authorization) => authorization,
+            Err(error) => return protocol_failure_for_version(Some(protocol_version), &error),
+        };
+        let fresh_plan = match fresh_authorization {
+            ArtifactAccessAuthorization::Authorized(plan) => plan,
+            ArtifactAccessAuthorization::Terminal(outcome) => {
+                return artifact_access_response(
+                    protocol_version,
+                    WorkResult::ArtifactAccessResolved(ArtifactAccessResolution::Terminal(outcome)),
+                );
+            }
+        };
+
+        let outcome = match issuer_result {
+            IssuerResult::Granted {
+                url,
+                expires_at_unix_seconds,
+            } if valid_issuer_expiry(
+                expires_at_unix_seconds,
+                recheck_now,
+                plan.expires_at_unix_seconds,
+                fresh_plan.expires_at_unix_seconds,
+            ) =>
+            {
+                WorkResult::ArtifactAccessResolved(ArtifactAccessResolution::Granted(
+                    ArtifactAccessGrant {
+                        mutation_id: request.mutation_id.clone(),
+                        lease: request.lease.clone(),
+                        spec: request.spec.clone(),
+                        url,
+                        expires_at_unix_seconds,
+                    },
+                ))
+            }
+            IssuerResult::Granted { .. } => WorkResult::ArtifactAccessResolved(
+                ArtifactAccessResolution::Retryable(ArtifactAccessRetryable {
+                    mutation_id: request.mutation_id.clone(),
+                    lease: request.lease.clone(),
+                    spec: request.spec.clone(),
+                    reason: ArtifactAccessRetryReason::IssuerUnavailable,
+                }),
+            ),
+            IssuerResult::Retryable(reason) => WorkResult::ArtifactAccessResolved(
+                ArtifactAccessResolution::Retryable(ArtifactAccessRetryable {
+                    mutation_id: request.mutation_id.clone(),
+                    lease: request.lease.clone(),
+                    spec: request.spec.clone(),
+                    reason,
+                }),
+            ),
+        };
+        artifact_access_response(protocol_version, outcome)
+    }
+
+    async fn call_artifact_issuer(
+        &self,
+        plan: &crate::service::ArtifactAccessAuthorizationPlan,
+    ) -> IssuerResult {
+        let Ok(issuer) = self.env.service(ARTIFACT_ISSUER_BINDING) else {
+            return IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable);
+        };
+        let body = ArtifactIssuerRequest {
+            issuer_id: plan.issuer_id.clone(),
+            location: plan.spec.location().clone(),
+            operation: plan.spec.operation(),
+            expires_at_unix_seconds: plan.expires_at_unix_seconds,
+        };
+        let Ok(body) = serde_json::to_string(&body) else {
+            return IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable);
+        };
+        let headers = Headers::new();
+        if headers.set("content-type", "application/json").is_err() {
+            return IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable);
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)));
+        let mut response = match issuer.fetch("/resolve", Some(init)).await {
+            Ok(response) => response,
+            Err(_) => return IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable),
+        };
+        if response.status_code() == 404 {
+            return IssuerResult::Retryable(ArtifactAccessRetryReason::ArtifactNotPublished);
+        }
+        if !(200..300).contains(&response.status_code()) {
+            return IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable);
+        }
+        match response.json::<ArtifactIssuerResponse>().await {
+            Ok(response)
+                if valid_issuer_expiry(
+                    response.expires_at_unix_seconds,
+                    unix_seconds(),
+                    plan.expires_at_unix_seconds,
+                    plan.expires_at_unix_seconds,
+                ) =>
+            {
+                IssuerResult::Granted {
+                    url: response.url,
+                    expires_at_unix_seconds: response.expires_at_unix_seconds,
+                }
+            }
+            Err(_) => IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable),
+            Ok(_) => IssuerResult::Retryable(ArtifactAccessRetryReason::IssuerUnavailable),
+        }
     }
 
     /// Verifies a worker capability document and records durable admission
@@ -564,25 +767,52 @@ impl QueueDurableObject {
         let Ok(handshake) = serde_json::from_str::<WorkHandshakeRequest>(&body) else {
             return handshake_error(400, WorkErrorCode::InvalidRequest, false);
         };
-        if handshake.version != WORK_PROTOCOL_VERSION {
-            return handshake_error(400, WorkErrorCode::UnsupportedVersion, false);
-        }
 
         let mut store = match self.open_existing() {
             Ok(store) => store,
             Err(error) => return handshake_failure(&error),
         };
+        let queue = match store.queue() {
+            Ok(Some(queue)) => queue,
+            Ok(None) => {
+                return handshake_error_for_version(
+                    handshake.version,
+                    404,
+                    WorkErrorCode::QueueNotFound,
+                    false,
+                );
+            }
+            Err(error) => return handshake_failure_for_version(handshake.version, &error.into()),
+        };
+        if handshake.version != queue.protocol.version {
+            return handshake_error_for_version(
+                handshake.version,
+                400,
+                WorkErrorCode::UnsupportedVersion,
+                false,
+            );
+        }
         let queue_authority = match resolve_authority(&mut store, request, authority, now) {
             Ok(authority) => authority,
-            Err(error) => return handshake_failure(&error),
+            Err(error) => return handshake_failure_for_version(handshake.version, &error),
         };
         if let Some(expected) = queue_authority.managed_worker_id()
             && expected != &handshake.worker_id
         {
-            return handshake_error(401, WorkErrorCode::Unauthorized, false);
+            return handshake_error_for_version(
+                handshake.version,
+                401,
+                WorkErrorCode::Unauthorized,
+                false,
+            );
         }
         let Some(credential_hash) = queue_authority.worker_credential_hash() else {
-            return handshake_error(401, WorkErrorCode::Unauthorized, false);
+            return handshake_error_for_version(
+                handshake.version,
+                401,
+                WorkErrorCode::Unauthorized,
+                false,
+            );
         };
         // every admission lives for at least 60 seconds, so this early alarm
         // cannot miss the durable expiry that the synchronous transition writes
@@ -591,11 +821,12 @@ impl QueueDurableObject {
         let accepted =
             match QueueService::new(&mut store, now).handshake(&handshake, credential_hash) {
                 Ok(accepted) => accepted,
-                Err(error) => return handshake_failure(&error),
+                Err(error) => return handshake_failure_for_version(handshake.version, &error),
             };
-        Response::from_json(&WorkHandshakeResponse::new(WorkHandshakeResult::Accepted(
-            accepted,
-        )))
+        Response::from_json(&WorkHandshakeResponse::for_version(
+            handshake.version,
+            WorkHandshakeResult::Accepted(accepted),
+        ))
     }
 
     /// Applies expiry and deadline policy, returning the next alarm instant
@@ -643,6 +874,47 @@ impl QueueDurableObject {
         }
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactIssuerRequest {
+    issuer_id: ArtifactIssuerId,
+    location: ArtifactLocation,
+    operation: ArtifactAccessOperation,
+    expires_at_unix_seconds: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactIssuerResponse {
+    url: ArtifactAccessUrl,
+    expires_at_unix_seconds: i64,
+}
+
+enum IssuerResult {
+    Granted {
+        url: ArtifactAccessUrl,
+        expires_at_unix_seconds: i64,
+    },
+    Retryable(ArtifactAccessRetryReason),
+}
+
+fn artifact_access_response(version: WorkProtocolVersion, result: WorkResult) -> Result<Response> {
+    let response = WorkProtocolResponse::for_version(version, result)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    Response::from_json(&response)
+}
+
+fn valid_issuer_expiry(
+    expires_at_unix_seconds: i64,
+    now: i64,
+    original_cap: i64,
+    fresh_cap: i64,
+) -> bool {
+    expires_at_unix_seconds > now
+        && expires_at_unix_seconds <= original_cap
+        && expires_at_unix_seconds <= fresh_cap
 }
 
 /// How an alarm update relates to the alarm already scheduled
@@ -737,7 +1009,10 @@ fn route_failure(error: &ServiceError) -> Result<Response> {
     route_error(status, code.as_str(), &error.public_message())
 }
 
-fn protocol_failure(error: &ServiceError) -> Result<Response> {
+fn protocol_failure_for_version(
+    version: Option<WorkProtocolVersion>,
+    error: &ServiceError,
+) -> Result<Response> {
     let (status, code, retryable) = error.response();
     if status >= 500 {
         console_error!("cloudeck: durable transition failed: {error}");
@@ -745,15 +1020,89 @@ fn protocol_failure(error: &ServiceError) -> Result<Response> {
     // the sanitized message names which bound the request broke, which the wire
     // code alone cannot: a rejected result may be too large, may not match its
     // digest, or may not be retained by this queue at all
-    protocol_error_with_message(status, code, &error.public_message(), retryable)
+    protocol_error_with_version(version, status, code, &error.public_message(), retryable)
+}
+
+fn protocol_error_for_version(
+    version: Option<WorkProtocolVersion>,
+    status: u16,
+    code: WorkErrorCode,
+    retryable: bool,
+) -> Result<Response> {
+    let message = code.as_str().replace('_', " ");
+    protocol_error_with_version(version, status, code, &message, retryable)
+}
+
+fn protocol_error_with_version(
+    version: Option<WorkProtocolVersion>,
+    status: u16,
+    code: WorkErrorCode,
+    message: &str,
+    retryable: bool,
+) -> Result<Response> {
+    let response = WorkProtocolResponse::for_version(
+        version.unwrap_or(WorkProtocolVersion::V3),
+        WorkResult::Error(cloudeck_core::WorkProtocolError {
+            code,
+            message: message.to_owned(),
+            retryable,
+        }),
+    )
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    Response::from_json(&response).map(|response| response.with_status(status))
+}
+
+fn request_protocol_version(body: &str) -> Option<WorkProtocolVersion> {
+    #[derive(serde::Deserialize)]
+    struct VersionProbe {
+        version: u16,
+    }
+    serde_json::from_str::<VersionProbe>(body)
+        .ok()
+        .and_then(|probe| WorkProtocolVersion::try_from(probe.version).ok())
 }
 
 fn handshake_failure(error: &ServiceError) -> Result<Response> {
+    handshake_failure_for_version(WorkProtocolVersion::V3, error)
+}
+
+fn handshake_failure_for_version(
+    version: WorkProtocolVersion,
+    error: &ServiceError,
+) -> Result<Response> {
     let (status, code, retryable) = error.response();
     if status >= 500 {
         console_error!("cloudeck: durable handshake failed: {error}");
     }
-    handshake_error_with_message(status, code, &error.public_message(), retryable)
+    handshake_error_with_version(version, status, code, &error.public_message(), retryable)
+}
+
+fn handshake_error_for_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    retryable: bool,
+) -> Result<Response> {
+    let message = code.as_str().replace('_', " ");
+    handshake_error_with_version(version, status, code, &message, retryable)
+}
+
+fn handshake_error_with_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    message: &str,
+    retryable: bool,
+) -> Result<Response> {
+    let response = WorkHandshakeResponse::for_version(
+        version,
+        WorkHandshakeResult::Error(cloudeck_core::WorkProtocolError {
+            code,
+            message: message.to_owned(),
+            retryable,
+        }),
+    );
+    Response::from_json(&response).map(|response| response.with_status(status))
 }
 
 /// Builds an absolute alarm instant from epoch milliseconds
@@ -762,4 +1111,60 @@ fn handshake_failure(error: &ServiceError) -> Result<Response> {
 /// to go through a JavaScript `Date`.
 fn absolute_time(millis: i64) -> ScheduledTime {
     ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(millis as f64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use cloudeck_core::{ArtifactAccessOperation, ArtifactIssuerId, ArtifactLocation};
+
+    use super::{
+        ARTIFACT_ISSUER_BINDING, ArtifactIssuerRequest, ArtifactIssuerResponse, valid_issuer_expiry,
+    };
+
+    #[test]
+    fn issuer_binding_is_fixed_and_request_carries_registry_identity() {
+        assert_eq!(ARTIFACT_ISSUER_BINDING, "ARTIFACT_ISSUER");
+        let request = ArtifactIssuerRequest {
+            issuer_id: ArtifactIssuerId::new("issuer-a").unwrap(),
+            location: ArtifactLocation::new("s3://bucket/object").unwrap(),
+            operation: ArtifactAccessOperation::Read,
+            expires_at_unix_seconds: 200,
+        };
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(encoded["issuer_id"], "issuer-a");
+        assert_eq!(encoded["location"], "s3://bucket/object");
+        assert_eq!(encoded["operation"], "read");
+        assert_eq!(encoded["expires_at_unix_seconds"], 200);
+        let mut with_extra = encoded;
+        with_extra["extra"] = true.into();
+        assert!(serde_json::from_value::<ArtifactIssuerRequest>(with_extra).is_err());
+    }
+
+    #[test]
+    fn issuer_response_requires_a_bounded_future_expiry() {
+        let valid = serde_json::json!({
+            "url": "https://objects.example/object",
+            "expires_at_unix_seconds": 150,
+        });
+        assert!(serde_json::from_value::<ArtifactIssuerResponse>(valid).is_ok());
+        assert!(
+            serde_json::from_value::<ArtifactIssuerResponse>(serde_json::json!({
+                "url": "https://objects.example/object",
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ArtifactIssuerResponse>(serde_json::json!({
+                "url": "https://objects.example/object",
+                "expires_at_unix_seconds": 150,
+                "extra": true,
+            }))
+            .is_err()
+        );
+
+        assert!(valid_issuer_expiry(149, 100, 200, 150));
+        assert!(!valid_issuer_expiry(100, 100, 200, 150));
+        assert!(!valid_issuer_expiry(201, 100, 200, 250));
+        assert!(!valid_issuer_expiry(151, 100, 200, 150));
+    }
 }

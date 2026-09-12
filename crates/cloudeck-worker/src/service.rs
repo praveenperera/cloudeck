@@ -5,6 +5,7 @@
 //! current time and the whole transition commits as one Durable Object storage
 //! transaction.
 
+pub mod artifact;
 pub mod capability;
 pub mod claim;
 pub mod init;
@@ -18,10 +19,11 @@ mod tests;
 use std::num::NonZeroU16;
 
 use cloudeck_core::{
-    CapabilityError, LeaseId, MutationId, PublishWorkerObservationRequest, QueueClaimMode,
-    QueueRequest, QueueState, RandomError, RequestDigest, WorkAction, WorkAssignment,
-    WorkErrorCode, WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkResult, WorkUnitId,
-    WorkUnitState, WorkerId, WorkerLogLine, WorkerLogPage, WorkerLogsRequest,
+    ArtifactAccessSpecs, ArtifactAccessState, CapabilityError, LeaseId, MutationId,
+    PublishWorkerObservationRequest, QueueClaimMode, QueueRequest, QueueState, RandomError,
+    RequestDigest, WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory,
+    WorkPayloadDigest, WorkQueueId, WorkResult, WorkUnitId, WorkUnitState, WorkerId, WorkerLogLine,
+    WorkerLogPage, WorkerLogsRequest,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -32,6 +34,8 @@ use crate::store::{
     LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError,
     UnitRow, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
+
+pub use artifact::{ArtifactAccessAuthorization, ArtifactAccessAuthorizationPlan};
 
 /// Shortest window for which renewal replay records are kept
 ///
@@ -153,6 +157,20 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             WorkAction::Requeue(request) => self.requeue(&request),
             WorkAction::SetMaxActiveLeases(request) => self.set_max_active_leases(&request),
             WorkAction::SetQueueClaimMode(request) => self.set_queue_claim_mode(&request),
+            WorkAction::ResolveArtifactAccess(request) => {
+                match self.authorize_artifact_access(&request)? {
+                    ArtifactAccessAuthorization::Terminal(outcome) => {
+                        Ok(WorkResult::ArtifactAccessResolved(
+                            cloudeck_core::ArtifactAccessResolution::Terminal(outcome),
+                        ))
+                    }
+                    ArtifactAccessAuthorization::Authorized(_) => {
+                        Err(ServiceError::InvalidRequest(
+                            "artifact access issuer dispatch requires the queue object",
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -458,6 +476,7 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
             attempt,
             issued_at_unix_seconds: lease.issued_at,
             expires_at_unix_seconds: lease.expires_at,
+            artifact_access: assignment_artifact_access(request, unit)?,
         };
         assignment
             .validate()
@@ -595,6 +614,14 @@ pub enum ServiceError {
     /// The queue no longer accepts the requested change
     #[error("queue is closed")]
     QueueClosed,
+    /// The request envelope does not match the queue's durable protocol
+    #[error("work protocol version does not match the queue")]
+    ProtocolVersionMismatch {
+        /// Durable queue protocol version
+        expected: cloudeck_core::WorkProtocolVersion,
+        /// Request protocol version
+        actual: cloudeck_core::WorkProtocolVersion,
+    },
     /// This queue identity already holds a different immutable definition
     #[error("queue identity already holds a different definition")]
     QueueConflict,
@@ -654,6 +681,7 @@ impl ServiceError {
             Self::Forbidden => (403, WorkErrorCode::Forbidden, false),
             Self::QueueNotFound => (404, WorkErrorCode::QueueNotFound, false),
             Self::QueueClosed => (409, WorkErrorCode::QueueClosed, false),
+            Self::ProtocolVersionMismatch { .. } => (400, WorkErrorCode::UnsupportedVersion, false),
             Self::UnknownUnit => (404, WorkErrorCode::UnknownUnit, false),
             Self::WorkerNotRegistered => (404, WorkErrorCode::WorkerNotRegistered, false),
             Self::InvalidRequest(_) => (400, WorkErrorCode::InvalidRequest, false),
@@ -700,6 +728,7 @@ fn action_worker_id(action: &WorkAction) -> Option<&WorkerId> {
         WorkAction::Fail(request) => Some(&request.lease.worker_id),
         WorkAction::Heartbeat(request) => Some(&request.worker_id),
         WorkAction::PublishWorkerObservation(request) => Some(&request.worker_id),
+        WorkAction::ResolveArtifactAccess(request) => Some(&request.lease.worker_id),
         WorkAction::QueueSummary(_)
         | WorkAction::WorkerSummaries(_)
         | WorkAction::QueueControls(_)
@@ -726,6 +755,28 @@ fn decode_outcome<T: std::str::FromStr>(
 /// Returns the accepted digest for a replayed completion
 fn decode_result_digest(outcome: &str) -> Result<WorkPayloadDigest, ServiceError> {
     decode_outcome(outcome, "stored completion outcome is not a digest")
+}
+
+fn assignment_artifact_access(
+    request: &QueueRequest,
+    unit: &UnitRow,
+) -> Result<ArtifactAccessState, ServiceError> {
+    if unit.artifact_access_specs.is_empty() {
+        return Ok(ArtifactAccessState::disabled());
+    }
+    if !request.protocol.is_v3() {
+        return Ok(ArtifactAccessState::disabled());
+    }
+    let Some(issuer_id) = request.protocol.artifact_access.issuer_id() else {
+        return Ok(ArtifactAccessState::disabled());
+    };
+    ArtifactAccessState::issuer(
+        issuer_id.clone(),
+        ArtifactAccessSpecs::new(unit.artifact_access_specs.clone()).map_err(|_| {
+            ServiceError::Corrupt("stored artifact access declarations are invalid")
+        })?,
+    )
+    .map_err(|_| ServiceError::Corrupt("stored artifact access declarations are invalid"))
 }
 
 #[cfg(test)]

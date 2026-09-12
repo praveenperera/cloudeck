@@ -1,4 +1,4 @@
-//! CloudDeck's typed leased-work queue domain and its protocol-v2 wire contract
+//! CloudDeck's typed leased-work queue domain and its versioned wire contract
 //!
 //! The [`domain`] module holds the validated queue, unit, lease, and progress
 //! values that a queue service stores. The [`protocol`] module holds the
@@ -29,8 +29,11 @@ pub mod random;
 mod hex;
 
 pub use artifact::{
-    ArtifactCompression, ArtifactError, ArtifactLocation, ArtifactRef, MAX_ARTIFACT_BYTES,
-    MAX_ARTIFACT_LOCATION_BYTES, MAX_MEDIA_TYPE_BYTES, MediaType,
+    ArtifactAccessMode, ArtifactAccessOperation, ArtifactAccessSpec, ArtifactAccessSpecs,
+    ArtifactAccessState, ArtifactAccessUrl, ArtifactCompression, ArtifactError, ArtifactIssuerId,
+    ArtifactLocation, ArtifactRef, MAX_ARTIFACT_ACCESS_SPECS, MAX_ARTIFACT_ACCESS_URL_BYTES,
+    MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ISSUER_ID_BYTES, MAX_ARTIFACT_LOCATION_BYTES,
+    MAX_MEDIA_TYPE_BYTES, MediaType,
 };
 pub use capability::{
     AcceptedCapability, CancellationSupport, CapabilityDigest, CapabilityError,
@@ -52,11 +55,11 @@ pub use digest::{Sha256Digest, Sha256DigestError};
 pub use domain::{
     DEFAULT_PAYLOAD_BYTES, DEFAULT_RESULT_BYTES, LeaseDurationSeconds, LeaseId, MAX_PAYLOAD_BYTES,
     MAX_RESULT_BYTES, MaximumActiveLeases, MutationId, PayloadSchemaId, PayloadSizeLimit,
-    ProgressUnitLabel, QueueRequest, QueueState, QueueSummary, RequestDigest, ResultPolicy,
-    ResultSizeLimit, RetryPolicy, WorkAssignment, WorkFailureCategory, WorkPayloadDigest,
-    WorkProgress, WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec,
-    WorkUnitState, WorkerId, WorkerLogStream, WorkerState, WorkerSummary, WorkerTelemetrySample,
-    WorkloadRevision, capability_digest,
+    ProgressUnitLabel, QueueProtocol, QueueRequest, QueueState, QueueSummary, RequestDigest,
+    ResultPolicy, ResultSizeLimit, RetryPolicy, WorkAssignment, WorkFailureCategory,
+    WorkPayloadDigest, WorkProgress, WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId,
+    WorkUnitSpec, WorkUnitSpecBuilder, WorkUnitState, WorkerId, WorkerLogStream, WorkerState,
+    WorkerSummary, WorkerTelemetrySample, WorkloadRevision, capability_digest,
 };
 pub use managed::{
     AbsenceProof, AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId,
@@ -71,21 +74,23 @@ pub use managed::{
     WorkerTimeoutSeconds,
 };
 pub use protocol::{
-    ActiveLeaseIdentity, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
-    CompletedUnitResult, CompletionOutcome, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
-    MAX_FAILURE_REASON_BYTES, MAX_LOG_CHUNKS_PER_PUSH, MAX_LOG_LINE_BYTES, MAX_REQUEUE_UNITS,
-    MAX_UNIT_INSPECTION_EVENTS, MAX_UNIT_RESULT_PAGE_BYTES, MAX_UNIT_RESULTS, MAX_UNIT_SUMMARIES,
-    MAX_WORKER_LOG_LINES, MaxActiveLeasesSetOutcome, MutationReceipt,
+    ActiveLeaseIdentity, ArtifactAccessGrant, ArtifactAccessResolution, ArtifactAccessRetryReason,
+    ArtifactAccessRetryable, ArtifactAccessTerminal, ArtifactAccessTerminalReason,
+    CURRENT_WORK_PROTOCOL_VERSION, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest,
+    CompleteLeaseRequest, CompletedUnitResult, CompletionOutcome, FailLeaseRequest, FailureOutcome,
+    HeartbeatRequest, MAX_FAILURE_REASON_BYTES, MAX_LOG_CHUNKS_PER_PUSH, MAX_LOG_LINE_BYTES,
+    MAX_REQUEUE_UNITS, MAX_UNIT_INSPECTION_EVENTS, MAX_UNIT_RESULT_PAGE_BYTES, MAX_UNIT_RESULTS,
+    MAX_UNIT_SUMMARIES, MAX_WORKER_LOG_LINES, MaxActiveLeasesSetOutcome, MutationReceipt,
     PublishWorkerObservationRequest, QueueClaimControl, QueueClaimControlRequest, QueueClaimMode,
     QueueClaimModeSetOutcome, QueueControls, QueueControlsRequest, QueueSummaryRequest,
     RegisterWorkerRequest, RenewLeaseRequest, RenewalOutcome, RequeueOutcome,
-    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
-    UnitInspectionRequest, UnitResultPage, UnitResultsRequest, UnitSummariesRequest,
-    UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode, WorkFailureReason,
-    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
-    WorkResult, WorkResultBody, WorkUnitEvent, WorkUnitFailure, WorkUnitInspection,
-    WorkUnitSummary, WorkUnitSummaryStatus, WorkerLogChunk, WorkerLogLine, WorkerLogPage,
-    WorkerLogsRequest, WorkerSummariesRequest,
+    RequeueWorkUnitsRequest, ResolveArtifactAccessRequest, SetMaxActiveLeasesRequest,
+    SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultPage, UnitResultsRequest,
+    UnitSummariesRequest, UnitSummaryPage, WORK_PROTOCOL_VERSION, WorkAction, WorkErrorCode,
+    WorkFailureReason, WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse,
+    WorkProtocolValueError, WorkProtocolVersion, WorkResult, WorkResultBody, WorkUnitEvent,
+    WorkUnitFailure, WorkUnitInspection, WorkUnitSummary, WorkUnitSummaryStatus, WorkerLogChunk,
+    WorkerLogLine, WorkerLogPage, WorkerLogsRequest, WorkerSummariesRequest,
 };
 pub use provider::{
     EnsureWorkerRequest, EnsureWorkerResponse, InspectWorkerRequest, InspectWorkerResponse,

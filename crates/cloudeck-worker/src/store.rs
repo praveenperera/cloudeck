@@ -13,10 +13,11 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudeck_core::{
-    BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
-    MaximumActiveLeases, MutationId, QueueClaimMode, QueueRequest, QueueState, RequestDigest,
-    WorkFailureCategory, WorkPayloadDigest, WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId, WorkerLogStream, WorkerTelemetrySample,
+    ArtifactAccessSpec, BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId,
+    ManagedReusePolicy, MaximumActiveLeases, MutationId, QueueClaimMode, QueueProtocol,
+    QueueRequest, QueueState, RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId,
+    WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId, WorkerLogStream,
+    WorkerTelemetrySample,
 };
 use thiserror::Error;
 
@@ -38,6 +39,8 @@ pub struct QueueRow {
     pub request_digest: RequestDigest,
     /// Immutable queue policy
     pub request: QueueRequest,
+    /// Durable protocol and artifact-access contract selected for this queue
+    pub protocol: QueueProtocol,
     /// Current operator-controlled queue settings
     pub controls: QueueControlRow,
     /// Current aggregate lifecycle
@@ -86,6 +89,8 @@ pub struct UnitRow {
     pub payload: String,
     /// Digest of the canonical payload bytes
     pub payload_digest: WorkPayloadDigest,
+    /// Ordered artifact declarations available to this unit
+    pub artifact_access_specs: Vec<ArtifactAccessSpec>,
     /// Declared progress total, when the queue defines progress semantics
     pub progress_total: Option<NonZeroU64>,
     /// Current durable lifecycle
@@ -299,6 +304,8 @@ pub enum MutationOperation {
     SetMaxActiveLeases,
     /// Operator claim-mode update
     SetQueueClaimMode,
+    /// Lease-scoped artifact access resolution
+    ResolveArtifactAccess,
 }
 
 impl MutationOperation {
@@ -313,6 +320,7 @@ impl MutationOperation {
             Self::Requeue => "requeue",
             Self::SetMaxActiveLeases => "set_max_active_leases",
             Self::SetQueueClaimMode => "set_queue_claim_mode",
+            Self::ResolveArtifactAccess => "resolve_artifact_access",
         }
     }
 
@@ -326,6 +334,7 @@ impl MutationOperation {
             "requeue" => Ok(Self::Requeue),
             "set_max_active_leases" => Ok(Self::SetMaxActiveLeases),
             "set_queue_claim_mode" => Ok(Self::SetQueueClaimMode),
+            "resolve_artifact_access" => Ok(Self::ResolveArtifactAccess),
             _ => Err(StoreError::Corrupt("unknown mutation operation")),
         }
     }

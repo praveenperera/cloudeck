@@ -2,19 +2,20 @@
 
 use std::num::NonZeroU64;
 
+use cloudeck_core::protocol::SetQueueClaimModeRequest;
 use cloudeck_core::{
     ActiveLeaseIdentity, BootstrapClaims, BootstrapId, CancelQueueRequest, CancellationSupport,
     ClaimWorkRequest, CompleteLeaseRequest, FailLeaseRequest, HeartbeatRequest, LaunchId,
     LeaseDurationSeconds, MAX_LOG_CHUNKS_PER_PUSH, MAX_WORKER_LOG_LINES, ManagedPoolId,
     MaximumActiveLeases, MutationId, PayloadCapacity, PayloadSchemaId, PayloadSizeLimit,
     ProfileDigest, ProgressUnitLabel, ProtocolVersions, PublishWorkerObservationRequest,
-    QueueClaimMode, QueueRequest, QueueState, RegisterWorkerRequest, RenewLeaseRequest,
-    RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy, ResultSizeLimit,
-    ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions, SetMaxActiveLeasesRequest,
-    SetQueueClaimModeRequest, Sha256Digest, UnitInspectionRequest, UnitResultsRequest,
+    QueueClaimMode, QueueProtocol, QueueRequest, QueueState, RegisterWorkerRequest,
+    RenewLeaseRequest, RequeueWorkUnitsRequest, RequiredCapability, ResultCapacity, ResultPolicy,
+    ResultSizeLimit, ResumeSupport, RetryPolicy, SchemaVersion, SchemaVersions,
+    SetMaxActiveLeasesRequest, Sha256Digest, UnitInspectionRequest, UnitResultsRequest,
     UnitSummariesRequest, WorkAction, WorkAssignment, WorkErrorCode, WorkFailureCategory,
-    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkQueueId,
-    WorkRate, WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState,
+    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolVersion,
+    WorkQueueId, WorkRate, WorkResult, WorkResultBody, WorkUnitId, WorkUnitSpec, WorkUnitState,
     WorkUnitSummaryStatus, WorkerCredential, WorkerId, WorkerLogChunk, WorkerLogStream,
     WorkerLogsRequest, WorkerState, WorkerTelemetrySample, WorkloadCapabilities, WorkloadFamily,
     WorkloadRevision, capability_digest,
@@ -27,13 +28,15 @@ use super::{
     init::{QueueInitialization, QueueReservation},
 };
 use crate::store::{
-    LeaseStatus, QueueStore, QueueWorkerSource, WorkerLogRow, test_support::MemoryQueueStore,
+    LeaseStatus, QueueControlRow, QueueStore, QueueWorkerSource, UnitRow, WorkerLogRow,
+    test_support::MemoryQueueStore,
 };
 use crate::{
     authority::{QueueAuthority, requires_operator},
     store::QueueRow,
 };
 
+mod artifact;
 mod capability;
 mod claim;
 mod init;
@@ -96,7 +99,7 @@ fn units_without_progress(count: usize) -> Vec<WorkUnitSpec> {
 
 fn capabilities() -> WorkloadCapabilities {
     WorkloadCapabilities {
-        protocol_versions: ProtocolVersions::new(vec![2]).unwrap(),
+        protocol_versions: ProtocolVersions::new(vec![3]).unwrap(),
         workload_family: WorkloadFamily::new("test").unwrap(),
         request_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
         result_schemas: SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap(),
@@ -113,7 +116,7 @@ fn required_capability() -> RequiredCapability {
     let capabilities = capabilities();
     RequiredCapability {
         capability_digest: capability_digest(&capabilities),
-        identity: capabilities.negotiate(2).unwrap(),
+        identity: capabilities.negotiate(3).unwrap(),
     }
 }
 
@@ -134,7 +137,70 @@ fn queue_request(units: &[WorkUnitSpec]) -> QueueRequest {
         deadline_unix_seconds: NOW + 3_600,
         max_active_leases: MaximumActiveLeases::new(8).unwrap(),
         required_capability: None,
+        protocol: QueueProtocol::v3_disabled(),
     }
+}
+
+fn legacy_request(units: &[WorkUnitSpec]) -> QueueRequest {
+    let mut request = queue_request(units);
+    request.protocol = QueueProtocol::legacy_v2();
+    request.manifest_digest = QueueRequest::manifest_digest(units).unwrap();
+    request
+}
+
+/// Seeds the rows a pre-v3 queue has after migration fallback decoding
+fn seed_legacy_queue(
+    store: &mut MemoryQueueStore,
+    request: &QueueRequest,
+    units: &[WorkUnitSpec],
+    worker_source: &QueueWorkerSource,
+) {
+    store
+        .put_queue(&QueueRow {
+            queue_id: request.queue_id.clone(),
+            request_digest: request.request_digest().unwrap(),
+            request: request.clone(),
+            protocol: QueueProtocol::legacy_v2(),
+            controls: QueueControlRow {
+                max_active_leases: request.max_active_leases,
+                claim_mode: QueueClaimMode::Open,
+            },
+            state: QueueState::Active,
+            worker_source: worker_source.clone(),
+            created_at: NOW,
+            updated_at: NOW,
+        })
+        .unwrap();
+    for unit in units {
+        store
+            .put_unit(&UnitRow {
+                unit_id: unit.unit_id.clone(),
+                ordinal: unit.ordinal,
+                payload: serde_json::to_string(&unit.payload).unwrap(),
+                payload_digest: unit.payload_digest.clone(),
+                artifact_access_specs: Vec::new(),
+                progress_total: unit.progress_total,
+                state: WorkUnitState::Pending,
+                attempt_count: 0,
+                active_lease_id: None,
+                result_digest: None,
+                result: None,
+                failure_category: None,
+                failure_reason: None,
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .unwrap();
+    }
+}
+
+fn legacy_harness(unit_count: usize) -> Harness {
+    let units = units_without_progress(unit_count);
+    let request = legacy_request(&units);
+    let worker_source = QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash());
+    let mut store = MemoryQueueStore::new();
+    seed_legacy_queue(&mut store, &request, &units, &worker_source);
+    Harness { store, now: NOW }
 }
 
 /// Initializes a fresh store from one manifest and an adjusted request

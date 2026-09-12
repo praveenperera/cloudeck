@@ -29,7 +29,10 @@ pub(crate) fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
     }
 
     let mut result = [0_u8; N];
-    for (destination, digits) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    let (digit_pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    debug_assert!(remainder.is_empty());
+
+    for (destination, digits) in result.iter_mut().zip(digit_pairs) {
         *destination = (digit(digits[0])? << 4) | digit(digits[1])?;
     }
     Some(result)

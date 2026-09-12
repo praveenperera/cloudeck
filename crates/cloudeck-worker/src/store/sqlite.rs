@@ -9,9 +9,10 @@
 use std::{cell::Cell, num::NonZeroU64};
 
 use cloudeck_core::{
-    BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId, ManagedReusePolicy,
-    MaximumActiveLeases, MutationId, QueueRequest, WorkUnitEvent, WorkUnitId, WorkUnitState,
-    WorkerCredentialHash, WorkerId, WorkerLogStream, WorkerTelemetrySample,
+    ArtifactAccessSpec, BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId,
+    ManagedReusePolicy, MaximumActiveLeases, MutationId, QueueProtocol, QueueRequest,
+    WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId, WorkerLogStream,
+    WorkerTelemetrySample,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
@@ -29,7 +30,7 @@ use crate::service::{
     parse_queue_state, parse_unit_state, queue_state_label, unit_state_label,
 };
 
-const UNIT_COLUMNS: &str = "unit_id, ordinal, payload, payload_digest, progress_total, state, \
+const UNIT_COLUMNS: &str = "unit_id, ordinal, payload, payload_digest, artifact_access_specs, progress_total, state, \
      attempt_count, active_lease_id, result_digest, result, failure_category, failure_reason, \
      created_at, updated_at";
 const UNIT_STATS_COLUMNS: &str = "state, attempt_count, progress_total, active_lease_id";
@@ -189,6 +190,23 @@ impl SqliteQueueStore {
             )?;
             self.record_migration(6)?;
         }
+        if !applied.contains(&7) {
+            let queue_columns = self.rows::<SchemaColumnDto>("PRAGMA table_info(queue)", None)?;
+            if !queue_columns.iter().any(|column| column.name == "protocol") {
+                self.execute("ALTER TABLE queue ADD COLUMN protocol TEXT", None)?;
+            }
+            let unit_columns = self.rows::<SchemaColumnDto>("PRAGMA table_info(units)", None)?;
+            if !unit_columns
+                .iter()
+                .any(|column| column.name == "artifact_access_specs")
+            {
+                self.execute(
+                    "ALTER TABLE units ADD COLUMN artifact_access_specs TEXT",
+                    None,
+                )?;
+            }
+            self.record_migration(7)?;
+        }
         Ok(())
     }
 
@@ -274,7 +292,7 @@ impl SqliteQueueStore {
 impl QueueStore for SqliteQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
         self.query_one::<QueueDto>(
-            "SELECT q.queue_id, q.request_digest, q.request, q.state, q.credential_hash, \
+            "SELECT q.queue_id, q.request_digest, q.request, q.protocol, q.state, q.credential_hash, \
              q.worker_source, q.managed_pool_id, \
              q.created_at, q.updated_at, c.max_active_leases, c.claim_mode \
              FROM queue AS q LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
@@ -302,13 +320,16 @@ impl QueueStore for SqliteQueueStore {
             ),
         };
         self.write(
-            "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, state, \
+            "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, protocol, state, \
              credential_hash, worker_source, managed_pool_id, created_at, updated_at) \
-             VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             Some(vec![
                 queue.queue_id.as_str().into(),
                 queue.request_digest.as_str().into(),
                 serde_json::to_string(&queue.request)
+                    .map_err(StoreError::backend)?
+                    .into(),
+                serde_json::to_string(&queue.protocol)
                     .map_err(StoreError::backend)?
                     .into(),
                 queue_state_label(queue.state).into(),
@@ -475,13 +496,16 @@ impl QueueStore for SqliteQueueStore {
         self.write(
             &format!(
                 "INSERT OR REPLACE INTO units ({UNIT_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             Some(vec![
                 unit.unit_id.as_str().into(),
                 integer(unit.ordinal)?,
                 unit.payload.clone().into(),
                 unit.payload_digest.as_str().into(),
+                serde_json::to_string(&unit.artifact_access_specs)
+                    .map_err(StoreError::backend)?
+                    .into(),
                 optional_count(unit.progress_total.map(NonZeroU64::get))?,
                 unit_state_label(unit.state).into(),
                 integer(unit.attempt_count)?,
@@ -996,6 +1020,7 @@ const SCHEMA: &[&str] = &[
         queue_id TEXT NOT NULL,
         request_digest TEXT NOT NULL,
         request TEXT NOT NULL,
+        protocol TEXT,
         state TEXT NOT NULL,
         credential_hash TEXT NOT NULL,
         worker_source TEXT NOT NULL DEFAULT 'external',
@@ -1008,6 +1033,7 @@ const SCHEMA: &[&str] = &[
         ordinal INTEGER NOT NULL UNIQUE,
         payload TEXT NOT NULL,
         payload_digest TEXT NOT NULL,
+        artifact_access_specs TEXT,
         progress_total INTEGER,
         state TEXT NOT NULL,
         attempt_count INTEGER NOT NULL,
@@ -1192,6 +1218,7 @@ struct QueueDto {
     queue_id: String,
     request_digest: String,
     request: String,
+    protocol: Option<String>,
     state: String,
     credential_hash: String,
     worker_source: Option<String>,
@@ -1206,6 +1233,18 @@ impl QueueDto {
     fn into_row(self) -> Result<QueueRow, StoreError> {
         let request: QueueRequest = serde_json::from_str(&self.request)
             .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?;
+        let protocol = self
+            .protocol
+            .as_deref()
+            .map(serde_json::from_str::<QueueProtocol>)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt("stored queue protocol is not valid"))?
+            .unwrap_or_else(QueueProtocol::legacy_v2);
+        if protocol != request.protocol {
+            return Err(StoreError::Corrupt(
+                "stored queue protocol does not match its request",
+            ));
+        }
         let max_active_leases =
             active_lease_limit(request.max_active_leases, self.max_active_leases)?;
 
@@ -1213,6 +1252,7 @@ impl QueueDto {
             queue_id: parse(&self.queue_id, "queue id")?,
             request_digest: parse(&self.request_digest, "queue request digest")?,
             request,
+            protocol,
             controls: QueueControlRow {
                 max_active_leases,
                 claim_mode: self
@@ -1323,6 +1363,7 @@ struct UnitDto {
     ordinal: u64,
     payload: String,
     payload_digest: String,
+    artifact_access_specs: Option<String>,
     progress_total: Option<u64>,
     state: String,
     attempt_count: u64,
@@ -1337,11 +1378,19 @@ struct UnitDto {
 
 impl UnitDto {
     fn into_row(self) -> Result<UnitRow, StoreError> {
+        let artifact_access_specs = self
+            .artifact_access_specs
+            .as_deref()
+            .map(serde_json::from_str::<Vec<ArtifactAccessSpec>>)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt("stored artifact access specs are not valid"))?
+            .unwrap_or_default();
         Ok(UnitRow {
             unit_id: parse(&self.unit_id, "unit id")?,
             ordinal: self.ordinal,
             payload: self.payload,
             payload_digest: parse(&self.payload_digest, "payload digest")?,
+            artifact_access_specs,
             progress_total: self.progress_total.and_then(NonZeroU64::new),
             state: parse_unit_state(&self.state)?,
             attempt_count: self.attempt_count,

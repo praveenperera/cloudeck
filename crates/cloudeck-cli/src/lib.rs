@@ -31,8 +31,8 @@ use cloudeck_core::{
     CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
     QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
     SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest,
-    UnitSummariesRequest, WORK_PROTOCOL_VERSION, WorkAction, WorkPayloadDigest,
-    WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkUnitId, WorkUnitSpec,
+    UnitSummariesRequest, WorkAction, WorkErrorCode, WorkPayloadDigest, WorkProtocolRequest,
+    WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult, WorkUnitId, WorkUnitSpec,
     WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId, WorkerSummariesRequest,
 };
 use directories::ProjectDirs;
@@ -1460,12 +1460,13 @@ fn collect_results(
     let mut cursor = None;
     let mut seen = BTreeSet::new();
     loop {
-        let response = client.work_raw_action(WorkAction::UnitResults(UnitResultsRequest {
-            queue_id: queue_id.clone(),
-            after_ordinal: cursor,
-            limit: 32,
-        }))?;
-        let page = raw_unit_result_page(&response)?;
+        let (response, version) =
+            client.work_raw_action(WorkAction::UnitResults(UnitResultsRequest {
+                queue_id: queue_id.clone(),
+                after_ordinal: cursor,
+                limit: 32,
+            }))?;
+        let page = raw_unit_result_page(&response, version)?;
         let page_queue = page.queue_id.parse::<WorkQueueId>().map_err(|_| {
             CliError::internal("unit result response has an invalid queue identity")
         })?;
@@ -1544,11 +1545,15 @@ struct RawResultPage {
     next_after_ordinal: Option<u64>,
 }
 
-fn raw_unit_result_page(body: &[u8]) -> Result<RawResultPage, CliError> {
+fn raw_unit_result_page(
+    body: &[u8],
+    expected_version: WorkProtocolVersion,
+) -> Result<RawResultPage, CliError> {
     let envelope: RawEnvelope = serde_json::from_slice(body).map_err(|error| {
         CliError::internal(format!("unit result response is invalid JSON: {error}"))
     })?;
-    if envelope.version != WORK_PROTOCOL_VERSION || envelope.result != "unit_results" {
+    check_work_response_version(envelope.version, expected_version)?;
+    if envelope.result != "unit_results" {
         return Err(CliError::internal(
             "unit result response has an unexpected result type",
         ));
@@ -1576,6 +1581,95 @@ struct RawEnvelope {
     version: u16,
     result: String,
     payload: Box<RawValue>,
+}
+
+enum WorkResponseInspection {
+    Other,
+    UnsupportedVersion,
+}
+
+fn inspect_work_response(
+    body: &[u8],
+    expected_version: WorkProtocolVersion,
+    successful: bool,
+) -> Result<WorkResponseInspection, CliError> {
+    let envelope = match serde_json::from_slice::<RawEnvelope>(body) {
+        Ok(envelope) => envelope,
+        Err(error) if successful => {
+            return Err(CliError::internal(format!(
+                "work response is not valid protocol JSON: {error}"
+            )));
+        }
+        Err(_) => return Ok(WorkResponseInspection::Other),
+    };
+    check_work_response_version(envelope.version, expected_version)?;
+    let typed = match serde_json::from_slice::<WorkProtocolResponse>(body) {
+        Ok(response) => response,
+        Err(error) if successful => {
+            return Err(CliError::internal(format!(
+                "work response does not match protocol version {expected_version}: {error}"
+            )));
+        }
+        Err(_) => return Ok(WorkResponseInspection::Other),
+    };
+    if matches!(
+        typed.result,
+        WorkResult::Error(error) if error.code == WorkErrorCode::UnsupportedVersion
+    ) {
+        Ok(WorkResponseInspection::UnsupportedVersion)
+    } else {
+        Ok(WorkResponseInspection::Other)
+    }
+}
+
+fn decode_work_response(
+    body: &[u8],
+    expected_version: WorkProtocolVersion,
+) -> Result<WorkProtocolResponse, CliError> {
+    let envelope: RawEnvelope = serde_json::from_slice(body).map_err(|error| {
+        CliError::internal(format!(
+            "work response does not match protocol version {expected_version}: {error}"
+        ))
+    })?;
+    check_work_response_version(envelope.version, expected_version)?;
+    serde_json::from_slice(body).map_err(|error| {
+        CliError::internal(format!(
+            "work response does not match protocol version {expected_version}: {error}"
+        ))
+    })
+}
+
+fn work_protocol_error(body: &[u8], expected_version: WorkProtocolVersion) -> CliError {
+    match decode_work_response(body, expected_version) {
+        Ok(WorkProtocolResponse {
+            result: WorkResult::Error(error),
+            ..
+        }) => classify_remote(
+            0,
+            error.code.as_str(),
+            &error.message,
+            error.retryable,
+            false,
+        ),
+        Ok(_) => CliError::internal("work response has an unexpected error result"),
+        Err(error) => error,
+    }
+}
+
+fn check_work_response_version(
+    actual: u16,
+    expected: WorkProtocolVersion,
+) -> Result<WorkProtocolVersion, CliError> {
+    if actual != expected.as_u16() {
+        return Err(CliError::internal(format!(
+            "work response protocol version {actual} does not match attempted version {expected}"
+        )));
+    }
+    WorkProtocolVersion::try_from(actual).map_err(|error| {
+        CliError::internal(format!(
+            "work response has an unsupported protocol version: {error}"
+        ))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1732,8 +1826,12 @@ fn list_catalog(client: &ApiClient) -> Result<Vec<String>, CliError> {
 }
 
 fn protocol_payload(response: &Value, expected: &str) -> Result<Value, CliError> {
-    let version = response.get("version").and_then(Value::as_u64);
-    if version != Some(u64::from(WORK_PROTOCOL_VERSION)) {
+    let version = response
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .and_then(|value| WorkProtocolVersion::try_from(value).ok());
+    if version.is_none() {
         return Err(CliError::internal(
             "protocol response has an unsupported version",
         ));
@@ -2153,6 +2251,11 @@ struct ApiClient {
     client: Client,
 }
 
+enum WorkResponse {
+    Body(Vec<u8>),
+    UnsupportedVersion(Vec<u8>),
+}
+
 impl ApiClient {
     fn new(profile: Profile) -> Result<Self, CliError> {
         let client = Client::builder()
@@ -2202,26 +2305,115 @@ impl ApiClient {
     }
 
     fn work_action(&self, action: WorkAction) -> Result<Value, CliError> {
-        let body = serde_json::to_value(WorkProtocolRequest::new(action))
-            .map_err(|error| CliError::internal(format!("cannot encode work request: {error}")))?;
-        let response = self.request(
-            self.client.post(self.endpoint("/v1/work")?).json(&body),
-            true,
-        )?;
-        let typed: WorkProtocolResponse = serde_json::from_slice(&response).map_err(|error| {
-            CliError::internal(format!("work response does not match protocol v2: {error}"))
-        })?;
+        let (response, version) = self.work_request(action)?;
+        let typed = decode_work_response(&response, version)?;
         serde_json::to_value(typed)
             .map_err(|error| CliError::internal(format!("cannot decode work response: {error}")))
     }
 
-    fn work_raw_action(&self, action: WorkAction) -> Result<Vec<u8>, CliError> {
-        let body = serde_json::to_value(WorkProtocolRequest::new(action))
-            .map_err(|error| CliError::internal(format!("cannot encode work request: {error}")))?;
-        self.request(
-            self.client.post(self.endpoint("/v1/work")?).json(&body),
-            true,
-        )
+    fn work_raw_action(
+        &self,
+        action: WorkAction,
+    ) -> Result<(Vec<u8>, WorkProtocolVersion), CliError> {
+        self.work_request(action)
+    }
+
+    fn work_request(&self, action: WorkAction) -> Result<(Vec<u8>, WorkProtocolVersion), CliError> {
+        let mut version = WorkProtocolVersion::V3;
+        loop {
+            let request =
+                WorkProtocolRequest::for_version(version, action.clone()).map_err(|error| {
+                    CliError::internal(format!(
+                        "cannot encode work request for protocol version {version}: {error}"
+                    ))
+                })?;
+            let body = serde_json::to_value(request).map_err(|error| {
+                CliError::internal(format!("cannot encode work request: {error}"))
+            })?;
+            match self.request_work_version(
+                self.client.post(self.endpoint("/v1/work")?).json(&body),
+                version,
+            )? {
+                WorkResponse::Body(response) => return Ok((response, version)),
+                WorkResponse::UnsupportedVersion(_) if version == WorkProtocolVersion::V3 => {
+                    version = WorkProtocolVersion::LegacyV2;
+                }
+                WorkResponse::UnsupportedVersion(response) => {
+                    return Err(work_protocol_error(&response, version));
+                }
+            }
+        }
+    }
+
+    fn request_work_version(
+        &self,
+        request: RequestBuilder,
+        expected_version: WorkProtocolVersion,
+    ) -> Result<WorkResponse, CliError> {
+        let mut last = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let request = request
+                .try_clone()
+                .ok_or_else(|| CliError::internal("HTTP request could not be cloned for retry"))?;
+            match request
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .header(CONTENT_TYPE, "application/json")
+                .send()
+            {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let bytes = response
+                        .bytes()
+                        .map_err(|error| {
+                            CliError::unavailable(format!(
+                                "API response could not be read: {error}"
+                            ))
+                        })?
+                        .to_vec();
+                    let successful = (200..300).contains(&status);
+                    let inspection = inspect_work_response(&bytes, expected_version, successful)?;
+                    if successful {
+                        return Ok(match inspection {
+                            WorkResponseInspection::Other => WorkResponse::Body(bytes),
+                            WorkResponseInspection::UnsupportedVersion => {
+                                WorkResponse::UnsupportedVersion(bytes)
+                            }
+                        });
+                    }
+                    let remote = remote_error(status, &bytes);
+                    let retryable =
+                        remote.retryable || status == 408 || status == 429 || status >= 500;
+                    let error = classify_remote(
+                        status,
+                        &remote.code,
+                        &remote.message,
+                        remote.retryable,
+                        status >= 500 || remote.retryable,
+                    );
+                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                        last = Some(error);
+                        thread::sleep(RETRY_DELAY.saturating_mul((attempt + 1) as u32));
+                        continue;
+                    }
+                    if matches!(inspection, WorkResponseInspection::UnsupportedVersion) {
+                        return Ok(WorkResponse::UnsupportedVersion(bytes));
+                    }
+                    return Err(error);
+                }
+                Err(error) => {
+                    let value = CliError::Unavailable {
+                        message: sanitize_text(&error.to_string(), &self.token),
+                    };
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        last = Some(value);
+                        thread::sleep(RETRY_DELAY.saturating_mul((attempt + 1) as u32));
+                        continue;
+                    }
+                    return Err(value);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| CliError::unavailable("API request failed")))
     }
 
     fn catalog_operation(&self, queue: &str, operation: Value) -> Result<Value, CliError> {
@@ -2682,6 +2874,7 @@ impl CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Read, net::TcpListener};
     use tempfile::tempdir;
 
     #[test]
@@ -2849,13 +3042,106 @@ mod tests {
 
     #[test]
     fn raw_result_export_preserves_json_bytes() {
-        let body = br#"{"version":2,"result":"unit_results","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","units":[{"unit_id":"u","ordinal":2,"result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result": { "x": 1 }}],"next_after_ordinal":null}}"#;
-        let page = raw_unit_result_page(body).expect("valid result page");
+        let body = br#"{"version":3,"result":"unit_results","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","units":[{"unit_id":"u","ordinal":2,"result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result": { "x": 1 }}],"next_after_ordinal":null}}"#;
+        let page = raw_unit_result_page(body, WorkProtocolVersion::V3).expect("valid result page");
         assert_eq!(page.queue_id, "01912345-6789-7abc-8def-0123456789ab");
         assert_eq!(
             page.results[0].bytes.as_deref(),
             Some(br#"{ "x": 1 }"#.as_slice())
         );
+    }
+
+    #[test]
+    fn raw_result_export_accepts_legacy_v2_and_preserves_json_bytes() {
+        let body = br#"{"version":2,"result":"unit_results","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","units":[{"unit_id":"u","ordinal":2,"result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result": { "x": 1 }}],"next_after_ordinal":null}}"#;
+        let page = raw_unit_result_page(body, WorkProtocolVersion::LegacyV2)
+            .expect("valid legacy result page");
+
+        assert_eq!(page.queue_id, "01912345-6789-7abc-8def-0123456789ab");
+        assert_eq!(
+            page.results[0].bytes.as_deref(),
+            Some(br#"{ "x": 1 }"#.as_slice())
+        );
+    }
+
+    #[test]
+    fn work_action_falls_back_to_v2_after_typed_unsupported_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let responses = [
+                (
+                    400,
+                    br#"{"version":3,"result":"error","payload":{"code":"unsupported_version","message":"queue uses protocol v2","retryable":false}}"#.as_slice(),
+                ),
+                (
+                    200,
+                    br#"{"version":2,"result":"queue_summary","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","state":"active","total_units":0,"pending_units":0,"leased_units":0,"completed_units":0,"failed_units":0,"cancelled_units":0,"reschedule_count":0,"attempt_count":0,"active_workers":0,"stale_workers":0,"aggregate_rate":null,"eta_seconds":null}}"#.as_slice(),
+                ),
+            ];
+            let mut versions = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("request");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let count = stream.read(&mut buffer).expect("request bytes");
+                    assert_ne!(count, 0, "request ended before its body");
+                    request.extend_from_slice(&buffer[..count]);
+                    let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then_some(value.trim())
+                        })
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .expect("content length");
+                    if request.len() >= header_end + 4 + length {
+                        let body_start = header_end + 4;
+                        let value: Value =
+                            serde_json::from_slice(&request[body_start..body_start + length])
+                                .expect("request JSON");
+                        versions.push(value["version"].as_u64().expect("request version"));
+                        break;
+                    }
+                }
+                let reason = if status == 200 { "OK" } else { "Bad Request" };
+                let headers = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(headers.as_bytes())
+                    .expect("response headers");
+                stream.write_all(body).expect("response body");
+            }
+            versions
+        });
+
+        let client = ApiClient::new(Profile {
+            name: "test".to_owned(),
+            api_base_url: Url::parse(&format!("http://{address}")).expect("base URL"),
+            token: "x".repeat(32),
+        })
+        .expect("API client");
+        let queue_id = "01912345-6789-7abc-8def-0123456789ab"
+            .parse()
+            .expect("queue id");
+        let response = client
+            .work_action(WorkAction::QueueSummary(
+                cloudeck_core::QueueSummaryRequest { queue_id },
+            ))
+            .expect("legacy response");
+
+        assert_eq!(response["version"], 2);
+        assert_eq!(server.join().expect("server result"), [3, 2]);
     }
 
     #[test]

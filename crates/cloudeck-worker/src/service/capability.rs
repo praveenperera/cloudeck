@@ -1,8 +1,8 @@
 //! Worker capability negotiation and durable admission
 
 use cloudeck_core::{
-    AcceptedCapability, ResultPolicy, WORK_PROTOCOL_VERSION, WorkAction, WorkHandshakeRequest,
-    WorkerCredentialHash, WorkerId, capability_digest,
+    AcceptedCapability, ResultPolicy, WorkAction, WorkHandshakeRequest, WorkerCredentialHash,
+    WorkerId, capability_digest,
 };
 
 use super::{QueueService, ServiceError, action_worker_id};
@@ -21,6 +21,12 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let queue = self.require_queue()?;
         if request.queue_id != queue.queue_id {
             return Err(ServiceError::QueueNotFound);
+        }
+        if request.version != queue.protocol.version {
+            return Err(ServiceError::ProtocolVersionMismatch {
+                expected: queue.protocol.version,
+                actual: request.version,
+            });
         }
 
         let accepted = match accept_capabilities(&queue, request) {
@@ -123,7 +129,9 @@ fn accept_capabilities(
             required.verify(&digest, &request.capabilities)?;
             required.identity.clone()
         }
-        None => request.capabilities.negotiate(WORK_PROTOCOL_VERSION)?,
+        None => request
+            .capabilities
+            .negotiate_version(queue.protocol.version)?,
     };
     let retained_result_bytes = match queue.request.result_policy {
         ResultPolicy::RetainJson { max_bytes } => max_bytes.get(),

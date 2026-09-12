@@ -1,10 +1,12 @@
 //! Capability handshake, credential admission, and its expiry
 
 use super::{
-    Harness, HeartbeatRequest, MemoryQueueStore, NOW, PayloadCapacity, QueueAuthority,
-    QueueService, QueueStore, RegisterWorkerRequest, ResultCapacity, ResultPolicy, ResultSizeLimit,
-    ResumeSupport, ServiceError, WorkAction, WorkHandshakeRequest, WorkerCredential, capabilities,
-    mutation, queue_id, required_capability, units, worker,
+    Harness, HeartbeatRequest, MemoryQueueStore, NOW, PayloadCapacity, ProtocolVersions,
+    QueueAuthority, QueueService, QueueStore, RegisterWorkerRequest, RenewLeaseRequest,
+    ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport, ServiceError, WorkAction,
+    WorkHandshakeRequest, WorkProtocolVersion, WorkResult, WorkerCredential, capabilities,
+    complete, lease_identity, legacy_harness, mutation, queue_id, required_capability, units,
+    worker,
 };
 
 #[test]
@@ -203,6 +205,73 @@ fn an_unbound_queue_negotiates_without_creating_admission() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn handshake_rejects_a_version_mismatch_against_the_durable_queue_contract() {
+    let mut harness = Harness::new(1);
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
+    let request = WorkHandshakeRequest::for_version(
+        WorkProtocolVersion::LegacyV2,
+        queue_id(),
+        worker("worker-a"),
+        capabilities(),
+    );
+
+    let rejected = harness.service().handshake(&request, credential_hash);
+
+    assert!(matches!(
+        rejected,
+        Err(ServiceError::ProtocolVersionMismatch {
+            expected: WorkProtocolVersion::V3,
+            actual: WorkProtocolVersion::LegacyV2,
+        })
+    ));
+}
+
+#[test]
+fn a_legacy_v2_queue_runs_handshake_register_claim_renew_and_complete() {
+    let mut harness = legacy_harness(1);
+    let mut v2_capabilities = capabilities();
+    v2_capabilities.protocol_versions = ProtocolVersions::new(vec![2]).unwrap();
+    let credential_hash = harness.queue().external_credential_hash().unwrap();
+    let accepted = harness
+        .service()
+        .handshake(
+            &WorkHandshakeRequest::for_version(
+                WorkProtocolVersion::LegacyV2,
+                queue_id(),
+                worker("worker-a"),
+                v2_capabilities,
+            ),
+            credential_hash,
+        )
+        .unwrap();
+    assert_eq!(accepted.protocol_version, 2);
+
+    harness
+        .execute(WorkAction::Register(RegisterWorkerRequest {
+            queue_id: queue_id(),
+            worker_id: worker("worker-a"),
+            mutation_id: mutation(1),
+        }))
+        .unwrap();
+    let assignment = harness.claim("worker-a", 2).unwrap();
+    assert!(assignment.artifact_access.is_disabled());
+
+    let renewed = harness
+        .at(NOW + 10)
+        .execute(WorkAction::Renew(RenewLeaseRequest {
+            lease: lease_identity(&assignment, "worker-a"),
+            mutation_id: mutation(3),
+            progress: None,
+        }));
+    assert!(matches!(renewed, Ok(WorkResult::Renewed(_))));
+
+    let completed = harness
+        .at(NOW + 11)
+        .execute(complete(&assignment, "worker-a", 4, "legacy-v2"));
+    assert!(matches!(completed, Ok(WorkResult::Completed(_))));
 }
 
 #[test]

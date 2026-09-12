@@ -14,10 +14,14 @@ use thiserror::Error;
 use uuid::{Uuid, Variant, Version};
 
 use crate::{
+    artifact::{
+        ArtifactAccessMode, ArtifactAccessSpec, ArtifactAccessState, ArtifactError,
+        ArtifactIssuerId,
+    },
     capability::{CapabilityDigest, RequiredCapability, WorkloadCapabilities},
     digest::Sha256Digest,
     hex,
-    protocol::WORK_PROTOCOL_VERSION,
+    protocol::WorkProtocolVersion,
     random::{self, RandomError},
 };
 
@@ -600,6 +604,100 @@ pub enum ResultPolicy {
     },
 }
 
+/// Durable protocol and artifact-access contract owned by one queue
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueProtocol {
+    /// Leased-work protocol selected when the queue was created
+    pub version: WorkProtocolVersion,
+    /// Queue-level artifact access policy
+    pub artifact_access: ArtifactAccessMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueProtocolWire {
+    version: WorkProtocolVersion,
+    artifact_access: ArtifactAccessMode,
+}
+
+impl<'de> Deserialize<'de> for QueueProtocol {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = QueueProtocolWire::deserialize(deserializer)?;
+        Self::new(wire.version, wire.artifact_access).map_err(de::Error::custom)
+    }
+}
+
+impl QueueProtocol {
+    /// Returns the legacy v2 queue contract with artifact access disabled
+    #[must_use]
+    pub const fn legacy_v2() -> Self {
+        Self {
+            version: WorkProtocolVersion::LegacyV2,
+            artifact_access: ArtifactAccessMode::Disabled,
+        }
+    }
+
+    /// Returns the v3 queue contract with artifact access disabled
+    #[must_use]
+    pub const fn v3_disabled() -> Self {
+        Self {
+            version: WorkProtocolVersion::V3,
+            artifact_access: ArtifactAccessMode::Disabled,
+        }
+    }
+
+    /// Returns the v3 queue contract with one configured artifact issuer
+    #[must_use]
+    pub const fn v3_issuer(issuer_id: ArtifactIssuerId) -> Self {
+        Self {
+            version: WorkProtocolVersion::V3,
+            artifact_access: ArtifactAccessMode::Issuer { issuer_id },
+        }
+    }
+
+    /// Constructs and validates a queue protocol contract
+    pub fn new(
+        version: WorkProtocolVersion,
+        artifact_access: ArtifactAccessMode,
+    ) -> Result<Self, WorkQueueValidationError> {
+        if version.is_legacy_v2() && !artifact_access.is_disabled() {
+            return Err(WorkQueueValidationError::ArtifactAccessRequiresV3);
+        }
+        Ok(Self {
+            version,
+            artifact_access,
+        })
+    }
+
+    /// Returns whether this is the legacy v2 contract
+    #[must_use]
+    pub const fn is_legacy_v2(&self) -> bool {
+        self.version.is_legacy_v2()
+    }
+
+    /// Returns whether this is the v3 contract
+    #[must_use]
+    pub const fn is_v3(&self) -> bool {
+        matches!(self.version, WorkProtocolVersion::V3)
+    }
+
+    /// Returns whether this contract authorizes artifact access
+    #[must_use]
+    pub const fn artifact_access_enabled(&self) -> bool {
+        !self.artifact_access.is_disabled()
+    }
+}
+
+impl Default for QueueProtocol {
+    fn default() -> Self {
+        Self::v3_disabled()
+    }
+}
+
 /// One immutable queue creation request
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -637,6 +735,12 @@ pub struct QueueRequest {
     /// JSON and from the digest that identifies it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capability: Option<RequiredCapability>,
+    /// Protocol and artifact-access contract selected for this queue
+    #[serde(
+        default = "QueueProtocol::legacy_v2",
+        skip_serializing_if = "QueueProtocol::is_legacy_v2"
+    )]
+    pub protocol: QueueProtocol,
 }
 
 /// Computes the canonical SHA-256 identity of a capability document
@@ -657,12 +761,17 @@ impl QueueRequest {
             return Err(WorkQueueValidationError::InvalidDeadline);
         }
         if let Some(required) = &self.required_capability
-            && required.identity.protocol_version != WORK_PROTOCOL_VERSION
+            && required.identity.protocol_version != self.protocol.version.as_u16()
         {
             return Err(WorkQueueValidationError::UnsupportedProtocolVersion {
-                expected: WORK_PROTOCOL_VERSION,
+                expected: self.protocol.version.as_u16(),
                 actual: required.identity.protocol_version,
             });
+        }
+        if self.protocol.version == WorkProtocolVersion::LegacyV2
+            && !self.protocol.artifact_access.is_disabled()
+        {
+            return Err(WorkQueueValidationError::ArtifactAccessRequiresV3);
         }
         Ok(())
     }
@@ -703,6 +812,7 @@ impl QueueRequest {
             if self.progress_unit.is_none() && unit.progress_total.is_some() {
                 return Err(WorkQueueValidationError::ProgressUnitNotDeclared);
             }
+            validate_unit_artifact_access(&self.protocol, self.deadline_unix_seconds, unit)?;
         }
 
         let actual = Self::manifest_digest(units)
@@ -724,6 +834,8 @@ impl QueueRequest {
             ordinal: u64,
             payload_digest: &'a WorkPayloadDigest,
             progress_total: Option<NonZeroU64>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            artifact_access_specs: &'a [ArtifactAccessSpec],
         }
 
         let entries: Vec<_> = units
@@ -733,10 +845,15 @@ impl QueueRequest {
                 ordinal: unit.ordinal,
                 payload_digest: &unit.payload_digest,
                 progress_total: unit.progress_total,
+                artifact_access_specs: &unit.artifact_access_specs,
             })
             .collect();
         Ok(WorkPayloadDigest::digest(serde_json::to_vec(&entries)?))
     }
+}
+
+fn slice_is_empty<T>(values: &&[T]) -> bool {
+    values.is_empty()
 }
 
 /// One immutable work-unit definition
@@ -753,6 +870,9 @@ pub struct WorkUnitSpec {
     pub payload_digest: WorkPayloadDigest,
     /// Optional total number of declared progress units
     pub progress_total: Option<NonZeroU64>,
+    /// Ordered exact artifact declarations available to this unit
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_access_specs: Vec<ArtifactAccessSpec>,
 }
 
 impl WorkUnitSpec {
@@ -770,7 +890,52 @@ impl WorkUnitSpec {
             payload,
             payload_digest,
             progress_total,
+            artifact_access_specs: Vec::new(),
         })
+    }
+
+    /// Constructs a unit with validated artifact access declarations
+    pub fn new_with_artifact_access(
+        unit_id: WorkUnitId,
+        ordinal: u64,
+        payload: Value,
+        progress_total: Option<NonZeroU64>,
+        artifact_access_specs: Vec<ArtifactAccessSpec>,
+    ) -> Result<Self, WorkQueueValidationError> {
+        validate_artifact_access_specs(&artifact_access_specs)?;
+        let payload_digest = Self::digest_payload(&payload)
+            .map_err(WorkQueueValidationError::PayloadSerialization)?;
+        Ok(Self {
+            unit_id,
+            ordinal,
+            payload,
+            payload_digest,
+            progress_total,
+            artifact_access_specs,
+        })
+    }
+
+    /// Constructs a unit builder for an explicit artifact-enabled unit
+    #[must_use]
+    pub fn builder(
+        unit_id: WorkUnitId,
+        ordinal: u64,
+        payload: Value,
+        progress_total: Option<NonZeroU64>,
+    ) -> WorkUnitSpecBuilder {
+        WorkUnitSpecBuilder {
+            unit_id,
+            ordinal,
+            payload,
+            progress_total,
+            artifact_access_specs: Vec::new(),
+        }
+    }
+
+    /// Returns the ordered artifact declarations
+    #[must_use]
+    pub fn artifact_access_specs(&self) -> &[ArtifactAccessSpec] {
+        &self.artifact_access_specs
     }
 
     /// Computes the digest of canonical compact JSON payload bytes
@@ -784,6 +949,36 @@ impl WorkUnitSpec {
         limit: PayloadSizeLimit,
     ) -> Result<(), WorkQueueValidationError> {
         validate_payload(&self.payload, &self.payload_digest, limit.get())
+    }
+}
+
+/// Builder for a work unit with optional artifact access declarations
+#[derive(Debug, Clone)]
+pub struct WorkUnitSpecBuilder {
+    unit_id: WorkUnitId,
+    ordinal: u64,
+    payload: Value,
+    progress_total: Option<NonZeroU64>,
+    artifact_access_specs: Vec<ArtifactAccessSpec>,
+}
+
+impl WorkUnitSpecBuilder {
+    /// Replaces the unit's ordered artifact declarations
+    #[must_use]
+    pub fn artifact_access_specs(mut self, specs: Vec<ArtifactAccessSpec>) -> Self {
+        self.artifact_access_specs = specs;
+        self
+    }
+
+    /// Builds and validates the work-unit definition
+    pub fn build(self) -> Result<WorkUnitSpec, WorkQueueValidationError> {
+        WorkUnitSpec::new_with_artifact_access(
+            self.unit_id,
+            self.ordinal,
+            self.payload,
+            self.progress_total,
+            self.artifact_access_specs,
+        )
     }
 }
 
@@ -993,9 +1188,18 @@ pub struct WorkAssignment {
     pub issued_at_unix_seconds: i64,
     /// Lease expiry time as Unix time in whole seconds
     pub expires_at_unix_seconds: i64,
+    /// Queue-authorized artifact access state for this assignment
+    #[serde(default, skip_serializing_if = "ArtifactAccessState::is_disabled")]
+    pub artifact_access: ArtifactAccessState,
 }
 
 impl WorkAssignment {
+    /// Returns the queue-authorized artifact access state
+    #[must_use]
+    pub const fn artifact_access_state(&self) -> &ArtifactAccessState {
+        &self.artifact_access
+    }
+
     /// Validates the lease window and canonical payload identity
     pub fn validate(&self) -> Result<(), WorkQueueValidationError> {
         if self.issued_at_unix_seconds <= 0
@@ -1009,8 +1213,55 @@ impl WorkAssignment {
             MAX_PAYLOAD_BYTES,
         )?;
         validate_payload(&self.payload, &self.payload_digest, MAX_PAYLOAD_BYTES)?;
+        self.artifact_access
+            .validate()
+            .map_err(WorkQueueValidationError::ArtifactAccess)?;
         Ok(())
     }
+}
+
+fn validate_artifact_access_specs(
+    specs: &[ArtifactAccessSpec],
+) -> Result<(), WorkQueueValidationError> {
+    if specs.len() > crate::MAX_ARTIFACT_ACCESS_SPECS {
+        return Err(WorkQueueValidationError::TooManyArtifactAccessSpecs {
+            maximum: crate::MAX_ARTIFACT_ACCESS_SPECS,
+            actual: specs.len(),
+        });
+    }
+    for (index, spec) in specs.iter().enumerate() {
+        if specs[..index].iter().any(|previous| {
+            previous.location() == spec.location() && previous.operation() == spec.operation()
+        }) {
+            return Err(WorkQueueValidationError::DuplicateArtifactAccessSpec);
+        }
+        if spec.not_after_unix_seconds() <= 0 {
+            return Err(WorkQueueValidationError::InvalidArtifactAccessExpiry);
+        }
+    }
+    Ok(())
+}
+
+fn validate_unit_artifact_access(
+    protocol: &QueueProtocol,
+    deadline_unix_seconds: i64,
+    unit: &WorkUnitSpec,
+) -> Result<(), WorkQueueValidationError> {
+    validate_artifact_access_specs(&unit.artifact_access_specs)?;
+    if unit.artifact_access_specs.is_empty() {
+        return Ok(());
+    }
+    if protocol.version.is_legacy_v2() || protocol.artifact_access.is_disabled() {
+        return Err(WorkQueueValidationError::ArtifactAccessDisabled);
+    }
+    if unit
+        .artifact_access_specs
+        .iter()
+        .any(|spec| spec.not_after_unix_seconds() > deadline_unix_seconds)
+    {
+        return Err(WorkQueueValidationError::ArtifactAccessAfterQueueDeadline);
+    }
+    Ok(())
 }
 
 fn validate_payload(
@@ -1311,6 +1562,32 @@ pub enum WorkQueueValidationError {
     /// A payload cannot be serialized to canonical JSON
     #[error("failed to serialize work manifest: {0}")]
     ManifestSerialization(#[source] serde_json::Error),
+    /// A queue protocol attempts to enable artifact access under v2
+    #[error("artifact access requires queue protocol version 3")]
+    ArtifactAccessRequiresV3,
+    /// A unit declares artifact access for a queue that has it disabled
+    #[error("work unit declares artifact access but the queue does not authorize it")]
+    ArtifactAccessDisabled,
+    /// A unit repeats one artifact location and operation pair
+    #[error("work unit declares a duplicate artifact location and operation")]
+    DuplicateArtifactAccessSpec,
+    /// A unit declares more artifact access specifications than the compiled bound
+    #[error("work unit declares {actual} artifact access specifications; maximum is {maximum}")]
+    TooManyArtifactAccessSpecs {
+        /// Maximum specifications in one unit
+        maximum: usize,
+        /// Supplied specification count
+        actual: usize,
+    },
+    /// A unit declaration has no positive absolute expiry
+    #[error("artifact access expiry must be a positive Unix timestamp")]
+    InvalidArtifactAccessExpiry,
+    /// An artifact declaration outlives its queue
+    #[error("artifact access expiry must not exceed the queue deadline")]
+    ArtifactAccessAfterQueueDeadline,
+    /// An artifact access state is malformed
+    #[error("invalid artifact access state: {0}")]
+    ArtifactAccess(#[source] ArtifactError),
     /// A payload cannot be serialized to canonical JSON
     #[error("failed to serialize work payload: {0}")]
     PayloadSerialization(#[source] serde_json::Error),
@@ -1477,16 +1754,19 @@ use string_value_impls;
 mod tests {
     use std::num::{NonZeroU16, NonZeroU64};
 
+    use serde::Serialize;
     use serde_json::json;
     use uuid::{Uuid, Variant, Version};
 
     use super::{
-        LeaseId, MutationId, PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueRequest,
-        ResultPolicy, RetryPolicy, WorkAssignment, WorkPayloadDigest, WorkProgress, WorkQueueId,
-        WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec, WorkerId, WorkerSummary,
-        WorkerTelemetrySample, WorkloadRevision, capability_digest,
+        LeaseId, MutationId, PayloadSchemaId, PayloadSizeLimit, ProgressUnitLabel, QueueProtocol,
+        QueueRequest, ResultPolicy, RetryPolicy, WorkAssignment, WorkPayloadDigest, WorkProgress,
+        WorkQueueId, WorkQueueValidationError, WorkRate, WorkUnitId, WorkUnitSpec, WorkerId,
+        WorkerSummary, WorkerTelemetrySample, WorkloadRevision, capability_digest,
     };
     use crate::{
+        ArtifactAccessOperation, ArtifactAccessSpec, ArtifactAccessState, ArtifactIssuerId,
+        ArtifactLocation,
         capability::{
             CancellationSupport, ProtocolVersions, RequiredCapability, ResumeSupport,
             SchemaVersion, SchemaVersions, WorkloadCapabilities, WorkloadFamily,
@@ -1562,6 +1842,7 @@ mod tests {
             deadline_unix_seconds: 2_000_000_000,
             max_active_leases: MaximumActiveLeases::new(8).unwrap(),
             required_capability: None,
+            protocol: QueueProtocol::legacy_v2(),
         }
     }
 
@@ -1642,6 +1923,164 @@ mod tests {
             changed.validate_units(&units),
             Err(WorkQueueValidationError::PayloadDigestMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn legacy_manifest_bytes_and_request_bytes_omit_new_fields() {
+        let units = units();
+        let request = queue_request(&units);
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert!(!encoded.contains("protocol"));
+        assert!(
+            !serde_json::to_string(&units[0])
+                .unwrap()
+                .contains("artifact_access_specs")
+        );
+
+        #[derive(Serialize)]
+        struct LegacyEntry<'a> {
+            unit_id: &'a WorkUnitId,
+            ordinal: u64,
+            payload_digest: &'a WorkPayloadDigest,
+            progress_total: Option<NonZeroU64>,
+        }
+        let legacy_entries: Vec<_> = units
+            .iter()
+            .map(|unit| LegacyEntry {
+                unit_id: &unit.unit_id,
+                ordinal: unit.ordinal,
+                payload_digest: &unit.payload_digest,
+                progress_total: unit.progress_total,
+            })
+            .collect();
+        assert_eq!(
+            QueueRequest::manifest_digest(&units).unwrap(),
+            WorkPayloadDigest::digest(serde_json::to_vec(&legacy_entries).unwrap())
+        );
+    }
+
+    #[test]
+    fn v3_artifact_access_is_digest_bound_and_deadline_checked() {
+        let location = ArtifactLocation::new("s3://bucket/model.bin").unwrap();
+        let spec = ArtifactAccessSpec::new(location, ArtifactAccessOperation::Read, 1_900_000_000)
+            .unwrap();
+        let unit = WorkUnitSpec::new_with_artifact_access(
+            WorkUnitId::new("artifact").unwrap(),
+            0,
+            json!({"model": "candidate"}),
+            None,
+            vec![spec.clone()],
+        )
+        .unwrap();
+        let issuer = ArtifactIssuerId::new("validation-artifacts").unwrap();
+        let mut request = queue_request(std::slice::from_ref(&unit));
+        request.protocol = QueueProtocol::v3_issuer(issuer);
+        request.manifest_digest =
+            QueueRequest::manifest_digest(std::slice::from_ref(&unit)).unwrap();
+        assert!(request.validate_units(std::slice::from_ref(&unit)).is_ok());
+
+        let mut changed = unit.clone();
+        changed.artifact_access_specs[0] = ArtifactAccessSpec::new(
+            changed.artifact_access_specs[0].location().clone(),
+            changed.artifact_access_specs[0].operation(),
+            1_900_000_001,
+        )
+        .unwrap();
+        assert_ne!(
+            QueueRequest::manifest_digest(&[unit]).unwrap(),
+            QueueRequest::manifest_digest(&[changed]).unwrap()
+        );
+
+        let late = ArtifactAccessSpec::new(
+            ArtifactLocation::new("s3://bucket/late.bin").unwrap(),
+            ArtifactAccessOperation::Read,
+            request.deadline_unix_seconds + 1,
+        )
+        .unwrap();
+        let late_unit = WorkUnitSpec::new_with_artifact_access(
+            WorkUnitId::new("late").unwrap(),
+            0,
+            json!({"model": "late"}),
+            None,
+            vec![late],
+        )
+        .unwrap();
+        let mut late_request = request;
+        late_request.manifest_digest =
+            QueueRequest::manifest_digest(std::slice::from_ref(&late_unit)).unwrap();
+        assert!(matches!(
+            late_request.validate_units(&[late_unit]),
+            Err(WorkQueueValidationError::ArtifactAccessAfterQueueDeadline)
+        ));
+    }
+
+    #[test]
+    fn v2_and_disabled_v3_reject_artifact_declarations() {
+        let spec = ArtifactAccessSpec::new(
+            ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+            ArtifactAccessOperation::Read,
+            1_900_000_000,
+        )
+        .unwrap();
+        let unit = WorkUnitSpec::new_with_artifact_access(
+            WorkUnitId::new("artifact").unwrap(),
+            0,
+            json!({"model": "candidate"}),
+            None,
+            vec![spec],
+        )
+        .unwrap();
+        let mut legacy = queue_request(std::slice::from_ref(&unit));
+        legacy.manifest_digest =
+            QueueRequest::manifest_digest(std::slice::from_ref(&unit)).unwrap();
+        assert!(matches!(
+            legacy.validate_units(std::slice::from_ref(&unit)),
+            Err(WorkQueueValidationError::ArtifactAccessDisabled)
+        ));
+
+        let mut disabled = legacy;
+        disabled.protocol = QueueProtocol::v3_disabled();
+        assert!(matches!(
+            disabled.validate_units(&[unit]),
+            Err(WorkQueueValidationError::ArtifactAccessDisabled)
+        ));
+    }
+
+    #[test]
+    fn artifact_access_identity_rejects_expiry_only_duplicates() {
+        let specs = vec![
+            ArtifactAccessSpec::new(
+                ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+                ArtifactAccessOperation::Read,
+                1_900_000_000,
+            )
+            .unwrap(),
+            ArtifactAccessSpec::new(
+                ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+                ArtifactAccessOperation::Read,
+                1_900_000_001,
+            )
+            .unwrap(),
+        ];
+        assert!(matches!(
+            WorkUnitSpec::new_with_artifact_access(
+                WorkUnitId::new("duplicate").unwrap(),
+                0,
+                json!({"model": "candidate"}),
+                None,
+                specs,
+            ),
+            Err(WorkQueueValidationError::DuplicateArtifactAccessSpec)
+        ));
+    }
+
+    #[test]
+    fn issuer_queue_policy_allows_units_without_artifact_specs() {
+        let units = units();
+        let mut request = queue_request(&units);
+        request.protocol =
+            QueueProtocol::v3_issuer(ArtifactIssuerId::new("validation-artifacts").unwrap());
+        assert!(request.validate_units(&units).is_ok());
     }
 
     #[test]
@@ -1802,6 +2241,7 @@ mod tests {
             attempt: NonZeroU16::new(1).unwrap(),
             issued_at_unix_seconds: 100,
             expires_at_unix_seconds: 160,
+            artifact_access: ArtifactAccessState::disabled(),
         };
         assert!(assignment.validate().is_ok());
 

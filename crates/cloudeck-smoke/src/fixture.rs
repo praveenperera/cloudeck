@@ -8,9 +8,9 @@
 use cloudeck_core::{
     CancellationSupport, ExternalQueueInitializationRequest, LeaseDurationSeconds,
     MaximumActiveLeases, PayloadCapacity, PayloadSchemaId, PayloadSizeLimit, ProtocolVersions,
-    QueueRequest, ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport, RetryPolicy,
-    SchemaVersion, SchemaVersions, WorkQueueId, WorkUnitId, WorkUnitSpec, WorkloadCapabilities,
-    WorkloadFamily, WorkloadRevision,
+    QueueProtocol, QueueRequest, ResultCapacity, ResultPolicy, ResultSizeLimit, ResumeSupport,
+    RetryPolicy, SchemaVersion, SchemaVersions, WorkQueueId, WorkUnitId, WorkUnitSpec,
+    WorkloadCapabilities, WorkloadFamily, WorkloadRevision,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -63,6 +63,7 @@ pub fn queue_request(
     let workload_payload = json!({"campaign": "cloudeck-smoke"});
     Ok(QueueRequest {
         queue_id,
+        protocol: QueueProtocol::v3_disabled(),
         workload_revision: WorkloadRevision::digest(b"cloudeck-smoke"),
         manifest_digest: QueueRequest::manifest_digest(units).map_err(SmokeError::Encode)?,
         payload_schema: PayloadSchemaId::new("cloudeck.smoke.v1").map_err(invalid)?,
@@ -102,7 +103,7 @@ pub fn capabilities() -> Result<WorkloadCapabilities, SmokeError> {
     let schemas =
         SchemaVersions::new(vec![SchemaVersion::new(1).map_err(invalid)?]).map_err(invalid)?;
     Ok(WorkloadCapabilities {
-        protocol_versions: ProtocolVersions::new(vec![2]).map_err(invalid)?,
+        protocol_versions: ProtocolVersions::new(vec![3]).map_err(invalid)?,
         workload_family: WorkloadFamily::new("cloudeck-smoke").map_err(invalid)?,
         request_schemas: schemas.clone(),
         result_schemas: schemas.clone(),

@@ -2,7 +2,8 @@
 
 use cloudeck_core::{
     BootstrapClaims, LaunchId, ManagedPoolId, ManagedReusePolicy, QueueRequest, QueueState,
-    WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerCredentialHash, WorkerId,
+    WorkProtocolVersion, WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerCredentialHash,
+    WorkerId,
 };
 
 use super::{MAX_SAFE_COUNT, QueueService, ServiceError};
@@ -73,6 +74,12 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return Ok(QueueReservation::Existing);
         }
 
+        if request.protocol.version != WorkProtocolVersion::V3 {
+            return Err(ServiceError::InvalidRequest(
+                "new queues require work protocol version 3",
+            ));
+        }
+
         request
             .validate_units(units)
             .map_err(|_| ServiceError::InvalidRequest("queue manifest is not valid"))?;
@@ -99,6 +106,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             queue_id: request.queue_id.clone(),
             request_digest,
             request: request.clone(),
+            protocol: request.protocol.clone(),
             controls: QueueControlRow {
                 max_active_leases: request.max_active_leases,
                 claim_mode: cloudeck_core::QueueClaimMode::Open,
@@ -114,6 +122,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 ordinal: unit.ordinal,
                 payload: serde_json::to_string(&unit.payload)?,
                 payload_digest: unit.payload_digest.clone(),
+                artifact_access_specs: unit.artifact_access_specs.clone(),
                 progress_total: unit.progress_total,
                 state: WorkUnitState::Pending,
                 attempt_count: 0,

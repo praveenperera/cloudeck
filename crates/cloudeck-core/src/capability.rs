@@ -35,8 +35,8 @@
 //! claims work
 //!
 //! Assignments and completions do not repeat that identity, so the transport
-//! stays at protocol version 2. Adding schema identity to each work assignment
-//! requires a new protocol version
+//! stays at its negotiated protocol version. Adding schema identity to each
+//! work assignment requires a new protocol version
 
 use std::{fmt, num::NonZeroU32, str::FromStr};
 
@@ -46,7 +46,9 @@ use thiserror::Error;
 use crate::{
     digest::Sha256Digest,
     domain::{MAX_PAYLOAD_BYTES, MAX_RESULT_BYTES, WorkQueueId, WorkerId},
-    protocol::{WORK_PROTOCOL_VERSION, WorkErrorCode, WorkProtocolError},
+    protocol::{
+        CURRENT_WORK_PROTOCOL_VERSION, WorkErrorCode, WorkProtocolError, WorkProtocolVersion,
+    },
 };
 
 /// The maximum UTF-8 bytes in a capability label
@@ -435,6 +437,14 @@ impl WorkloadCapabilities {
         })
     }
 
+    /// Selects the highest workload identity for a typed transport version
+    pub fn negotiate_version(
+        &self,
+        protocol_version: WorkProtocolVersion,
+    ) -> Result<WorkloadIdentity, CapabilityError> {
+        self.negotiate(protocol_version.as_u16())
+    }
+
     /// Validates that the image accepts payloads and results of a queue's size
     pub fn accepts_sizes(
         &self,
@@ -474,6 +484,15 @@ pub struct WorkloadIdentity {
 }
 
 impl WorkloadIdentity {
+    /// Returns the typed transport protocol version
+    pub fn protocol(&self) -> Result<WorkProtocolVersion, CapabilityError> {
+        WorkProtocolVersion::try_from(self.protocol_version).map_err(|_| {
+            CapabilityError::UnsupportedProtocolVersion {
+                required: self.protocol_version,
+            }
+        })
+    }
+
     /// Validates that a capability document supports this exact identity
     pub fn accept(&self, capabilities: &WorkloadCapabilities) -> Result<(), CapabilityError> {
         if !capabilities
@@ -619,7 +638,7 @@ impl AcceptedCapability {
 #[serde(deny_unknown_fields)]
 pub struct WorkHandshakeRequest {
     /// Worker transport protocol major version
-    pub version: u16,
+    pub version: WorkProtocolVersion,
     /// Queue protected by the HTTP credential
     pub queue_id: WorkQueueId,
     /// Stable worker identity
@@ -637,7 +656,23 @@ impl WorkHandshakeRequest {
         capabilities: WorkloadCapabilities,
     ) -> Self {
         Self {
-            version: WORK_PROTOCOL_VERSION,
+            version: CURRENT_WORK_PROTOCOL_VERSION,
+            queue_id,
+            worker_id,
+            capabilities,
+        }
+    }
+
+    /// Constructs a handshake for an explicit protocol version
+    #[must_use]
+    pub const fn for_version(
+        version: WorkProtocolVersion,
+        queue_id: WorkQueueId,
+        worker_id: WorkerId,
+        capabilities: WorkloadCapabilities,
+    ) -> Self {
+        Self {
+            version,
             queue_id,
             worker_id,
             capabilities,
@@ -650,7 +685,7 @@ impl WorkHandshakeRequest {
 #[serde(deny_unknown_fields)]
 pub struct WorkHandshakeResponse {
     /// Worker transport protocol major version
-    pub version: u16,
+    pub version: WorkProtocolVersion,
     /// Accepted identity or structured rejection
     #[serde(flatten)]
     pub result: WorkHandshakeResult,
@@ -661,9 +696,15 @@ impl WorkHandshakeResponse {
     #[must_use]
     pub const fn new(result: WorkHandshakeResult) -> Self {
         Self {
-            version: WORK_PROTOCOL_VERSION,
+            version: CURRENT_WORK_PROTOCOL_VERSION,
             result,
         }
+    }
+
+    /// Constructs a handshake response for an explicit protocol version
+    #[must_use]
+    pub const fn for_version(version: WorkProtocolVersion, result: WorkHandshakeResult) -> Self {
+        Self { version, result }
     }
 }
 

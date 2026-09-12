@@ -25,6 +25,12 @@ pub const MAX_ARTIFACT_LOCATION_BYTES: usize = 2048;
 ///
 /// The ceiling rejects nonsensical lengths while it permits large artifacts
 pub const MAX_ARTIFACT_BYTES: u64 = 1 << 40;
+/// The maximum UTF-8 bytes in an artifact issuer identity
+pub const MAX_ARTIFACT_ISSUER_ID_BYTES: usize = 128;
+/// The maximum number of access specifications in one unit declaration
+pub const MAX_ARTIFACT_ACCESS_SPECS: usize = 256;
+/// The maximum UTF-8 bytes in a short-lived artifact access URL
+pub const MAX_ARTIFACT_ACCESS_URL_BYTES: usize = 4096;
 
 /// A bounded IANA-style media type describing an artifact's byte content
 ///
@@ -84,6 +90,362 @@ impl ArtifactLocation {
 }
 
 artifact_string_impls!(ArtifactLocation, |value: &str| ArtifactLocation::new(value));
+
+/// A bounded administrator-configured identity for an artifact issuer
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArtifactIssuerId(String);
+
+impl ArtifactIssuerId {
+    /// Validates an artifact issuer identity
+    pub fn new(value: impl Into<String>) -> Result<Self, ArtifactError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > MAX_ARTIFACT_ISSUER_ID_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(ArtifactError::InvalidIssuerId);
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the issuer identity
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+artifact_string_impls!(ArtifactIssuerId, |value: &str| ArtifactIssuerId::new(value));
+
+/// The closed set of artifact operations authorized by a queue
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactAccessOperation {
+    /// Read the exact immutable object named by an access specification
+    Read,
+}
+
+/// One exact lease-scoped artifact access declaration
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAccessSpec {
+    /// Exact opaque object location authorized by the queue
+    location: ArtifactLocation,
+    /// Operation authorized for this location
+    operation: ArtifactAccessOperation,
+    /// Absolute Unix time after which the declaration is invalid
+    not_after_unix_seconds: i64,
+}
+
+/// A nonempty validated ordered set of artifact access declarations
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ArtifactAccessSpecs(Vec<ArtifactAccessSpec>);
+
+impl<'de> Deserialize<'de> for ArtifactAccessSpecs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::new(Vec::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
+
+impl ArtifactAccessSpecs {
+    /// Constructs a nonempty validated ordered set of declarations
+    pub fn new(specs: Vec<ArtifactAccessSpec>) -> Result<Self, ArtifactError> {
+        validate_access_specs(&specs)?;
+        Ok(Self(specs))
+    }
+
+    /// Returns the declarations in their stable order
+    #[must_use]
+    pub fn as_slice(&self) -> &[ArtifactAccessSpec] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<ArtifactAccessSpec>> for ArtifactAccessSpecs {
+    type Error = ArtifactError;
+
+    fn try_from(specs: Vec<ArtifactAccessSpec>) -> Result<Self, Self::Error> {
+        Self::new(specs)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactAccessSpecWire {
+    location: ArtifactLocation,
+    operation: ArtifactAccessOperation,
+    not_after_unix_seconds: i64,
+}
+
+impl<'de> Deserialize<'de> for ArtifactAccessSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ArtifactAccessSpecWire::deserialize(deserializer)?;
+        Self::new(wire.location, wire.operation, wire.not_after_unix_seconds)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl ArtifactAccessSpec {
+    /// Constructs an artifact access declaration with an absolute expiry
+    pub fn new(
+        location: ArtifactLocation,
+        operation: ArtifactAccessOperation,
+        not_after_unix_seconds: i64,
+    ) -> Result<Self, ArtifactError> {
+        if not_after_unix_seconds <= 0 {
+            return Err(ArtifactError::InvalidAccessExpiry);
+        }
+        Ok(Self {
+            location,
+            operation,
+            not_after_unix_seconds,
+        })
+    }
+
+    /// Returns the exact object location
+    #[must_use]
+    pub fn location(&self) -> &ArtifactLocation {
+        &self.location
+    }
+
+    /// Returns the authorized operation
+    #[must_use]
+    pub const fn operation(&self) -> ArtifactAccessOperation {
+        self.operation
+    }
+
+    /// Returns the absolute declaration expiry
+    #[must_use]
+    pub const fn not_after_unix_seconds(&self) -> i64 {
+        self.not_after_unix_seconds
+    }
+}
+
+/// Artifact access behavior carried by a leased assignment
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactAccessState {
+    /// The queue does not authorize artifact access
+    #[default]
+    Disabled,
+    /// The queue authorizes these exact declarations through one issuer
+    Issuer {
+        /// Administrator-configured issuer identity
+        issuer_id: ArtifactIssuerId,
+        /// Ordered declarations available to the worker
+        specs: ArtifactAccessSpecs,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum ArtifactAccessStateWire {
+    Disabled,
+    Issuer {
+        issuer_id: ArtifactIssuerId,
+        specs: ArtifactAccessSpecs,
+    },
+}
+
+impl<'de> Deserialize<'de> for ArtifactAccessState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match ArtifactAccessStateWire::deserialize(deserializer)? {
+            ArtifactAccessStateWire::Disabled => Ok(Self::Disabled),
+            ArtifactAccessStateWire::Issuer { issuer_id, specs } => {
+                Self::issuer(issuer_id, specs).map_err(de::Error::custom)
+            }
+        }
+    }
+}
+
+impl ArtifactAccessState {
+    /// Constructs a disabled artifact access state
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    /// Constructs an issuer-backed artifact access state
+    pub fn issuer(
+        issuer_id: ArtifactIssuerId,
+        specs: ArtifactAccessSpecs,
+    ) -> Result<Self, ArtifactError> {
+        specs.validate()?;
+        Ok(Self::Issuer { issuer_id, specs })
+    }
+
+    /// Returns whether this state does not authorize artifact access
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Returns the issuer identity when access is enabled
+    #[must_use]
+    pub fn issuer_id(&self) -> Option<&ArtifactIssuerId> {
+        match self {
+            Self::Disabled => None,
+            Self::Issuer { issuer_id, .. } => Some(issuer_id),
+        }
+    }
+
+    /// Returns the ordered declarations available to the worker
+    #[must_use]
+    pub fn specs(&self) -> &[ArtifactAccessSpec] {
+        match self {
+            Self::Disabled => &[],
+            Self::Issuer { specs, .. } => specs.as_slice(),
+        }
+    }
+
+    /// Validates issuer-backed declarations and their bounded cardinality
+    pub fn validate(&self) -> Result<(), ArtifactError> {
+        if let Self::Issuer { specs, .. } = self {
+            specs.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Queue-level artifact access policy
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactAccessMode {
+    /// No unit in the queue may resolve artifacts
+    Disabled,
+    /// Units may resolve only their declared specifications through this issuer
+    Issuer {
+        /// Administrator-configured issuer identity
+        issuer_id: ArtifactIssuerId,
+    },
+}
+
+/// Queue-level artifact policy helpers
+impl ArtifactAccessMode {
+    /// Constructs a disabled queue policy
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    /// Constructs an issuer-backed queue policy
+    #[must_use]
+    pub const fn issuer(issuer_id: ArtifactIssuerId) -> Self {
+        Self::Issuer { issuer_id }
+    }
+
+    /// Returns whether this policy disables artifact access
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Returns the configured issuer identity, when enabled
+    #[must_use]
+    pub const fn issuer_id(&self) -> Option<&ArtifactIssuerId> {
+        match self {
+            Self::Disabled => None,
+            Self::Issuer { issuer_id } => Some(issuer_id),
+        }
+    }
+}
+
+fn validate_access_specs(specs: &[ArtifactAccessSpec]) -> Result<(), ArtifactError> {
+    if specs.is_empty() {
+        return Err(ArtifactError::EmptyAccessSpecs);
+    }
+    if specs.len() > MAX_ARTIFACT_ACCESS_SPECS {
+        return Err(ArtifactError::TooManyAccessSpecs {
+            maximum: MAX_ARTIFACT_ACCESS_SPECS,
+            actual: specs.len(),
+        });
+    }
+    for (index, spec) in specs.iter().enumerate() {
+        if specs[..index].iter().any(|previous| {
+            previous.location() == spec.location() && previous.operation() == spec.operation()
+        }) {
+            return Err(ArtifactError::DuplicateAccessSpec);
+        }
+    }
+    Ok(())
+}
+
+impl ArtifactAccessSpecs {
+    fn validate(&self) -> Result<(), ArtifactError> {
+        validate_access_specs(&self.0)
+    }
+}
+
+/// A short-lived artifact URL that is safe to display only in redacted form
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ArtifactAccessUrl(String);
+
+impl<'de> Deserialize<'de> for ArtifactAccessUrl {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::new(String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
+
+impl ArtifactAccessUrl {
+    /// Validates a bounded HTTPS URL
+    pub fn new(value: impl Into<String>) -> Result<Self, ArtifactError> {
+        let value = value.into();
+        let valid_length = !value.is_empty() && value.len() <= MAX_ARTIFACT_ACCESS_URL_BYTES;
+        let valid_chars = value
+            .chars()
+            .all(|character| !character.is_control() && !character.is_whitespace());
+        let Some(authority) = value.strip_prefix("https://") else {
+            return Err(ArtifactError::InvalidAccessUrl);
+        };
+        let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+        if !valid_length || !valid_chars || authority.is_empty() {
+            return Err(ArtifactError::InvalidAccessUrl);
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the URL for an authenticated transfer
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ArtifactAccessUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ArtifactAccessUrl")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Display for ArtifactAccessUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+impl FromStr for ArtifactAccessUrl {
+    type Err = ArtifactError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
 
 /// The compression codec applied to an artifact's stored bytes
 ///
@@ -223,6 +585,31 @@ pub enum ArtifactError {
         "artifact location must contain 1 to {MAX_ARTIFACT_LOCATION_BYTES} bytes without control characters"
     )]
     InvalidLocation,
+    /// An issuer identity is empty, too long, or contains control characters
+    #[error(
+        "artifact issuer id must contain 1 to {MAX_ARTIFACT_ISSUER_ID_BYTES} bytes without control characters"
+    )]
+    InvalidIssuerId,
+    /// An access declaration has no positive absolute expiry
+    #[error("artifact access expiry must be a positive Unix timestamp")]
+    InvalidAccessExpiry,
+    /// A unit declares more access specifications than the compiled bound
+    #[error("artifact access declarations contain {actual} entries; maximum is {maximum}")]
+    TooManyAccessSpecs {
+        /// Maximum declarations in one unit
+        maximum: usize,
+        /// Supplied declaration count
+        actual: usize,
+    },
+    /// A unit repeats one location and operation pair
+    #[error("artifact access declarations contain a duplicate location and operation")]
+    DuplicateAccessSpec,
+    /// An issuer-backed assignment does not contain any access specification
+    #[error("artifact access issuer state must contain at least one specification")]
+    EmptyAccessSpecs,
+    /// A URL is not a bounded HTTPS URL
+    #[error("artifact access URL must be a nonempty bounded HTTPS URL")]
+    InvalidAccessUrl,
     /// A byte length exceeds the compiled artifact ceiling
     #[error("artifact byte length must not exceed {maximum}, got {actual}")]
     ByteLengthTooLarge {
@@ -278,8 +665,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ArtifactCompression, ArtifactError, ArtifactLocation, ArtifactRef, MAX_ARTIFACT_BYTES,
-        MediaType,
+        ArtifactAccessOperation, ArtifactAccessSpec, ArtifactAccessSpecs, ArtifactAccessState,
+        ArtifactAccessUrl, ArtifactCompression, ArtifactError, ArtifactIssuerId, ArtifactLocation,
+        ArtifactRef, MAX_ARTIFACT_BYTES, MediaType,
     };
     use crate::digest::Sha256Digest;
 
@@ -363,5 +751,69 @@ mod tests {
             json!("gzip")
         );
         assert_eq!(ArtifactCompression::Brotli.as_str(), "brotli");
+    }
+
+    #[test]
+    fn access_specs_and_grants_are_bounded_and_redacted() {
+        let issuer = ArtifactIssuerId::new("validation-artifacts").unwrap();
+        let location = ArtifactLocation::new("s3://bucket/model.bin").unwrap();
+        let spec = ArtifactAccessSpec::new(location, ArtifactAccessOperation::Read, 1_789_000_000)
+            .unwrap();
+        let state = ArtifactAccessState::issuer(
+            issuer,
+            ArtifactAccessSpecs::new(vec![spec.clone()]).unwrap(),
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"mode":"issuer","issuer_id":"validation-artifacts","specs":[{"location":"s3://bucket/model.bin","operation":"read","not_after_unix_seconds":1789000000}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ArtifactAccessState>(&encoded).unwrap(),
+            state
+        );
+        assert!(ArtifactAccessSpecs::new(vec![]).is_err());
+        assert!(
+            serde_json::from_str::<ArtifactAccessState>(
+                r#"{"mode":"issuer","issuer_id":"issuer","specs":[]}"#
+            )
+            .is_err()
+        );
+
+        let url =
+            ArtifactAccessUrl::new("https://objects.example/model.bin?signature=secret").unwrap();
+        assert!(!format!("{url:?}").contains("signature=secret"));
+        assert!(!format!("{url}").contains("signature=secret"));
+        assert!(ArtifactAccessUrl::new("http://127.0.0.1:8787/model.bin").is_err());
+    }
+
+    #[test]
+    fn access_specs_reject_duplicate_expiry_and_unknown_fields() {
+        let location = ArtifactLocation::new("s3://bucket/model.bin").unwrap();
+        assert!(
+            ArtifactAccessSpec::new(location.clone(), ArtifactAccessOperation::Read, 0).is_err()
+        );
+        let spec = ArtifactAccessSpec::new(location, ArtifactAccessOperation::Read, 1).unwrap();
+        assert!(ArtifactAccessSpecs::new(vec![spec.clone(), spec]).is_err());
+        let same_location_different_expiry = vec![
+            ArtifactAccessSpec::new(
+                ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+                ArtifactAccessOperation::Read,
+                1,
+            )
+            .unwrap(),
+            ArtifactAccessSpec::new(
+                ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+                ArtifactAccessOperation::Read,
+                2,
+            )
+            .unwrap(),
+        ];
+        assert!(ArtifactAccessSpecs::new(same_location_different_expiry).is_err());
+        assert!(serde_json::from_str::<ArtifactAccessSpec>(
+            r#"{"location":"s3://bucket/model.bin","operation":"read","not_after_unix_seconds":1,"surprise":true}"#
+        )
+        .is_err());
     }
 }

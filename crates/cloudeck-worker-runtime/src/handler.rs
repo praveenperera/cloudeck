@@ -15,17 +15,24 @@
 //! [`BlockingWorkContext::is_cancelled`] and return promptly.
 
 use std::{
+    borrow::Borrow,
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
-use cloudeck_core::{WorkAssignment, WorkFailureReason, WorkProgress, WorkloadCapabilities};
+use cloudeck_core::{
+    ArtifactAccessSpec, ArtifactAccessUrl, WorkAssignment, WorkFailureReason, WorkProgress,
+    WorkloadCapabilities,
+};
 use tokio::sync::{Notify, watch};
 
-use crate::runtime::{WorkHandlerFailure, WorkHandlerResult};
+use crate::{
+    artifact::{ArtifactAccessBroker, ArtifactAccessError},
+    runtime::{WorkHandlerFailure, WorkHandlerResult},
+};
 
 /// An asynchronous typed handler for one workload family
 ///
@@ -112,9 +119,15 @@ impl<H: BlockingWorkloadHandler> WorkloadHandler for BlockingAdapter<H> {
         context: WorkContext,
     ) -> Result<WorkHandlerResult, WorkHandlerFailure> {
         let handler = Arc::clone(&self.handler);
+        let runtime_handle = context
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
         let blocking_context = BlockingWorkContext {
             cancellation: context.cancellation.clone(),
             progress: context.progress.clone(),
+            artifact_access: context.artifact_access.clone(),
+            runtime_handle,
         };
         // spawn_blocking cannot be aborted; the shared cancellation flag is the
         // only way the runtime stops this compute, so the handler must poll it
@@ -141,8 +154,18 @@ fn panicked_self_check_reason() -> WorkFailureReason {
 #[derive(Clone)]
 pub(crate) struct Cancellation(Arc<CancellationInner>);
 
+/// Why a lease cancellation was signalled
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancellationReason {
+    Requested = 1,
+    QueueCancelled = 2,
+    LeaseLost = 3,
+    Deadline = 4,
+}
+
 struct CancellationInner {
     cancelled: AtomicBool,
+    reason: AtomicU8,
     notify: Notify,
 }
 
@@ -150,6 +173,7 @@ impl Cancellation {
     pub(crate) fn new() -> Self {
         Self(Arc::new(CancellationInner {
             cancelled: AtomicBool::new(false),
+            reason: AtomicU8::new(CancellationReason::Requested as u8),
             notify: Notify::new(),
         }))
     }
@@ -159,11 +183,47 @@ impl Cancellation {
     }
 
     pub(crate) fn cancel(&self) {
+        self.cancel_with(CancellationReason::Requested);
+    }
+
+    pub(crate) fn cancel_with(&self, reason: CancellationReason) {
+        let _ = self.0.reason.compare_exchange(
+            CancellationReason::Requested as u8,
+            reason as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.0.cancelled.store(true, Ordering::Release);
         self.0.notify.notify_waiters();
     }
 
-    async fn cancelled(&self) {
+    pub(crate) fn cancel_with_lease_loss(&self) {
+        self.cancel_with(CancellationReason::LeaseLost);
+    }
+
+    pub(crate) fn cancel_with_queue_cancelled(&self) {
+        self.cancel_with(CancellationReason::QueueCancelled);
+    }
+
+    pub(crate) fn reason(&self) -> Option<CancellationReason> {
+        match self.0.reason.load(Ordering::Acquire) {
+            value if value == CancellationReason::Requested as u8 => {
+                Some(CancellationReason::Requested)
+            }
+            value if value == CancellationReason::QueueCancelled as u8 => {
+                Some(CancellationReason::QueueCancelled)
+            }
+            value if value == CancellationReason::LeaseLost as u8 => {
+                Some(CancellationReason::LeaseLost)
+            }
+            value if value == CancellationReason::Deadline as u8 => {
+                Some(CancellationReason::Deadline)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn cancelled(&self) {
         let notified = self.0.notify.notified();
         tokio::pin!(notified);
         if self.is_cancelled() {
@@ -219,6 +279,8 @@ impl std::error::Error for ProgressRejected {}
 pub struct WorkContext {
     cancellation: Cancellation,
     progress: ProgressReporter,
+    artifact_access: Option<ArtifactAccessBroker>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl WorkContext {
@@ -240,12 +302,41 @@ impl WorkContext {
     pub fn report_progress(&self, progress: WorkProgress) -> Result<(), ProgressRejected> {
         self.progress.report(progress)
     }
+
+    /// Returns the assignment-scoped artifact access broker, when enabled
+    #[must_use]
+    pub fn artifact_access(&self) -> Option<&ArtifactAccessBroker> {
+        self.artifact_access.as_ref()
+    }
+
+    /// Resolves one exact artifact declaration from the current assignment
+    pub async fn resolve_artifact_access<S>(
+        &self,
+        spec: S,
+    ) -> Result<ArtifactAccessUrl, ArtifactAccessError>
+    where
+        S: Borrow<ArtifactAccessSpec>,
+    {
+        if self.cancellation.is_cancelled() {
+            return Err(ArtifactAccessError::Cancelled);
+        }
+        let Some(broker) = &self.artifact_access else {
+            return Err(ArtifactAccessError::Undeclared);
+        };
+        broker.resolve(spec).await
+    }
+
+    pub(crate) fn set_artifact_access(&mut self, artifact_access: ArtifactAccessBroker) {
+        self.artifact_access = Some(artifact_access);
+    }
 }
 
 /// Per-assignment blocking handler context: cancellation and progress
 pub struct BlockingWorkContext {
     cancellation: Cancellation,
     progress: ProgressReporter,
+    artifact_access: Option<ArtifactAccessBroker>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl BlockingWorkContext {
@@ -262,6 +353,32 @@ impl BlockingWorkContext {
     pub fn report_progress(&self, progress: WorkProgress) -> Result<(), ProgressRejected> {
         self.progress.report(progress)
     }
+
+    /// Returns the assignment-scoped artifact access broker, when enabled
+    #[must_use]
+    pub fn artifact_access(&self) -> Option<&ArtifactAccessBroker> {
+        self.artifact_access.as_ref()
+    }
+
+    /// Resolves one exact artifact declaration from the current assignment
+    pub fn resolve_artifact_access<S>(
+        &self,
+        spec: S,
+    ) -> Result<ArtifactAccessUrl, ArtifactAccessError>
+    where
+        S: Borrow<ArtifactAccessSpec>,
+    {
+        if self.cancellation.is_cancelled() {
+            return Err(ArtifactAccessError::Cancelled);
+        }
+        let Some(broker) = &self.artifact_access else {
+            return Err(ArtifactAccessError::Undeclared);
+        };
+        let Some(runtime_handle) = &self.runtime_handle else {
+            return Err(ArtifactAccessError::RuntimeUnavailable);
+        };
+        runtime_handle.block_on(broker.resolve(spec))
+    }
 }
 
 /// The runtime-owned progress channel drained on each lease renewal
@@ -274,6 +391,10 @@ impl ProgressChannel {
     pub(crate) fn latest(&self) -> Option<WorkProgress> {
         *self.receiver.borrow()
     }
+
+    pub(crate) fn clone_receiver(&self) -> watch::Receiver<Option<WorkProgress>> {
+        self.receiver.clone()
+    }
 }
 
 /// Builds one lease's cancellation source, handler context, and drain handle
@@ -283,6 +404,8 @@ pub(crate) fn lease_channels() -> (Cancellation, WorkContext, ProgressChannel) {
     let context = WorkContext {
         cancellation: cancellation.clone(),
         progress: ProgressReporter { sender },
+        artifact_access: None,
+        runtime_handle: tokio::runtime::Handle::try_current().ok(),
     };
     (cancellation, context, ProgressChannel { receiver })
 }
@@ -346,6 +469,7 @@ mod tests {
             attempt: NonZeroU16::new(1).unwrap(),
             issued_at_unix_seconds: 1,
             expires_at_unix_seconds: 2,
+            artifact_access: cloudeck_core::ArtifactAccessState::disabled(),
         }
     }
 

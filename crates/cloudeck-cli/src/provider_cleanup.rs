@@ -11,9 +11,9 @@ use std::{
 };
 
 use cloudeck_core::{
-    MAX_UNIT_RESULTS, QueueState, QueueSummary, UnitResultPage, UnitResultsRequest,
-    WORK_PROTOCOL_VERSION, WorkAction, WorkPayloadDigest, WorkProtocolRequest,
-    WorkProtocolResponse, WorkQueueId, WorkResult, WorkerSummary,
+    MAX_UNIT_RESULTS, QueueState, QueueSummary, UnitResultPage, UnitResultsRequest, WorkAction,
+    WorkErrorCode, WorkPayloadDigest, WorkProtocolRequest, WorkProtocolResponse,
+    WorkProtocolVersion, WorkQueueId, WorkResult, WorkerSummary,
 };
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -946,28 +946,38 @@ impl QueueClient {
     }
 
     fn results(&self, request: UnitResultsRequest) -> Result<UnitResultPage, CleanupError> {
-        let body = serde_json::to_vec(&WorkProtocolRequest::new(WorkAction::UnitResults(request)))
-            .map_err(|_| CleanupError::QueueRejected)?;
-        let response = self
-            .client
-            .post(self.endpoint("/v1/work"))
-            .bearer_auth(self.operator_token.as_str())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .map_err(|_| CleanupError::QueueRequest)?;
-        if !response.status().is_success() {
-            return Err(CleanupError::QueueRejected);
-        }
-        let envelope = response
-            .json::<WorkProtocolResponse>()
-            .map_err(|_| CleanupError::QueueRejected)?;
-        if envelope.version != WORK_PROTOCOL_VERSION {
-            return Err(CleanupError::QueueRejected);
-        }
-        match envelope.result {
-            WorkResult::UnitResults(page) => Ok(page),
-            _ => Err(CleanupError::QueueRejected),
+        let mut version = WorkProtocolVersion::V3;
+        loop {
+            let protocol_request =
+                WorkProtocolRequest::for_version(version, WorkAction::UnitResults(request.clone()))
+                    .map_err(|_| CleanupError::QueueRejected)?;
+            let body =
+                serde_json::to_vec(&protocol_request).map_err(|_| CleanupError::QueueRejected)?;
+            let response = self
+                .client
+                .post(self.endpoint("/v1/work"))
+                .bearer_auth(self.operator_token.as_str())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .map_err(|_| CleanupError::QueueRequest)?;
+            let successful = response.status().is_success();
+            let bytes = response.bytes().map_err(|_| CleanupError::QueueRejected)?;
+            let envelope = serde_json::from_slice::<WorkProtocolResponse>(&bytes)
+                .map_err(|_| CleanupError::QueueRejected)?;
+            if envelope.version != version {
+                return Err(CleanupError::QueueRejected);
+            }
+            match envelope.result {
+                WorkResult::UnitResults(page) if successful => return Ok(page),
+                WorkResult::Error(error)
+                    if error.code == WorkErrorCode::UnsupportedVersion
+                        && version == WorkProtocolVersion::V3 =>
+                {
+                    version = WorkProtocolVersion::LegacyV2;
+                }
+                _ => return Err(CleanupError::QueueRejected),
+            }
         }
     }
 

@@ -1,13 +1,14 @@
 //! Operator cancellation, requeue, and the read-only queue views
 
+use cloudeck_core::protocol::SetQueueClaimModeRequest;
 use cloudeck_core::{
     CancelQueueRequest, CompletedUnitResult, MAX_UNIT_RESULT_PAGE_BYTES, MaxActiveLeasesSetOutcome,
     MaximumActiveLeases, MutationReceipt, QueueClaimControl, QueueClaimMode,
     QueueClaimModeSetOutcome, QueueControls, QueueOverviewStatus, QueueState, QueueSummary,
-    RequeueOutcome, RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest,
-    UnitInspectionRequest, UnitResultPage, UnitResultsRequest, UnitSummariesRequest,
-    UnitSummaryPage, WorkProgress, WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection,
-    WorkUnitState, WorkUnitSummary, WorkUnitSummaryStatus, WorkerState, WorkerSummary,
+    RequeueOutcome, RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, UnitInspectionRequest,
+    UnitResultPage, UnitResultsRequest, UnitSummariesRequest, UnitSummaryPage, WorkProgress,
+    WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection, WorkUnitState, WorkUnitSummary,
+    WorkUnitSummaryStatus, WorkerState, WorkerSummary,
 };
 
 use super::{

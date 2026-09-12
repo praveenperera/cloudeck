@@ -11,9 +11,115 @@ use crate::domain::{
     WorkAssignment, WorkFailureCategory, WorkPayloadDigest, WorkProgress, WorkQueueId, WorkUnitId,
     WorkUnitState, WorkerId, WorkerLogStream, WorkerSummary, WorkerTelemetrySample,
 };
+use crate::{ArtifactAccessSpec, ArtifactAccessUrl};
 
-/// Current durable leased-work protocol major version
-pub const WORK_PROTOCOL_VERSION: u16 = 2;
+/// The supported durable leased-work protocol major versions
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum WorkProtocolVersion {
+    /// The legacy protocol used by queues created before protocol v3
+    LegacyV2,
+    /// The protocol with lease-scoped artifact access
+    #[default]
+    V3,
+}
+
+impl WorkProtocolVersion {
+    /// The legacy protocol version number
+    pub const LEGACY_V2: u16 = 2;
+    /// The current protocol version number
+    pub const CURRENT: u16 = 3;
+
+    /// Returns the numeric wire version
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        match self {
+            Self::LegacyV2 => Self::LEGACY_V2,
+            Self::V3 => Self::CURRENT,
+        }
+    }
+
+    /// Returns whether this is the legacy v2 protocol
+    #[must_use]
+    pub const fn is_legacy_v2(self) -> bool {
+        matches!(self, Self::LegacyV2)
+    }
+}
+
+impl fmt::Display for WorkProtocolVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_u16().fmt(formatter)
+    }
+}
+
+impl FromStr for WorkProtocolVersion {
+    type Err = WorkProtocolValueError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let version = value
+            .parse::<u16>()
+            .map_err(|_| WorkProtocolValueError::UnsupportedVersion { actual: 0 })?;
+        Self::try_from(version)
+    }
+}
+
+impl From<WorkProtocolVersion> for u16 {
+    fn from(value: WorkProtocolVersion) -> Self {
+        value.as_u16()
+    }
+}
+
+impl From<WorkProtocolVersion> for u64 {
+    fn from(value: WorkProtocolVersion) -> Self {
+        u64::from(value.as_u16())
+    }
+}
+
+impl PartialEq<u16> for WorkProtocolVersion {
+    fn eq(&self, other: &u16) -> bool {
+        self.as_u16() == *other
+    }
+}
+
+impl PartialEq<WorkProtocolVersion> for u16 {
+    fn eq(&self, other: &WorkProtocolVersion) -> bool {
+        *self == other.as_u16()
+    }
+}
+
+impl TryFrom<u16> for WorkProtocolVersion {
+    type Error = WorkProtocolValueError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        match value {
+            Self::LEGACY_V2 => Ok(Self::LegacyV2),
+            Self::CURRENT => Ok(Self::V3),
+            actual => Err(WorkProtocolValueError::UnsupportedVersion { actual }),
+        }
+    }
+}
+
+impl Serialize for WorkProtocolVersion {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u16(self.as_u16())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkProtocolVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::try_from(u16::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
+
+/// Current durable leased-work protocol major version number
+pub const WORK_PROTOCOL_VERSION: u16 = WorkProtocolVersion::CURRENT;
+/// Typed current durable leased-work protocol version
+pub const CURRENT_WORK_PROTOCOL_VERSION: WorkProtocolVersion = WorkProtocolVersion::V3;
 /// Maximum UTF-8 bytes in a worker failure reason
 pub const MAX_FAILURE_REASON_BYTES: usize = 1_024;
 /// Maximum UTF-8 bytes in one worker log line
@@ -37,7 +143,7 @@ pub const MAX_UNIT_RESULT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkProtocolRequest {
     /// Protocol major version
-    pub version: u16,
+    pub version: WorkProtocolVersion,
     /// Operation-specific request body
     #[serde(flatten)]
     pub action: WorkAction,
@@ -48,9 +154,18 @@ impl WorkProtocolRequest {
     #[must_use]
     pub const fn new(action: WorkAction) -> Self {
         Self {
-            version: WORK_PROTOCOL_VERSION,
+            version: CURRENT_WORK_PROTOCOL_VERSION,
             action,
         }
+    }
+
+    /// Constructs an envelope for an explicit protocol version
+    pub fn for_version(
+        version: WorkProtocolVersion,
+        action: WorkAction,
+    ) -> Result<Self, WorkProtocolValueError> {
+        validate_action_version(version, &action)?;
+        Ok(Self { version, action })
     }
 }
 
@@ -90,8 +205,13 @@ impl<'de> Deserialize<'de> for WorkProtocolRequest {
                 decode_action(payload, WorkAction::PublishWorkerObservation)
             }
             WorkActionName::WorkerLogs => decode_action(payload, WorkAction::WorkerLogs),
+            WorkActionName::ResolveArtifactAccess => {
+                decode_action(payload, WorkAction::ResolveArtifactAccess)
+            }
         }
         .map_err(de::Error::custom)?;
+
+        validate_action_version(request.version, &action).map_err(de::Error::custom)?;
 
         Ok(Self {
             version: request.version,
@@ -110,10 +230,20 @@ where
     serde_json::from_str(payload).map(action)
 }
 
+fn validate_action_version(
+    version: WorkProtocolVersion,
+    action: &WorkAction,
+) -> Result<(), WorkProtocolValueError> {
+    if version.is_legacy_v2() && matches!(action, WorkAction::ResolveArtifactAccess(_)) {
+        return Err(WorkProtocolValueError::ArtifactAccessRequiresV3);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkProtocolRequest {
-    version: u16,
+    version: WorkProtocolVersion,
     action: WorkActionName,
     payload: Box<RawValue>,
 }
@@ -140,9 +270,10 @@ enum WorkActionName {
     SetQueueClaimMode,
     PublishWorkerObservation,
     WorkerLogs,
+    ResolveArtifactAccess,
 }
 
-/// Operations supported by a version-2 leased-work service
+/// Operations supported by the versioned leased-work service
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum WorkAction {
@@ -184,6 +315,8 @@ pub enum WorkAction {
     PublishWorkerObservation(PublishWorkerObservationRequest),
     /// Inspect a bounded page of a worker's retained log lines
     WorkerLogs(WorkerLogsRequest),
+    /// Resolve one exact artifact location for an active lease
+    ResolveArtifactAccess(ResolveArtifactAccessRequest),
 }
 
 impl WorkAction {
@@ -226,6 +359,7 @@ impl WorkAction {
             Self::SetQueueClaimMode(_) => "set_queue_claim_mode",
             Self::PublishWorkerObservation(_) => "publish_worker_observation",
             Self::WorkerLogs(_) => "worker_logs",
+            Self::ResolveArtifactAccess(_) => "resolve_artifact_access",
         }
     }
 }
@@ -266,6 +400,34 @@ pub struct ActiveLeaseIdentity {
     pub worker_id: WorkerId,
     /// Unguessable active lease authority
     pub lease_id: LeaseId,
+}
+
+/// Request to resolve one queue-declared artifact for an active lease
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveArtifactAccessRequest {
+    /// Complete active lease identity
+    pub lease: ActiveLeaseIdentity,
+    /// Exact declaration from the assigned unit
+    pub spec: ArtifactAccessSpec,
+    /// Idempotency identity for this resolution
+    pub mutation_id: MutationId,
+}
+
+impl ResolveArtifactAccessRequest {
+    /// Constructs a lease-scoped artifact resolution request
+    #[must_use]
+    pub const fn new(
+        lease: ActiveLeaseIdentity,
+        spec: ArtifactAccessSpec,
+        mutation_id: MutationId,
+    ) -> Self {
+        Self {
+            lease,
+            spec,
+            mutation_id,
+        }
+    }
 }
 
 /// Idempotent active-lease renewal
@@ -975,7 +1137,7 @@ pub struct SetQueueClaimModeRequest {
 #[serde(deny_unknown_fields)]
 pub struct WorkProtocolResponse {
     /// Protocol major version
-    pub version: u16,
+    pub version: WorkProtocolVersion,
     /// Successful operation result or structured failure
     #[serde(flatten)]
     pub result: WorkResult,
@@ -1017,9 +1179,14 @@ impl<'de> Deserialize<'de> for WorkProtocolResponse {
                 decode_result(payload, WorkResult::WorkerObservationPublished)
             }
             WorkResultName::WorkerLogs => decode_result(payload, WorkResult::WorkerLogs),
+            WorkResultName::ArtifactAccessResolved => {
+                decode_result(payload, WorkResult::ArtifactAccessResolved)
+            }
             WorkResultName::Error => decode_result(payload, WorkResult::Error),
         }
         .map_err(de::Error::custom)?;
+
+        validate_result_version(response.version, &result).map_err(de::Error::custom)?;
 
         Ok(Self {
             version: response.version,
@@ -1038,10 +1205,20 @@ where
     serde_json::from_str(payload).map(result)
 }
 
+fn validate_result_version(
+    version: WorkProtocolVersion,
+    result: &WorkResult,
+) -> Result<(), WorkProtocolValueError> {
+    if version.is_legacy_v2() && matches!(result, WorkResult::ArtifactAccessResolved(_)) {
+        return Err(WorkProtocolValueError::ArtifactAccessRequiresV3);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkProtocolResponse {
-    version: u16,
+    version: WorkProtocolVersion,
     result: WorkResultName,
     payload: Box<RawValue>,
 }
@@ -1068,6 +1245,7 @@ enum WorkResultName {
     QueueClaimModeSet,
     WorkerObservationPublished,
     WorkerLogs,
+    ArtifactAccessResolved,
     Error,
 }
 
@@ -1076,9 +1254,18 @@ impl WorkProtocolResponse {
     #[must_use]
     pub const fn new(result: WorkResult) -> Self {
         Self {
-            version: WORK_PROTOCOL_VERSION,
+            version: CURRENT_WORK_PROTOCOL_VERSION,
             result,
         }
+    }
+
+    /// Constructs an envelope for an explicit protocol version
+    pub fn for_version(
+        version: WorkProtocolVersion,
+        result: WorkResult,
+    ) -> Result<Self, WorkProtocolValueError> {
+        validate_result_version(version, &result)?;
+        Ok(Self { version, result })
     }
 }
 
@@ -1124,6 +1311,8 @@ pub enum WorkResult {
     WorkerObservationPublished(MutationReceipt),
     /// Bounded page of a worker's retained log lines
     WorkerLogs(WorkerLogPage),
+    /// Artifact access resolution outcome
+    ArtifactAccessResolved(ArtifactAccessResolution),
     /// Stable structured service rejection
     Error(WorkProtocolError),
 }
@@ -1144,6 +1333,90 @@ pub struct ClaimOutcome {
     pub mutation_id: MutationId,
     /// Active assignment, or none when no unit is eligible
     pub assignment: Option<WorkAssignment>,
+}
+
+/// The successful artifact URL and its exact authorization identity
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAccessGrant {
+    /// Resolution mutation identity
+    pub mutation_id: MutationId,
+    /// Lease authority that authorized this grant
+    pub lease: ActiveLeaseIdentity,
+    /// Exact declaration that was resolved
+    pub spec: ArtifactAccessSpec,
+    /// Short-lived object-specific URL
+    pub url: ArtifactAccessUrl,
+    /// Absolute expiry of the returned URL
+    pub expires_at_unix_seconds: i64,
+}
+
+/// Why an artifact resolution can be retried under the same active lease
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactAccessRetryReason {
+    /// The exact object is not published yet
+    ArtifactNotPublished,
+    /// The configured issuer is temporarily unavailable
+    IssuerUnavailable,
+    /// The returned URL expired before the transfer completed
+    UrlExpired,
+}
+
+/// Why an artifact resolution cannot be retried
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactAccessTerminalReason {
+    /// The active lease is no longer valid
+    LeaseLost,
+    /// Queue cancellation made the lease unusable
+    Cancelled,
+    /// The declaration was not authorized by the assigned unit
+    Undeclared,
+    /// A queue or declaration deadline passed
+    DeadlineExceeded,
+    /// The object identity changed after authorization
+    ContentChanged,
+}
+
+/// Retryable artifact resolution outcome
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAccessRetryable {
+    /// Resolution mutation identity
+    pub mutation_id: MutationId,
+    /// Lease authority used by the request
+    pub lease: ActiveLeaseIdentity,
+    /// Exact declaration used by the request
+    pub spec: ArtifactAccessSpec,
+    /// Retry classification
+    pub reason: ArtifactAccessRetryReason,
+}
+
+/// Terminal artifact resolution outcome
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAccessTerminal {
+    /// Resolution mutation identity
+    pub mutation_id: MutationId,
+    /// Lease authority used by the request
+    pub lease: ActiveLeaseIdentity,
+    /// Exact declaration used by the request
+    pub spec: ArtifactAccessSpec,
+    /// Terminal classification
+    pub reason: ArtifactAccessTerminalReason,
+}
+
+/// Result of an artifact access resolution request
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "payload", rename_all = "snake_case")]
+pub enum ArtifactAccessResolution {
+    /// The issuer returned a bounded object-specific URL
+    Granted(ArtifactAccessGrant),
+    /// The worker may retry while the same lease and deadlines remain active
+    Retryable(ArtifactAccessRetryable),
+    /// The request cannot be retried for this lease
+    Terminal(ArtifactAccessTerminal),
 }
 
 /// Lease renewal result
@@ -1355,9 +1628,18 @@ impl<'de> Deserialize<'de> for WorkErrorCode {
     }
 }
 
-/// A protocol primitive violates a version-2 bound or policy
+/// A protocol primitive violates a versioned bound or policy
 #[derive(Debug, Error)]
 pub enum WorkProtocolValueError {
+    /// A wire envelope uses a protocol version other than v2 or v3
+    #[error("unsupported work protocol version {actual}; expected 2 or 3")]
+    UnsupportedVersion {
+        /// Supplied wire version
+        actual: u16,
+    },
+    /// Artifact access is available only in protocol v3
+    #[error("artifact access requires work protocol version 3")]
+    ArtifactAccessRequiresV3,
     /// A failure reason is empty, too long, or contains control characters
     #[error(
         "failure reason must contain 1 to {MAX_FAILURE_REASON_BYTES} bytes without control characters"
@@ -1441,11 +1723,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, CompletedUnitResult,
-        MutationReceipt, PublishWorkerObservationRequest, QueueClaimControl,
-        QueueClaimControlRequest, QueueClaimMode, QueueClaimModeSetOutcome, UnitResultPage,
-        UnitResultsRequest, WorkAction, WorkErrorCode, WorkFailureReason, WorkProtocolRequest,
-        WorkProtocolResponse, WorkProtocolValueError, WorkResult, WorkResultBody, WorkerLogChunk,
+        ActiveLeaseIdentity, ArtifactAccessGrant, ArtifactAccessResolution,
+        ArtifactAccessRetryReason, ArtifactAccessRetryable, ClaimWorkRequest, CompleteLeaseRequest,
+        CompletedUnitResult, MutationReceipt, PublishWorkerObservationRequest, QueueClaimControl,
+        QueueClaimControlRequest, QueueClaimMode, QueueClaimModeSetOutcome,
+        ResolveArtifactAccessRequest, UnitResultPage, UnitResultsRequest, WorkAction,
+        WorkErrorCode, WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse,
+        WorkProtocolValueError, WorkProtocolVersion, WorkResult, WorkResultBody, WorkerLogChunk,
         WorkerLogsRequest,
     };
     use crate::WORK_PROTOCOL_VERSION;
@@ -1453,6 +1737,7 @@ mod tests {
         LeaseId, MutationId, WorkPayloadDigest, WorkQueueId, WorkUnitId, WorkerId, WorkerLogStream,
         WorkerTelemetrySample,
     };
+    use crate::{ArtifactAccessOperation, ArtifactAccessSpec, ArtifactAccessUrl, ArtifactLocation};
 
     fn queue_id() -> WorkQueueId {
         "01912345-6789-7abc-8def-0123456789ab".parse().unwrap()
@@ -1477,6 +1762,96 @@ mod tests {
     }
 
     #[test]
+    fn protocol_versions_are_typed_and_v2_resolve_is_rejected() {
+        let claim = WorkProtocolRequest::new(WorkAction::Claim(ClaimWorkRequest {
+            queue_id: queue_id(),
+            worker_id: WorkerId::new("worker-a").unwrap(),
+            mutation_id: mutation_id(),
+        }));
+        assert_eq!(claim.version, WorkProtocolVersion::V3);
+        assert_eq!(serde_json::to_value(&claim).unwrap()["version"], 3);
+        assert!(WorkProtocolVersion::try_from(1).is_err());
+        assert!(serde_json::from_str::<WorkProtocolRequest>(
+            r#"{"version":1,"action":"claim","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","worker_id":"worker-a","mutation_id":"01912345-6789-7abc-8def-0123456789ac"}}"#
+        )
+        .is_err());
+
+        let spec = ArtifactAccessSpec::new(
+            ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+            ArtifactAccessOperation::Read,
+            1_789_000_000,
+        )
+        .unwrap();
+        let resolve = WorkAction::ResolveArtifactAccess(ResolveArtifactAccessRequest::new(
+            ActiveLeaseIdentity {
+                queue_id: queue_id(),
+                unit_id: WorkUnitId::new("unit-a").unwrap(),
+                worker_id: WorkerId::new("worker-a").unwrap(),
+                lease_id: LeaseId::from_bytes([1; 16]),
+            },
+            spec,
+            mutation_id(),
+        ));
+        let v2 = WorkProtocolRequest::for_version(WorkProtocolVersion::LegacyV2, resolve.clone());
+        assert!(matches!(
+            v2,
+            Err(WorkProtocolValueError::ArtifactAccessRequiresV3)
+        ));
+        let encoded = serde_json::to_string(&WorkProtocolRequest::new(resolve)).unwrap();
+        assert!(encoded.contains(r#""version":3"#));
+        assert!(serde_json::from_str::<WorkProtocolRequest>(&encoded).is_ok());
+        let v2_wire = encoded.replacen("\"version\":3", "\"version\":2", 1);
+        assert!(serde_json::from_str::<WorkProtocolRequest>(&v2_wire).is_err());
+    }
+
+    #[test]
+    fn artifact_access_response_round_trips_typed_outcomes() {
+        let spec = ArtifactAccessSpec::new(
+            ArtifactLocation::new("s3://bucket/model.bin").unwrap(),
+            ArtifactAccessOperation::Read,
+            1_789_000_000,
+        )
+        .unwrap();
+        let lease = ActiveLeaseIdentity {
+            queue_id: queue_id(),
+            unit_id: WorkUnitId::new("unit-a").unwrap(),
+            worker_id: WorkerId::new("worker-a").unwrap(),
+            lease_id: LeaseId::from_bytes([1; 16]),
+        };
+        let grant = ArtifactAccessGrant {
+            mutation_id: mutation_id(),
+            lease: lease.clone(),
+            spec: spec.clone(),
+            url: ArtifactAccessUrl::new("https://objects.example/model.bin?sig=secret").unwrap(),
+            expires_at_unix_seconds: 1_789_000_000,
+        };
+        let response = WorkProtocolResponse::new(WorkResult::ArtifactAccessResolved(
+            ArtifactAccessResolution::Granted(grant),
+        ));
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(encoded.contains("sig=secret"));
+        assert_eq!(
+            serde_json::from_str::<WorkProtocolResponse>(&encoded).unwrap(),
+            response
+        );
+
+        let retry = ArtifactAccessResolution::Retryable(ArtifactAccessRetryable {
+            mutation_id: mutation_id(),
+            lease,
+            spec,
+            reason: ArtifactAccessRetryReason::IssuerUnavailable,
+        });
+        let v2 = WorkProtocolResponse::for_version(
+            WorkProtocolVersion::LegacyV2,
+            WorkResult::ArtifactAccessResolved(retry),
+        );
+        assert!(matches!(
+            v2,
+            Err(WorkProtocolValueError::ArtifactAccessRequiresV3)
+        ));
+    }
+
+    #[test]
     fn responses_use_a_versioned_flat_result_envelope() {
         let response = WorkProtocolResponse::new(WorkResult::Registered(MutationReceipt {
             mutation_id: mutation_id(),
@@ -1486,7 +1861,7 @@ mod tests {
         assert_eq!(
             encoded,
             format!(
-                r#"{{"version":2,"result":"registered","payload":{{"mutation_id":"{}"}}}}"#,
+                r#"{{"version":3,"result":"registered","payload":{{"mutation_id":"{}"}}}}"#,
                 mutation_id()
             )
         );
@@ -1612,7 +1987,7 @@ mod tests {
         };
         let response = WorkProtocolResponse::new(WorkResult::QueueClaimModeSet(mode));
         let encoded = serde_json::to_string(&response).unwrap();
-        assert!(encoded.starts_with(r#"{"version":2,"result":"queue_claim_mode_set""#));
+        assert!(encoded.starts_with(r#"{"version":3,"result":"queue_claim_mode_set""#));
         assert!(serde_json::from_str::<WorkProtocolResponse>(&encoded).is_ok());
 
         let control = WorkProtocolResponse::new(WorkResult::QueueClaimControl(QueueClaimControl {
@@ -1622,7 +1997,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&control).unwrap(),
             format!(
-                r#"{{"version":2,"result":"queue_claim_control","payload":{{"queue_id":"{}","claim_mode":"open"}}}}"#,
+                r#"{{"version":3,"result":"queue_claim_control","payload":{{"queue_id":"{}","claim_mode":"open"}}}}"#,
                 queue_id()
             )
         );

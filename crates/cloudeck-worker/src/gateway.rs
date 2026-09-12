@@ -9,9 +9,9 @@
 use cloudeck_core::{
     MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES, ManagedPoolId, ManagedQueueInitializationRequest,
     QueueCatalogEntry, QueueOverview, QueueOverviewPage, QueueOverviewStatus,
-    QueueOverviewStatusError, QueueSummary, StoredWorkerProfile, WORK_PROTOCOL_VERSION, WorkAction,
-    WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult,
-    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkResult,
+    QueueOverviewStatusError, QueueSummary, StoredWorkerProfile, WorkAction, WorkErrorCode,
+    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError,
+    WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult,
     WorkerCredential, WorkerProfile, WorkerProfileId,
 };
 use js_sys::{Array, Promise, futures::JsFuture};
@@ -977,6 +977,24 @@ struct ProtocolVersion {
     version: u16,
 }
 
+enum ProtocolDecodeError {
+    Malformed,
+    Unsupported,
+    InvalidForVersion(WorkProtocolVersion),
+}
+
+fn decode_work_request(
+    body: &str,
+) -> std::result::Result<(WorkProtocolVersion, WorkProtocolRequest), ProtocolDecodeError> {
+    let probe = serde_json::from_str::<ProtocolVersion>(body)
+        .map_err(|_| ProtocolDecodeError::Malformed)?;
+    let version = WorkProtocolVersion::try_from(probe.version)
+        .map_err(|_| ProtocolDecodeError::Unsupported)?;
+    let request = serde_json::from_str::<WorkProtocolRequest>(body)
+        .map_err(|_| ProtocolDecodeError::InvalidForVersion(version))?;
+    Ok((version, request))
+}
+
 /// Serves one versioned work-protocol action
 async fn work(request: Request, env: &Env) -> Result<Response> {
     let authorities = match authorities(env) {
@@ -994,14 +1012,17 @@ async fn work(request: Request, env: &Env) -> Result<Response> {
     };
     // the version is read before the envelope so that a later protocol version,
     // whose body this build cannot decode, still answers unsupported_version
-    let Ok(probe) = serde_json::from_str::<ProtocolVersion>(&body) else {
-        return protocol_error(400, WorkErrorCode::InvalidRequest, false);
-    };
-    if probe.version != WORK_PROTOCOL_VERSION {
-        return protocol_error(400, WorkErrorCode::UnsupportedVersion, false);
-    }
-    let Ok(protocol_request) = serde_json::from_str::<WorkProtocolRequest>(&body) else {
-        return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+    let (version, protocol_request) = match decode_work_request(&body) {
+        Ok(request) => request,
+        Err(ProtocolDecodeError::Malformed) => {
+            return protocol_error(400, WorkErrorCode::InvalidRequest, false);
+        }
+        Err(ProtocolDecodeError::Unsupported) => {
+            return protocol_error(400, WorkErrorCode::UnsupportedVersion, false);
+        }
+        Err(ProtocolDecodeError::InvalidForVersion(version)) => {
+            return protocol_error_for_version(version, 400, WorkErrorCode::InvalidRequest, false);
+        }
     };
 
     let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
@@ -1013,7 +1034,7 @@ async fn work(request: Request, env: &Env) -> Result<Response> {
         authority == GatewayAuthority::Unproven
     };
     if !allowed {
-        return protocol_error(401, WorkErrorCode::Unauthorized, false);
+        return protocol_error_for_version(version, 401, WorkErrorCode::Unauthorized, false);
     }
 
     let stub = queue_stub(env, action_queue_id(&protocol_request.action))?;
@@ -1045,15 +1066,15 @@ async fn handshake(request: Request, env: &Env) -> Result<Response> {
     let Ok(probe) = serde_json::from_str::<ProtocolVersion>(&body) else {
         return handshake_error(400, WorkErrorCode::InvalidRequest, false);
     };
-    if probe.version != WORK_PROTOCOL_VERSION {
+    let Some(version) = WorkProtocolVersion::try_from(probe.version).ok() else {
         return handshake_error(400, WorkErrorCode::UnsupportedVersion, false);
-    }
+    };
     let Ok(handshake) = serde_json::from_str::<WorkHandshakeRequest>(&body) else {
-        return handshake_error(400, WorkErrorCode::InvalidRequest, false);
+        return handshake_error_for_version(version, 400, WorkErrorCode::InvalidRequest, false);
     };
     let authority = authorities.classify(bearer_credential(authorization.as_deref()).as_ref());
     if authority != GatewayAuthority::Unproven {
-        return handshake_error(401, WorkErrorCode::Unauthorized, false);
+        return handshake_error_for_version(version, 401, WorkErrorCode::Unauthorized, false);
     }
 
     let stub = queue_stub(env, &handshake.queue_id)?;
@@ -1307,6 +1328,7 @@ pub const fn action_queue_id(action: &WorkAction) -> &WorkQueueId {
         WorkAction::UnitInspection(request) => &request.queue_id,
         WorkAction::PublishWorkerObservation(request) => &request.queue_id,
         WorkAction::WorkerLogs(request) => &request.queue_id,
+        WorkAction::ResolveArtifactAccess(request) => &request.lease.queue_id,
         WorkAction::Cancel(request) => &request.queue_id,
         WorkAction::Requeue(request) => &request.queue_id,
         WorkAction::SetMaxActiveLeases(request) => &request.queue_id,
@@ -1326,8 +1348,18 @@ pub fn route_error(status: u16, error: &str, message: &str) -> Result<Response> 
 /// knows. A durable rejection carries a more specific reason and reports it
 /// through [`protocol_error_with_message`] instead.
 pub fn protocol_error(status: u16, code: WorkErrorCode, retryable: bool) -> Result<Response> {
+    protocol_error_for_version(WorkProtocolVersion::V3, status, code, retryable)
+}
+
+/// Builds a structured work-protocol failure for one accepted version
+pub fn protocol_error_for_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    retryable: bool,
+) -> Result<Response> {
     let message = code.as_str().replace('_', " ");
-    protocol_error_with_message(status, code, &message, retryable)
+    protocol_error_with_version(version, status, code, &message, retryable)
 }
 
 /// Builds a work-protocol failure that carries an already sanitized message
@@ -1337,11 +1369,25 @@ pub fn protocol_error_with_message(
     message: &str,
     retryable: bool,
 ) -> Result<Response> {
-    let response = WorkProtocolResponse::new(WorkResult::Error(WorkProtocolError {
-        code,
-        message: message.to_owned(),
-        retryable,
-    }));
+    protocol_error_with_version(WorkProtocolVersion::V3, status, code, message, retryable)
+}
+
+fn protocol_error_with_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    message: &str,
+    retryable: bool,
+) -> Result<Response> {
+    let response = WorkProtocolResponse::for_version(
+        version,
+        WorkResult::Error(WorkProtocolError {
+            code,
+            message: message.to_owned(),
+            retryable,
+        }),
+    )
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
     Response::from_json(&response).map(|response| response.with_status(status))
 }
 
@@ -1358,11 +1404,35 @@ pub fn handshake_error_with_message(
     message: &str,
     retryable: bool,
 ) -> Result<Response> {
-    let response = WorkHandshakeResponse::new(WorkHandshakeResult::Error(WorkProtocolError {
-        code,
-        message: message.to_owned(),
-        retryable,
-    }));
+    handshake_error_with_version(WorkProtocolVersion::V3, status, code, message, retryable)
+}
+
+/// Builds a capability-handshake failure for one accepted version
+pub fn handshake_error_for_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    retryable: bool,
+) -> Result<Response> {
+    let message = code.as_str().replace('_', " ");
+    handshake_error_with_version(version, status, code, &message, retryable)
+}
+
+fn handshake_error_with_version(
+    version: WorkProtocolVersion,
+    status: u16,
+    code: WorkErrorCode,
+    message: &str,
+    retryable: bool,
+) -> Result<Response> {
+    let response = WorkHandshakeResponse::for_version(
+        version,
+        WorkHandshakeResult::Error(WorkProtocolError {
+            code,
+            message: message.to_owned(),
+            retryable,
+        }),
+    );
     Response::from_json(&response).map(|response| response.with_status(status))
 }
 
@@ -1374,9 +1444,9 @@ mod tests {
     };
 
     use super::{
-        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, ProtocolVersion, QueueOverviewRead,
-        RequestBodyLimit, WorkProtocolRequest, assemble_queue_overviews, exceeds_body_limit,
-        may_read_queue_overviews,
+        MAX_QUEUE_CREATION_REQUEST_BYTES, MAX_REQUEST_BYTES, ProtocolDecodeError, ProtocolVersion,
+        QueueOverviewRead, RequestBodyLimit, WorkProtocolRequest, assemble_queue_overviews,
+        decode_work_request, exceeds_body_limit, may_read_queue_overviews,
     };
 
     fn queue_id(value: u8) -> WorkQueueId {
@@ -1455,6 +1525,16 @@ mod tests {
                 .version,
             3
         );
+    }
+
+    #[test]
+    fn v2_artifact_action_is_rejected_at_the_gateway_decoder() {
+        let envelope = r#"{"version":2,"action":"resolve_artifact_access","payload":{"lease":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","unit_id":"unit-a","worker_id":"worker-a","lease_id":"01912345-6789-7abc-8def-0123456789ac"},"spec":{"location":"s3://bucket/object","operation":"read","not_after_unix_seconds":1800000000},"mutation_id":"01912345-6789-7abc-8def-0123456789ad"}}"#;
+
+        assert!(matches!(
+            decode_work_request(envelope),
+            Err(ProtocolDecodeError::InvalidForVersion(version)) if version == cloudeck_core::WorkProtocolVersion::LegacyV2
+        ));
     }
 
     #[test]

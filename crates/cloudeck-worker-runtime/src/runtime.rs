@@ -4,27 +4,34 @@ use std::{
     future::Future,
     num::NonZeroU8,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cloudeck_client::{WorkClient, WorkClientError, WorkEndpoint};
 use cloudeck_core::{
-    ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest, FailLeaseRequest,
-    HeartbeatRequest, MutationId, QueueState, QueueSummaryRequest, RegisterWorkerRequest,
-    RenewLeaseRequest, WorkAssignment, WorkFailureCategory, WorkFailureReason,
-    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolValueError, WorkQueueId,
-    WorkResultBody, WorkerId, WorkerLogStream,
+    AcceptedCapability, ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest,
+    FailLeaseRequest, HeartbeatRequest, MutationId, QueueState, QueueSummaryRequest,
+    RegisterWorkerRequest, RenewLeaseRequest, WorkAssignment, WorkErrorCode, WorkFailureCategory,
+    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolError,
+    WorkProtocolValueError, WorkProtocolVersion, WorkQueueId, WorkResultBody, WorkerId,
+    WorkerLogStream,
 };
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
 
 use crate::{
+    artifact::{ArtifactAccessBroker, ArtifactAccessBrokerInput},
     handler::{Cancellation, WorkloadHandler, lease_channels},
     observe::{LogSink, ObservabilitySettings, spawn_observability},
 };
 
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_ARTIFACT_RENEWAL_THRESHOLD: Duration = Duration::from_secs(5);
 
 /// Timing and local-failure policy for one worker loop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +40,7 @@ pub struct WorkRuntimeConfig {
     lease_safety_margin: Duration,
     idle_poll_interval: Duration,
     max_consecutive_local_failures: NonZeroU8,
+    artifact_renewal_threshold: Duration,
     telemetry_interval: Duration,
     log_flush_interval: Duration,
     observability: bool,
@@ -69,6 +77,7 @@ impl WorkRuntimeConfig {
             lease_safety_margin,
             idle_poll_interval,
             max_consecutive_local_failures,
+            artifact_renewal_threshold: DEFAULT_ARTIFACT_RENEWAL_THRESHOLD,
             telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
             log_flush_interval: DEFAULT_LOG_FLUSH_INTERVAL,
             observability: true,
@@ -91,6 +100,18 @@ impl WorkRuntimeConfig {
         self.observability = observability;
         self.telemetry_interval = telemetry_interval;
         self.log_flush_interval = log_flush_interval;
+        Ok(self)
+    }
+
+    /// Sets the remaining lease time at which artifact resolution renews first
+    pub fn with_artifact_renewal_threshold(
+        mut self,
+        threshold: Duration,
+    ) -> Result<Self, WorkRuntimeConfigError> {
+        if threshold.is_zero() {
+            return Err(WorkRuntimeConfigError::ZeroArtifactRenewalThreshold);
+        }
+        self.artifact_renewal_threshold = threshold;
         Ok(self)
     }
 
@@ -136,6 +157,24 @@ impl WorkRuntimeConfig {
         self.max_consecutive_local_failures.get()
     }
 
+    /// Returns the artifact-resolution renewal threshold
+    #[must_use]
+    pub const fn artifact_renewal_threshold(self) -> Duration {
+        self.artifact_renewal_threshold
+    }
+
+    /// Returns the artifact transfer renewal threshold
+    #[must_use]
+    pub const fn artifact_transfer_threshold(self) -> Duration {
+        self.artifact_renewal_threshold
+    }
+
+    /// Returns the artifact access renewal threshold
+    #[must_use]
+    pub const fn artifact_access_threshold(self) -> Duration {
+        self.artifact_renewal_threshold
+    }
+
     /// Returns the time a cooperative handler has to stop after cancellation
     ///
     /// The runtime reserves the other half of the safety margin for serializing
@@ -153,6 +192,7 @@ impl Default for WorkRuntimeConfig {
             idle_poll_interval: Duration::from_secs(2),
             max_consecutive_local_failures: NonZeroU8::new(5)
                 .expect("default local failure limit is nonzero"),
+            artifact_renewal_threshold: DEFAULT_ARTIFACT_RENEWAL_THRESHOLD,
             telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
             log_flush_interval: DEFAULT_LOG_FLUSH_INTERVAL,
             observability: true,
@@ -181,6 +221,9 @@ pub enum WorkRuntimeConfigError {
     /// Log flushing would never run
     #[error("worker log flush interval must be greater than zero")]
     ZeroLogFlushInterval,
+    /// Artifact resolution would start without a renewal safety threshold
+    #[error("worker artifact renewal threshold must be greater than zero")]
+    ZeroArtifactRenewalThreshold,
 }
 
 /// Successful application result ready for protocol completion
@@ -298,6 +341,9 @@ pub enum WorkRuntimeError {
     /// A queue-closed error did not agree with the current queue summary
     #[error("service reported a closed queue whose summary is not terminal")]
     QueueClosedWithoutTerminalState,
+    /// The workload declared no supported v2 or v3 worker protocol
+    #[error("worker capabilities declare no supported CloudDeck protocol version")]
+    NoSupportedProtocolVersion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,13 +445,8 @@ impl WorkRuntime {
         handler: H,
     ) -> Result<WorkRuntimeExit, WorkRuntimeError> {
         let capabilities = handler.capabilities();
+        self.handshake_capabilities(&capabilities).await?;
         let queue_id = self.endpoint.queue_id().clone();
-        self.client
-            .handshake(
-                &self.endpoint,
-                WorkHandshakeRequest::new(queue_id.clone(), self.worker_id.clone(), capabilities),
-            )
-            .await?;
         handler
             .self_check()
             .await
@@ -438,6 +479,46 @@ impl WorkRuntime {
                 AssignmentDisposition::Continue => {}
                 AssignmentDisposition::Exit(exit) => return Ok(self.log_exit(&sink, exit)),
             }
+        }
+    }
+
+    async fn handshake_capabilities(
+        &self,
+        capabilities: &cloudeck_core::WorkloadCapabilities,
+    ) -> Result<AcceptedCapability, WorkRuntimeError> {
+        let selected_version = self.endpoint.negotiated_protocol_version();
+        let protocol_version =
+            select_protocol_version(selected_version, &capabilities.protocol_versions)
+                .ok_or(WorkRuntimeError::NoSupportedProtocolVersion)?;
+        let queue_id = self.endpoint.queue_id().clone();
+        let handshake = |version| {
+            WorkHandshakeRequest::for_version(
+                version,
+                queue_id.clone(),
+                self.worker_id.clone(),
+                capabilities.clone(),
+            )
+        };
+        match self
+            .client
+            .handshake(&self.endpoint, handshake(protocol_version))
+            .await
+        {
+            Ok(accepted) => Ok(accepted),
+            Err(error)
+                if selected_version.is_none()
+                    && protocol_version == WorkProtocolVersion::V3
+                    && capabilities
+                        .protocol_versions
+                        .supports(WorkProtocolVersion::LegacyV2.as_u16())
+                    && is_unsupported_protocol_version(&error) =>
+            {
+                self.client
+                    .handshake(&self.endpoint, handshake(WorkProtocolVersion::LegacyV2))
+                    .await
+                    .map_err(WorkRuntimeError::Client)
+            }
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -586,7 +667,18 @@ impl WorkRuntime {
             &format!("claimed unit {unit_id} (attempt {attempt})"),
         );
         let mut expires_at = assignment.expires_at_unix_seconds;
-        let (cancellation, context, progress) = lease_channels();
+        let expires_at_shared = Arc::new(AtomicI64::new(expires_at));
+        let (cancellation, mut context, progress) = lease_channels();
+        context.set_artifact_access(ArtifactAccessBroker::new(ArtifactAccessBrokerInput {
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            lease: lease.clone(),
+            state: assignment.artifact_access.clone(),
+            cancellation: cancellation.clone(),
+            expires_at_unix_seconds: Arc::clone(&expires_at_shared),
+            progress: progress.clone_receiver(),
+            renewal_threshold: self.config.artifact_renewal_threshold(),
+        }));
         // guarantees cooperative cancellation on every exit from this scope,
         // including a `?` early return or a panic, so a dropped handler future
         // never leaves blocking compute running
@@ -595,6 +687,10 @@ impl WorkRuntime {
         tokio::pin!(execution);
 
         let phase = loop {
+            let renewed_by_broker = expires_at_shared.load(Ordering::Acquire);
+            if renewed_by_broker > expires_at {
+                expires_at = renewed_by_broker;
+            }
             let remaining = match self.handler_time_remaining(expires_at) {
                 Ok(remaining) => remaining,
                 Err(error) => break HandlerPhase::Aborted(error),
@@ -616,12 +712,22 @@ impl WorkRuntime {
                 .renew(&lease, progress.latest(), expires_at, local_failures)
                 .await
             {
-                Ok(RenewStep::Continue(next)) => expires_at = next,
-                Ok(RenewStep::Deadline) => break HandlerPhase::Deadline,
+                Ok(RenewStep::Continue(next)) => {
+                    expires_at = next;
+                    update_shared_expiry(&expires_at_shared, next);
+                }
+                Ok(RenewStep::Deadline) => {
+                    cancellation.cancel_with(crate::handler::CancellationReason::Deadline);
+                    break HandlerPhase::Deadline;
+                }
                 Ok(RenewStep::Exit(WorkRuntimeExit::QueueCancelled)) => {
+                    cancellation.cancel_with_queue_cancelled();
                     break HandlerPhase::QueueCancelled;
                 }
-                Ok(RenewStep::Exit(WorkRuntimeExit::LeaseLost)) => break HandlerPhase::LeaseLost,
+                Ok(RenewStep::Exit(WorkRuntimeExit::LeaseLost)) => {
+                    cancellation.cancel_with_lease_loss();
+                    break HandlerPhase::LeaseLost;
+                }
                 Ok(RenewStep::Exit(exit)) => {
                     self.stop_and_fence(&cancellation, execution.as_mut(), &lease, expires_at)
                         .await;
@@ -631,10 +737,22 @@ impl WorkRuntime {
             }
         };
 
+        let renewed_by_broker = expires_at_shared.load(Ordering::Acquire);
+        if renewed_by_broker > expires_at {
+            expires_at = renewed_by_broker;
+        }
+
         // stop the handler cooperatively before submitting anything, so blocking
         // compute is guaranteed to have stopped and we never complete a lost lease
         let handler_result = match phase {
-            HandlerPhase::Finished(result) => result,
+            HandlerPhase::Finished(result) => {
+                if cancellation.is_cancelled() {
+                    return Ok(AssignmentDisposition::Exit(cancellation_exit(
+                        &cancellation,
+                    )));
+                }
+                result
+            }
             HandlerPhase::Deadline => {
                 let terminated = self.stop_handler(&cancellation, execution.as_mut()).await;
                 Err(Self::deadline_outcome(terminated))
@@ -672,8 +790,14 @@ impl WorkRuntime {
                 ),
             ),
         }
-        self.reconcile(lease, handler_result, expires_at, local_failures)
-            .await
+        self.reconcile(
+            &cancellation,
+            lease,
+            handler_result,
+            expires_at,
+            local_failures,
+        )
+        .await
     }
 
     /// Cancels the handler and waits, bounded, for it to actually return
@@ -752,6 +876,7 @@ impl WorkRuntime {
 
     async fn reconcile(
         &self,
+        cancellation: &Cancellation,
         lease: ActiveLeaseIdentity,
         handler_result: Result<WorkHandlerResult, WorkHandlerFailure>,
         expires_at: i64,
@@ -759,23 +884,35 @@ impl WorkRuntime {
     ) -> Result<AssignmentDisposition, WorkRuntimeError> {
         match handler_result {
             Ok(result) => {
+                if cancellation.is_cancelled() {
+                    return Ok(AssignmentDisposition::Exit(cancellation_exit(cancellation)));
+                }
                 let request = CompleteLeaseRequest {
                     lease,
                     mutation_id: MutationId::new(),
                     result_digest: result.result_digest,
                     result: result.result,
                 };
-                self.reconcile_completion(request, expires_at, local_failures)
+                self.reconcile_completion(cancellation, request, expires_at, local_failures)
                     .await
             }
             Err(failure) => {
+                if matches!(
+                    cancellation.reason(),
+                    Some(
+                        crate::handler::CancellationReason::QueueCancelled
+                            | crate::handler::CancellationReason::LeaseLost
+                    )
+                ) {
+                    return Ok(AssignmentDisposition::Exit(cancellation_exit(cancellation)));
+                }
                 let request = FailLeaseRequest {
                     lease,
                     mutation_id: MutationId::new(),
                     category: failure.category,
                     reason: failure.reason,
                 };
-                self.reconcile_failure(request, expires_at, local_failures)
+                self.reconcile_failure(cancellation, request, expires_at, local_failures)
                     .await
             }
         }
@@ -820,11 +957,15 @@ impl WorkRuntime {
 
     async fn reconcile_completion(
         &self,
+        cancellation: &Cancellation,
         request: CompleteLeaseRequest,
         expires_at: i64,
         local_failures: &mut u8,
     ) -> Result<AssignmentDisposition, WorkRuntimeError> {
         loop {
+            if cancellation.is_cancelled() {
+                return Ok(AssignmentDisposition::Exit(cancellation_exit(cancellation)));
+            }
             // once the lease has expired locally the server can only reject this
             // completion as a lease loss, so stop retrying at the local fence
             if self.lease_expired_locally(expires_at)? {
@@ -859,11 +1000,21 @@ impl WorkRuntime {
 
     async fn reconcile_failure(
         &self,
+        cancellation: &Cancellation,
         request: FailLeaseRequest,
         expires_at: i64,
         local_failures: &mut u8,
     ) -> Result<AssignmentDisposition, WorkRuntimeError> {
         loop {
+            if matches!(
+                cancellation.reason(),
+                Some(
+                    crate::handler::CancellationReason::QueueCancelled
+                        | crate::handler::CancellationReason::LeaseLost
+                )
+            ) {
+                return Ok(AssignmentDisposition::Exit(cancellation_exit(cancellation)));
+            }
             // stop delivering the failure once the lease has expired locally; the
             // server rejects an expired lease, so further attempts only race
             if self.lease_expired_locally(expires_at)? {
@@ -992,6 +1143,40 @@ enum RenewStep {
     Exit(WorkRuntimeExit),
 }
 
+fn cancellation_exit(cancellation: &Cancellation) -> WorkRuntimeExit {
+    match cancellation.reason() {
+        Some(crate::handler::CancellationReason::QueueCancelled) => WorkRuntimeExit::QueueCancelled,
+        _ => WorkRuntimeExit::LeaseLost,
+    }
+}
+
+fn preferred_protocol_version(
+    versions: &cloudeck_core::ProtocolVersions,
+) -> Option<WorkProtocolVersion> {
+    [WorkProtocolVersion::V3, WorkProtocolVersion::LegacyV2]
+        .into_iter()
+        .find(|version| versions.supports(version.as_u16()))
+}
+
+fn select_protocol_version(
+    selected: Option<WorkProtocolVersion>,
+    versions: &cloudeck_core::ProtocolVersions,
+) -> Option<WorkProtocolVersion> {
+    selected
+        .or_else(|| preferred_protocol_version(versions))
+        .filter(|version| versions.supports(version.as_u16()))
+}
+
+fn is_unsupported_protocol_version(error: &WorkClientError) -> bool {
+    matches!(
+        error,
+        WorkClientError::Remote(WorkProtocolError {
+            code: WorkErrorCode::UnsupportedVersion,
+            ..
+        })
+    )
+}
+
 fn unix_timestamp_seconds() -> Result<i64, WorkRuntimeError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1000,15 +1185,36 @@ fn unix_timestamp_seconds() -> Result<i64, WorkRuntimeError> {
     i64::try_from(seconds).map_err(|_| WorkRuntimeError::SystemClock)
 }
 
+fn update_shared_expiry(expiry: &AtomicI64, candidate: i64) {
+    let mut current = expiry.load(Ordering::Acquire);
+    while candidate > current {
+        match expiry.compare_exchange(current, candidate, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
 
     use cloudeck_client::{WorkClient, WorkCredential, WorkEndpoint};
-    use cloudeck_core::{WorkPayloadDigest, WorkQueueId, WorkerId};
+    use cloudeck_core::{
+        AcceptedCapability, CancellationSupport, CapabilityDigest, ProtocolVersions, ResumeSupport,
+        SchemaVersion, SchemaVersions, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse,
+        WorkHandshakeResult, WorkPayloadDigest, WorkProtocolError, WorkProtocolVersion,
+        WorkQueueId, WorkerId, WorkloadCapabilities, WorkloadFamily,
+    };
 
     use super::{
-        ClaimRequestSequence, WorkHandlerFailure, WorkHandlerResult, WorkRuntime, WorkRuntimeConfig,
+        ClaimRequestSequence, WorkHandlerFailure, WorkHandlerResult, WorkRuntime,
+        WorkRuntimeConfig, select_protocol_version,
     };
     use crate::handler::lease_channels;
 
@@ -1030,6 +1236,110 @@ mod tests {
             WorkerId::new("worker-0").unwrap(),
             WorkRuntimeConfig::default(),
         )
+    }
+
+    fn dual_protocol_capabilities() -> WorkloadCapabilities {
+        let schema = SchemaVersions::new(vec![SchemaVersion::new(1).unwrap()]).unwrap();
+        WorkloadCapabilities {
+            protocol_versions: ProtocolVersions::new(vec![2, 3]).unwrap(),
+            workload_family: WorkloadFamily::new("fixture").unwrap(),
+            request_schemas: schema.clone(),
+            result_schemas: schema.clone(),
+            proof_schemas: schema,
+            max_payload_bytes: 1_024.try_into().unwrap(),
+            max_result_bytes: 1_024.try_into().unwrap(),
+            progress: None,
+            cancellation: CancellationSupport::Cooperative,
+            resume: ResumeSupport::UnitBoundary,
+        }
+    }
+
+    fn read_http_body(stream: &mut TcpStream) -> Vec<u8> {
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let headers = String::from_utf8(headers).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then_some(value.trim())
+            })
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut body = vec![0_u8; content_length];
+        stream.read_exact(&mut body).unwrap();
+        body
+    }
+
+    fn write_http_response(stream: &mut TcpStream, status: &str, body: Vec<u8>) {
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn legacy_handshake_server(
+        listener: TcpListener,
+        capabilities: WorkloadCapabilities,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            for (index, incoming) in listener.incoming().take(2).enumerate() {
+                let mut stream = incoming.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let request: WorkHandshakeRequest =
+                    serde_json::from_slice(&read_http_body(&mut stream)).unwrap();
+                match index {
+                    0 => {
+                        assert_eq!(request.version, WorkProtocolVersion::V3);
+                        let response = WorkHandshakeResponse::for_version(
+                            WorkProtocolVersion::V3,
+                            WorkHandshakeResult::Error(WorkProtocolError {
+                                code: WorkErrorCode::UnsupportedVersion,
+                                message: "legacy queue".to_owned(),
+                                retryable: false,
+                            }),
+                        );
+                        write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            serde_json::to_vec(&response).unwrap(),
+                        );
+                    }
+                    1 => {
+                        assert_eq!(request.version, WorkProtocolVersion::LegacyV2);
+                        let accepted = AcceptedCapability::new(
+                            capabilities.negotiate(2).unwrap(),
+                            CapabilityDigest::from_sha256([3; 32]),
+                            false,
+                        );
+                        let response = WorkHandshakeResponse::for_version(
+                            WorkProtocolVersion::LegacyV2,
+                            WorkHandshakeResult::Accepted(accepted),
+                        );
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            serde_json::to_vec(&response).unwrap(),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        })
     }
 
     #[tokio::test]
@@ -1113,6 +1423,59 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            WorkRuntimeConfig::default()
+                .with_artifact_renewal_threshold(Duration::ZERO)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pinned_endpoint_version_is_preferred_during_capability_selection() {
+        let both = ProtocolVersions::new(vec![2, 3]).unwrap();
+        let v2 = ProtocolVersions::new(vec![2]).unwrap();
+
+        assert_eq!(
+            select_protocol_version(Some(WorkProtocolVersion::LegacyV2), &both),
+            Some(WorkProtocolVersion::LegacyV2)
+        );
+        assert_eq!(
+            select_protocol_version(None, &both),
+            Some(WorkProtocolVersion::V3)
+        );
+        assert_eq!(
+            select_protocol_version(Some(WorkProtocolVersion::V3), &v2),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unpinned_dual_protocol_worker_falls_back_to_legacy_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint_url = format!("http://{}", listener.local_addr().unwrap());
+        let capabilities = dual_protocol_capabilities();
+        let server = legacy_handshake_server(listener, capabilities.clone());
+        let endpoint = WorkEndpoint::loopback_http(
+            endpoint_url.parse().unwrap(),
+            queue_id(),
+            WorkCredential::new("a".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let runtime = WorkRuntime::new(
+            WorkClient::new().unwrap(),
+            endpoint.clone(),
+            WorkerId::new("worker-0").unwrap(),
+            WorkRuntimeConfig::default(),
+        );
+
+        let accepted = runtime.handshake_capabilities(&capabilities).await.unwrap();
+
+        assert_eq!(accepted.protocol_version, WorkProtocolVersion::LegacyV2);
+        assert_eq!(
+            endpoint.negotiated_protocol_version(),
+            Some(WorkProtocolVersion::LegacyV2)
+        );
+        server.join().unwrap();
     }
 
     #[test]

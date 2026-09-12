@@ -24,6 +24,7 @@ const ACTIONS: &[&str] = &[
     include_str!("../fixtures/actions/requeue.json"),
     include_str!("../fixtures/actions/set_max_active_leases.json"),
     include_str!("../fixtures/actions/set_queue_claim_mode.json"),
+    include_str!("../fixtures/actions/resolve_artifact_access.json"),
 ];
 
 const RESULTS: &[&str] = &[
@@ -45,6 +46,7 @@ const RESULTS: &[&str] = &[
     include_str!("../fixtures/results/max_active_leases_set.json"),
     include_str!("../fixtures/results/queue_claim_mode_set.json"),
     include_str!("../fixtures/results/error.json"),
+    include_str!("../fixtures/results/artifact_access_resolved.json"),
 ];
 
 const DIGEST_VECTORS: &str = include_str!("../fixtures/digests/vectors.json");
@@ -53,7 +55,7 @@ const ARTIFACT_VECTORS: &str = include_str!("../fixtures/artifacts/vectors.json"
 
 #[test]
 fn every_action_fixture_round_trips_with_exact_bytes() {
-    assert_eq!(ACTIONS.len(), 17, "one fixture per WorkAction variant");
+    assert_eq!(ACTIONS.len(), 18, "one fixture per WorkAction variant");
     for fixture in ACTIONS {
         let parsed: WorkProtocolRequest =
             serde_json::from_str(fixture).expect("fixture parses as a request envelope");
@@ -71,7 +73,7 @@ fn every_action_fixture_round_trips_with_exact_bytes() {
 
 #[test]
 fn every_result_fixture_round_trips_with_exact_bytes() {
-    assert_eq!(RESULTS.len(), 18, "one fixture per WorkResult variant");
+    assert_eq!(RESULTS.len(), 19, "one fixture per WorkResult variant");
     for fixture in RESULTS {
         let parsed: WorkProtocolResponse =
             serde_json::from_str(fixture).expect("fixture parses as a response envelope");

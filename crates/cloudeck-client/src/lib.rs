@@ -1,4 +1,4 @@
-//! Authenticated worker and operator client for CloudDeck work protocol v2
+//! Authenticated worker and operator client for CloudDeck work protocols v2 and v3
 //!
 //! This crate owns HTTP limits, transient retry policy, one-time managed
 //! bootstrap exchange, capability handshake, and typed work actions. Callers
@@ -12,20 +12,22 @@
 use std::{
     env, fmt,
     net::IpAddr,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use cloudeck_core::{
-    AcceptedCapability, CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest,
-    CompletionOutcome, ExternalQueueInitializationRequest, FailLeaseRequest, FailureOutcome,
-    HeartbeatRequest, MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
-    ManagedQueueInitializationRequest, MutationReceipt, OperatorStatus,
+    AcceptedCapability, ActiveLeaseIdentity, ArtifactAccessResolution, ArtifactAccessSpec,
+    CancelQueueRequest, ClaimOutcome, ClaimWorkRequest, CompleteLeaseRequest, CompletionOutcome,
+    ExternalQueueInitializationRequest, FailLeaseRequest, FailureOutcome, HeartbeatRequest,
+    MAX_QUEUE_OVERVIEW_PAGE_LIMIT, ManagedPoolId, ManagedPoolStatus,
+    ManagedQueueInitializationRequest, MutationId, MutationReceipt, OperatorStatus,
     PublishWorkerObservationRequest, QueueDefinition, QueueIdentity, QueueInitializationResponse,
     QueueOverviewPage, QueueSummary, QueueSummaryRequest, RenewLeaseRequest, RenewalOutcome,
-    StoredWorkerProfile, UnitResultPage, UnitResultsRequest, WorkAction, WorkErrorCode,
-    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError,
-    WorkProtocolRequest, WorkProtocolResponse, WorkQueueId, WorkResult, WorkerId, WorkerProfile,
-    WorkerProfileId,
+    ResolveArtifactAccessRequest, StoredWorkerProfile, UnitResultPage, UnitResultsRequest,
+    WorkAction, WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult,
+    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolValueError,
+    WorkProtocolVersion, WorkQueueId, WorkResult, WorkerId, WorkerProfile, WorkerProfileId,
 };
 use reqwest::{
     Method, StatusCode,
@@ -100,6 +102,7 @@ pub struct WorkEndpoint {
     api_base_url: Url,
     queue_id: WorkQueueId,
     credential: WorkCredential,
+    protocol_version: Arc<OnceLock<WorkProtocolVersion>>,
 }
 
 /// Deployment authority selected for one control-plane endpoint
@@ -193,7 +196,20 @@ impl WorkEndpoint {
             api_base_url: normalized_base(api_base_url),
             queue_id,
             credential,
+            protocol_version: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Constructs an HTTPS endpoint pinned to an explicit protocol version
+    pub fn new_with_protocol_version(
+        api_base_url: Url,
+        queue_id: WorkQueueId,
+        credential: WorkCredential,
+        protocol_version: WorkProtocolVersion,
+    ) -> Result<Self, WorkClientError> {
+        let endpoint = Self::new(api_base_url, queue_id, credential)?;
+        endpoint.pin_protocol_version(protocol_version)?;
+        Ok(endpoint)
     }
 
     /// Constructs an HTTP endpoint restricted to a loopback development host
@@ -207,13 +223,61 @@ impl WorkEndpoint {
             api_base_url: normalized_base(api_base_url),
             queue_id,
             credential,
+            protocol_version: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Constructs a loopback HTTP endpoint pinned to an explicit protocol
+    /// version
+    pub fn loopback_http_with_protocol_version(
+        api_base_url: Url,
+        queue_id: WorkQueueId,
+        credential: WorkCredential,
+        protocol_version: WorkProtocolVersion,
+    ) -> Result<Self, WorkClientError> {
+        let endpoint = Self::loopback_http(api_base_url, queue_id, credential)?;
+        endpoint.pin_protocol_version(protocol_version)?;
+        Ok(endpoint)
     }
 
     /// Returns the exact queue identity
     #[must_use]
     pub const fn queue_id(&self) -> &WorkQueueId {
         &self.queue_id
+    }
+
+    /// Returns the negotiated protocol version, or the v3 default before a
+    /// handshake has selected one
+    #[must_use]
+    pub fn protocol_version(&self) -> WorkProtocolVersion {
+        self.protocol_version
+            .get()
+            .copied()
+            .unwrap_or(WorkProtocolVersion::V3)
+    }
+
+    /// Returns the protocol version selected by a successful handshake
+    #[must_use]
+    pub fn negotiated_protocol_version(&self) -> Option<WorkProtocolVersion> {
+        self.protocol_version.get().copied()
+    }
+
+    fn pin_protocol_version(&self, version: WorkProtocolVersion) -> Result<(), WorkClientError> {
+        match self.protocol_version.get() {
+            Some(selected) if *selected != version => {
+                Err(WorkClientError::ProtocolVersionConflict {
+                    expected: *selected,
+                    actual: version,
+                })
+            }
+            Some(_) => Ok(()),
+            None => self.protocol_version.set(version).map_err(|_| {
+                WorkClientError::ProtocolVersionConflict {
+                    expected: self.protocol_version(),
+                    actual: version,
+                }
+            }),
+        }
     }
 
     fn url(&self, path: &str) -> Result<Url, WorkClientError> {
@@ -230,6 +294,172 @@ impl fmt::Debug for WorkEndpoint {
             .field("api_base_url", &self.api_base_url)
             .field("queue_id", &self.queue_id)
             .field("credential", &self.credential)
+            .field("protocol_version", &self.protocol_version())
+            .finish()
+    }
+}
+
+/// One authenticated worker session pinned to the protocol selected by its
+/// capability handshake
+#[derive(Clone)]
+pub struct WorkSession {
+    client: WorkClient,
+    endpoint: WorkEndpoint,
+    accepted: AcceptedCapability,
+    protocol_version: WorkProtocolVersion,
+}
+
+impl WorkSession {
+    /// Returns the endpoint bound to this session
+    #[must_use]
+    pub const fn endpoint(&self) -> &WorkEndpoint {
+        &self.endpoint
+    }
+
+    /// Returns the accepted capability identity
+    #[must_use]
+    pub const fn accepted_capability(&self) -> &AcceptedCapability {
+        &self.accepted
+    }
+
+    /// Returns the one protocol version used by every work request
+    #[must_use]
+    pub const fn protocol_version(&self) -> WorkProtocolVersion {
+        self.protocol_version
+    }
+
+    /// Registers or replays one worker registration
+    pub async fn register(
+        &self,
+        request: cloudeck_core::RegisterWorkerRequest,
+    ) -> Result<MutationReceipt, WorkClientError> {
+        self.client.register(&self.endpoint, request).await
+    }
+
+    /// Claims or replays one exact claim mutation
+    pub async fn claim(&self, request: ClaimWorkRequest) -> Result<ClaimOutcome, WorkClientError> {
+        self.client.claim(&self.endpoint, request).await
+    }
+
+    /// Renews or replays one exact active-lease mutation
+    pub async fn renew(
+        &self,
+        request: RenewLeaseRequest,
+    ) -> Result<RenewalOutcome, WorkClientError> {
+        self.client.renew(&self.endpoint, request).await
+    }
+
+    /// Renews or replays one active-lease mutation without retrying past a
+    /// local delivery deadline
+    pub async fn renew_within(
+        &self,
+        request: RenewLeaseRequest,
+        deadline: Option<Instant>,
+    ) -> Result<RenewalOutcome, WorkClientError> {
+        self.client
+            .renew_within(&self.endpoint, request, deadline)
+            .await
+    }
+
+    /// Completes or replays one exact active-lease mutation
+    pub async fn complete(
+        &self,
+        request: CompleteLeaseRequest,
+    ) -> Result<CompletionOutcome, WorkClientError> {
+        self.client.complete(&self.endpoint, request).await
+    }
+
+    /// Fails or replays one exact active-lease mutation
+    pub async fn fail(&self, request: FailLeaseRequest) -> Result<FailureOutcome, WorkClientError> {
+        self.client.fail(&self.endpoint, request).await
+    }
+
+    /// Sends or replays one worker heartbeat
+    pub async fn heartbeat(
+        &self,
+        request: HeartbeatRequest,
+    ) -> Result<MutationReceipt, WorkClientError> {
+        self.client.heartbeat(&self.endpoint, request).await
+    }
+
+    /// Sends or replays one worker telemetry and log observation
+    pub async fn publish_observation(
+        &self,
+        request: PublishWorkerObservationRequest,
+    ) -> Result<MutationReceipt, WorkClientError> {
+        self.client
+            .publish_observation(&self.endpoint, request)
+            .await
+    }
+
+    /// Reads the aggregate state of the endpoint queue
+    pub async fn queue_summary(
+        &self,
+        request: QueueSummaryRequest,
+    ) -> Result<QueueSummary, WorkClientError> {
+        self.client.queue_summary(&self.endpoint, request).await
+    }
+
+    /// Resolves one exact queue-declared artifact for the active lease
+    pub async fn resolve_artifact_access(
+        &self,
+        request: ResolveArtifactAccessRequest,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.client
+            .resolve_artifact_access(&self.endpoint, request)
+            .await
+    }
+
+    /// Resolves one artifact using the active lease, declaration, and
+    /// caller-owned mutation identity
+    pub async fn resolve_artifact_access_for(
+        &self,
+        lease: ActiveLeaseIdentity,
+        spec: ArtifactAccessSpec,
+        mutation_id: MutationId,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.client
+            .resolve_artifact_access_for(&self.endpoint, lease, spec, mutation_id)
+            .await
+    }
+
+    /// Resolves one artifact without retrying transport delivery past a local
+    /// lease deadline
+    pub async fn resolve_artifact_access_within(
+        &self,
+        request: ResolveArtifactAccessRequest,
+        deadline: Option<Instant>,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.client
+            .resolve_artifact_access_within(&self.endpoint, request, deadline)
+            .await
+    }
+
+    /// Resolves one artifact with a bounded local delivery deadline
+    pub async fn resolve_artifact_access_for_within(
+        &self,
+        lease: ActiveLeaseIdentity,
+        spec: ArtifactAccessSpec,
+        mutation_id: MutationId,
+        deadline: Option<Instant>,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.client
+            .resolve_artifact_access_for_within(&self.endpoint, lease, spec, mutation_id, deadline)
+            .await
+    }
+
+    /// Executes one typed action using this session's pinned version
+    pub async fn execute(&self, action: WorkAction) -> Result<WorkResult, WorkClientError> {
+        self.client.execute(&self.endpoint, action).await
+    }
+}
+
+impl fmt::Debug for WorkSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkSession")
+            .field("endpoint", &self.endpoint)
+            .field("accepted", &self.accepted)
             .finish()
     }
 }
@@ -629,17 +859,76 @@ impl WorkClient {
         if request.queue_id != endpoint.queue_id {
             return Err(WorkClientError::IdentityMismatch);
         }
+        if let Some(selected) = endpoint.negotiated_protocol_version()
+            && selected != request.version
+        {
+            return Err(WorkClientError::ProtocolVersionConflict {
+                expected: selected,
+                actual: request.version,
+            });
+        }
         let response: WorkHandshakeResponse = self
-            .post_json(
+            .post_json_expected(
                 endpoint.url("v1/work/handshake")?,
                 Some(&endpoint.credential),
                 &request,
+                request.version,
             )
             .await?;
+        if response.version != request.version {
+            return Err(WorkClientError::ProtocolVersionMismatch {
+                expected: request.version,
+                actual: response.version,
+            });
+        }
         match response.result {
-            WorkHandshakeResult::Accepted(accepted) => Ok(accepted),
+            WorkHandshakeResult::Accepted(accepted) => {
+                let accepted_version = WorkProtocolVersion::try_from(accepted.protocol_version)
+                    .map_err(WorkClientError::Protocol)?;
+                if accepted_version != request.version {
+                    return Err(WorkClientError::ProtocolVersionMismatch {
+                        expected: request.version,
+                        actual: accepted_version,
+                    });
+                }
+                endpoint.pin_protocol_version(accepted_version)?;
+                Ok(accepted)
+            }
             WorkHandshakeResult::Error(error) => Err(WorkClientError::Remote(error)),
         }
+    }
+
+    /// Performs a capability handshake and returns a version-pinned session
+    pub async fn handshake_session(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: WorkHandshakeRequest,
+    ) -> Result<WorkSession, WorkClientError> {
+        let accepted = self.handshake(endpoint, request).await?;
+        Ok(WorkSession {
+            client: self.clone(),
+            endpoint: endpoint.clone(),
+            accepted,
+            protocol_version: endpoint.protocol_version(),
+        })
+    }
+
+    /// Alias for [`Self::handshake_session`]
+    pub async fn connect(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: WorkHandshakeRequest,
+    ) -> Result<WorkSession, WorkClientError> {
+        self.handshake_session(endpoint, request).await
+    }
+
+    /// Alias for [`Self::handshake_session`]
+    pub async fn session(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: WorkHandshakeRequest,
+    ) -> Result<WorkSession, WorkClientError> {
+        self.handshake_session(endpoint, request).await
     }
 
     /// Executes any typed protocol action with bounded transient retries
@@ -658,14 +947,24 @@ impl WorkClient {
         action: WorkAction,
         deadline: Option<Instant>,
     ) -> Result<WorkResult, WorkClientError> {
+        let version = endpoint.protocol_version();
+        let request =
+            WorkProtocolRequest::for_version(version, action).map_err(WorkClientError::Protocol)?;
         let response: WorkProtocolResponse = self
-            .post_json_within(
+            .post_json_expected_within(
                 endpoint.url("v1/work")?,
                 Some(&endpoint.credential),
-                &WorkProtocolRequest::new(action),
+                &request,
                 deadline,
+                version,
             )
             .await?;
+        if response.version != version {
+            return Err(WorkClientError::ProtocolVersionMismatch {
+                expected: version,
+                actual: response.version,
+            });
+        }
         match response.result {
             WorkResult::Error(error) => Err(WorkClientError::Remote(error)),
             result => Ok(result),
@@ -677,13 +976,23 @@ impl WorkClient {
         endpoint: &ControlEndpoint,
         action: WorkAction,
     ) -> Result<WorkResult, WorkClientError> {
+        let version = WorkProtocolVersion::V3;
+        let request =
+            WorkProtocolRequest::for_version(version, action).map_err(WorkClientError::Protocol)?;
         let response: WorkProtocolResponse = self
-            .post_json(
+            .post_json_expected(
                 endpoint.url("v1/work")?,
                 Some(&endpoint.credential),
-                &WorkProtocolRequest::new(action),
+                &request,
+                version,
             )
             .await?;
+        if response.version != version {
+            return Err(WorkClientError::ProtocolVersionMismatch {
+                expected: version,
+                actual: response.version,
+            });
+        }
         match response.result {
             WorkResult::Error(error) => Err(WorkClientError::Remote(error)),
             result => Ok(result),
@@ -723,9 +1032,87 @@ impl WorkClient {
         endpoint: &WorkEndpoint,
         request: RenewLeaseRequest,
     ) -> Result<RenewalOutcome, WorkClientError> {
-        match self.execute(endpoint, WorkAction::Renew(request)).await? {
+        self.renew_within(endpoint, request, None).await
+    }
+
+    /// Renews or replays one active-lease mutation without retrying past a
+    /// local delivery deadline
+    pub async fn renew_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: RenewLeaseRequest,
+        deadline: Option<Instant>,
+    ) -> Result<RenewalOutcome, WorkClientError> {
+        match self
+            .execute_within(endpoint, WorkAction::Renew(request), deadline)
+            .await?
+        {
             WorkResult::Renewed(value) => Ok(value),
             _ => Err(WorkClientError::UnexpectedResult("renew")),
+        }
+    }
+
+    /// Resolves one exact queue-declared artifact for an active lease
+    pub async fn resolve_artifact_access(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: ResolveArtifactAccessRequest,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.resolve_artifact_access_within(endpoint, request, None)
+            .await
+    }
+
+    /// Resolves one exact artifact using the active lease, declaration, and
+    /// caller-owned mutation identity
+    pub async fn resolve_artifact_access_for(
+        &self,
+        endpoint: &WorkEndpoint,
+        lease: ActiveLeaseIdentity,
+        spec: ArtifactAccessSpec,
+        mutation_id: MutationId,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.resolve_artifact_access(
+            endpoint,
+            ResolveArtifactAccessRequest::new(lease, spec, mutation_id),
+        )
+        .await
+    }
+
+    /// Resolves one exact artifact with a bounded local delivery deadline
+    pub async fn resolve_artifact_access_for_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        lease: ActiveLeaseIdentity,
+        spec: ArtifactAccessSpec,
+        mutation_id: MutationId,
+        deadline: Option<Instant>,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        self.resolve_artifact_access_within(
+            endpoint,
+            ResolveArtifactAccessRequest::new(lease, spec, mutation_id),
+            deadline,
+        )
+        .await
+    }
+
+    /// Resolves one artifact without retrying transport delivery past a local
+    /// lease deadline
+    pub async fn resolve_artifact_access_within(
+        &self,
+        endpoint: &WorkEndpoint,
+        request: ResolveArtifactAccessRequest,
+        deadline: Option<Instant>,
+    ) -> Result<ArtifactAccessResolution, WorkClientError> {
+        match self
+            .execute_within(
+                endpoint,
+                WorkAction::ResolveArtifactAccess(request),
+                deadline,
+            )
+            .await?
+        {
+            WorkResult::ArtifactAccessResolved(value) => Ok(value),
+            _ => Err(WorkClientError::UnexpectedResult("resolve_artifact_access")),
         }
     }
 
@@ -847,6 +1234,17 @@ impl WorkClient {
         self.post_json_within(url, credential, request, None).await
     }
 
+    async fn post_json_expected<T: Serialize, R: DeserializeOwned>(
+        &self,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: &T,
+        expected_version: WorkProtocolVersion,
+    ) -> Result<R, WorkClientError> {
+        self.post_json_expected_within(url, credential, request, None, expected_version)
+            .await
+    }
+
     async fn post_json_within<T: Serialize, R: DeserializeOwned>(
         &self,
         url: Url,
@@ -856,6 +1254,25 @@ impl WorkClient {
     ) -> Result<R, WorkClientError> {
         self.send_json_within(Method::POST, url, credential, Some(request), deadline)
             .await
+    }
+
+    async fn post_json_expected_within<T: Serialize, R: DeserializeOwned>(
+        &self,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: &T,
+        deadline: Option<Instant>,
+        expected_version: WorkProtocolVersion,
+    ) -> Result<R, WorkClientError> {
+        self.send_json_expected_within(
+            Method::POST,
+            url,
+            credential,
+            Some(request),
+            deadline,
+            expected_version,
+        )
+        .await
     }
 
     async fn send_json<T: Serialize, R: DeserializeOwned>(
@@ -876,6 +1293,39 @@ impl WorkClient {
         credential: Option<&WorkCredential>,
         request: Option<&T>,
         deadline: Option<Instant>,
+    ) -> Result<R, WorkClientError> {
+        self.send_json_within_inner(method, url, credential, request, deadline, None)
+            .await
+    }
+
+    async fn send_json_expected_within<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: Option<&T>,
+        deadline: Option<Instant>,
+        expected_version: WorkProtocolVersion,
+    ) -> Result<R, WorkClientError> {
+        self.send_json_within_inner(
+            method,
+            url,
+            credential,
+            request,
+            deadline,
+            Some(expected_version),
+        )
+        .await
+    }
+
+    async fn send_json_within_inner<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        credential: Option<&WorkCredential>,
+        request: Option<&T>,
+        deadline: Option<Instant>,
+        expected_version: Option<WorkProtocolVersion>,
     ) -> Result<R, WorkClientError> {
         let body = request
             .map(serde_json::to_vec)
@@ -916,10 +1366,14 @@ impl WorkClient {
                         return Err(WorkClientError::ResponseTooLarge(bytes.len()));
                     }
                     if status.is_success() {
-                        return serde_json::from_slice(&bytes).map_err(WorkClientError::Decode);
+                        let decoded =
+                            serde_json::from_slice::<R>(&bytes).map_err(WorkClientError::Decode)?;
+                        return Ok(decoded);
                     }
-                    let error = decode_remote_error(&bytes)
-                        .unwrap_or_else(|| WorkClientError::HttpStatus(status.as_u16()));
+                    let error = match decode_remote_error(&bytes, expected_version)? {
+                        Some(error) => error,
+                        None => WorkClientError::HttpStatus(status.as_u16()),
+                    };
                     if retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
                         let delay = retry_after.unwrap_or_else(|| retry_delay(attempt));
                         if remaining_before(deadline).is_some_and(|remaining| delay >= remaining) {
@@ -993,6 +1447,9 @@ pub enum WorkClientError {
     /// Response JSON could not be decoded
     #[error("CloudDeck response decoding failed: {0}")]
     Decode(serde_json::Error),
+    /// A typed protocol value could not be constructed
+    #[error("CloudDeck protocol value is invalid: {0}")]
+    Protocol(WorkProtocolValueError),
     /// Request body exceeded the client bound
     #[error("CloudDeck request has {0} bytes and exceeds its bound")]
     RequestTooLarge(usize),
@@ -1015,6 +1472,22 @@ pub enum WorkClientError {
     /// Bootstrap response did not match signed identities
     #[error("CloudDeck bootstrap response changed queue or worker identity")]
     IdentityMismatch,
+    /// A response used a protocol version other than the pinned session
+    #[error("CloudDeck response used protocol version {actual}; expected {expected}")]
+    ProtocolVersionMismatch {
+        /// Session protocol version
+        expected: WorkProtocolVersion,
+        /// Version carried by the response
+        actual: WorkProtocolVersion,
+    },
+    /// One endpoint was asked to use a second protocol version
+    #[error("CloudDeck endpoint is pinned to protocol version {expected}; got {actual}")]
+    ProtocolVersionConflict {
+        /// Version selected by the endpoint
+        expected: WorkProtocolVersion,
+        /// Version requested by the caller
+        actual: WorkProtocolVersion,
+    },
     /// Queue catalog response did not match the requested queue and label
     #[error("CloudDeck queue catalog changed the requested queue or label")]
     QueueLabelMismatch,
@@ -1184,21 +1657,37 @@ fn retry_delay(attempt: u8) -> Duration {
     INITIAL_RETRY_DELAY.saturating_mul(1_u32 << attempt.min(4))
 }
 
-fn decode_remote_error(body: &[u8]) -> Option<WorkClientError> {
-    let response = serde_json::from_slice::<WorkProtocolResponse>(body).ok()?;
+fn decode_remote_error(
+    body: &[u8],
+    expected_version: Option<WorkProtocolVersion>,
+) -> Result<Option<WorkClientError>, WorkClientError> {
+    let Ok(response) = serde_json::from_slice::<WorkProtocolResponse>(body) else {
+        return Ok(None);
+    };
+    if let Some(expected) = expected_version
+        && response.version != expected
+    {
+        return Err(WorkClientError::ProtocolVersionMismatch {
+            expected,
+            actual: response.version,
+        });
+    }
     match response.result {
-        WorkResult::Error(error) => Some(WorkClientError::Remote(error)),
-        _ => None,
+        WorkResult::Error(error) => Ok(Some(WorkClientError::Remote(error))),
+        _ => Ok(None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidWorkCredential, WorkClientError, WorkCredential, WorkEndpoint, validate_queue_label,
-        validate_queue_overview_limit,
+        InvalidWorkCredential, WorkClientError, WorkCredential, WorkEndpoint, decode_remote_error,
+        validate_queue_label, validate_queue_overview_limit,
     };
-    use cloudeck_core::WorkQueueId;
+    use cloudeck_core::{
+        HeartbeatRequest, MutationId, WorkAction, WorkProtocolError, WorkProtocolRequest,
+        WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult,
+    };
     use url::Url;
 
     fn queue_id() -> WorkQueueId {
@@ -1271,6 +1760,83 @@ mod tests {
         assert!(matches!(
             validate_queue_overview_limit(101),
             Err(WorkClientError::InvalidQueueOverviewLimit)
+        ));
+    }
+
+    #[test]
+    fn endpoint_defaults_to_v3_and_explicit_v2_is_pinned() {
+        let credential = WorkCredential::new("x".repeat(32)).unwrap();
+        let default = WorkEndpoint::new(
+            Url::parse("https://cloudeck.example").unwrap(),
+            queue_id(),
+            credential.clone(),
+        )
+        .unwrap();
+        assert_eq!(default.protocol_version(), WorkProtocolVersion::V3);
+        assert!(default.negotiated_protocol_version().is_none());
+
+        let legacy = WorkEndpoint::new_with_protocol_version(
+            Url::parse("https://cloudeck.example").unwrap(),
+            queue_id(),
+            credential,
+            WorkProtocolVersion::LegacyV2,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.negotiated_protocol_version(),
+            Some(WorkProtocolVersion::LegacyV2)
+        );
+        assert_eq!(
+            legacy.clone().protocol_version(),
+            WorkProtocolVersion::LegacyV2
+        );
+    }
+
+    #[test]
+    fn work_envelopes_pin_v2_and_v3_versions() {
+        let heartbeat = HeartbeatRequest {
+            queue_id: queue_id(),
+            worker_id: "worker-0".parse().unwrap(),
+            mutation_id: MutationId::new(),
+        };
+        let v2 = WorkProtocolRequest::for_version(
+            WorkProtocolVersion::LegacyV2,
+            WorkAction::Heartbeat(heartbeat.clone()),
+        )
+        .unwrap();
+        let v3 = WorkProtocolRequest::for_version(
+            WorkProtocolVersion::V3,
+            WorkAction::Heartbeat(heartbeat),
+        )
+        .unwrap();
+
+        let v2_decoded: WorkProtocolRequest =
+            serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
+        let v3_decoded: WorkProtocolRequest =
+            serde_json::from_str(&serde_json::to_string(&v3).unwrap()).unwrap();
+        assert_eq!(v2_decoded.version, WorkProtocolVersion::LegacyV2);
+        assert_eq!(v3_decoded.version, WorkProtocolVersion::V3);
+    }
+
+    #[test]
+    fn mismatched_typed_error_response_is_rejected() {
+        let response = WorkProtocolResponse::for_version(
+            WorkProtocolVersion::V3,
+            WorkResult::Error(WorkProtocolError {
+                code: cloudeck_core::WorkErrorCode::Internal,
+                message: "temporary service failure".to_owned(),
+                retryable: true,
+            }),
+        )
+        .unwrap();
+        let body = serde_json::to_vec(&response).unwrap();
+
+        assert!(matches!(
+            decode_remote_error(&body, Some(WorkProtocolVersion::LegacyV2)),
+            Err(WorkClientError::ProtocolVersionMismatch {
+                expected: WorkProtocolVersion::LegacyV2,
+                actual: WorkProtocolVersion::V3,
+            })
         ));
     }
 }

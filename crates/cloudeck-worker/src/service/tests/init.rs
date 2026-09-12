@@ -6,8 +6,8 @@ use super::{
     QueueReservation, QueueService, QueueStore, QueueWorkerSource, RegisterWorkerRequest,
     RenewLeaseRequest, RetryPolicy, ServiceError, Sha256Digest, WorkAction, WorkProgress,
     WorkResult, WorkUnitSpec, WorkUnitState, WorkerCredential, assignment, complete, initialize,
-    lease_identity, mutation, queue_id, queue_request, set_max_active_leases, unit_id, units,
-    units_without_progress, worker,
+    lease_identity, legacy_request, mutation, queue_id, queue_request, seed_legacy_queue,
+    set_max_active_leases, unit_id, units, units_without_progress, worker,
 };
 use serde_json::json;
 use std::num::NonZeroU64;
@@ -289,6 +289,58 @@ fn initialization_is_idempotent_and_binds_the_credential_verifier() {
             .verify_worker_credential(&WorkerCredential::generate().unwrap())
             .unwrap()
     );
+}
+
+#[test]
+fn identical_legacy_v2_creation_replays_from_migrated_rows() {
+    let units = units_without_progress(1);
+    let request = legacy_request(&units);
+    let worker_source = QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash());
+    let mut store = MemoryQueueStore::new();
+    seed_legacy_queue(&mut store, &request, &units, &worker_source);
+
+    let repeated = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
+        request,
+        units,
+        worker_source,
+    });
+
+    assert!(matches!(repeated, Ok(QueueReservation::Existing)));
+    assert_eq!(
+        store.queue().unwrap().unwrap().protocol,
+        cloudeck_core::QueueProtocol::legacy_v2()
+    );
+    assert!(
+        store
+            .unit(&unit_id(0))
+            .unwrap()
+            .unwrap()
+            .artifact_access_specs
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_new_v2_queue_is_rejected_before_any_rows_are_written() {
+    let units = units_without_progress(1);
+    let request = legacy_request(&units);
+    let worker_source = QueueWorkerSource::External(WorkerCredential::generate().unwrap().hash());
+    let mut store = MemoryQueueStore::new();
+
+    let rejected = QueueService::new(&mut store, NOW).initialize(&QueueInitialization {
+        request,
+        units,
+        worker_source,
+    });
+
+    assert!(matches!(
+        rejected,
+        Err(ServiceError::InvalidRequest(
+            "new queues require work protocol version 3"
+        ))
+    ));
+    assert!(store.queue().unwrap().is_none());
+    assert!(store.units().unwrap().is_empty());
 }
 
 #[test]
