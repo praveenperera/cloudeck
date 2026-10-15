@@ -18,8 +18,8 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22.1"
 axum = "0.8.8"
-cloudeck-client = { path = "crates/cloudeck-client" }
-cloudeck-core = { path = "crates/cloudeck-core" }
+cloudeck-client = { path = "crates/cloudeck-client", version = "0.1.0" }
+cloudeck-core = { path = "crates/cloudeck-core", version = "0.1.0" }
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 hmac = "0.13.0"
 hex = "0.4.3"
