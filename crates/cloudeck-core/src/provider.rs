@@ -90,7 +90,7 @@ pub struct InspectWorkerResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerInterruption {
-    /// Provider reclaimed capacity (EC2 Spot interruption)
+    /// Provider reclaimed the capacity that held the worker
     CapacityReclaimed,
 }
 

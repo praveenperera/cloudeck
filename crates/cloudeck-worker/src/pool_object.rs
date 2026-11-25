@@ -38,8 +38,6 @@ use crate::{
 pub(crate) const POOL_NAMESPACE_BINDING: &str = "MANAGED_POOLS";
 const MODAL_PROVIDER_URL_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_URL";
 const MODAL_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_MODAL_PROVIDER_TOKEN";
-const VM_PROVIDER_URL_BINDING: &str = "CLOUDECK_VM_PROVIDER_URL";
-const VM_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VM_PROVIDER_TOKEN";
 const VAST_PROVIDER_URL_BINDING: &str = "CLOUDECK_VAST_PROVIDER_URL";
 const VAST_PROVIDER_TOKEN_BINDING: &str = "CLOUDECK_VAST_PROVIDER_TOKEN";
 const INTERNAL_ORIGIN: &str = "https://cloudeck.internal";
@@ -72,7 +70,6 @@ impl From<worker::Error> for ReconcileError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderAdapter {
     Modal,
-    Vm,
     VastAi,
 }
 
@@ -80,7 +77,6 @@ impl ProviderAdapter {
     fn for_profile(profile: &WorkerProfile) -> Self {
         match &profile.provider {
             ManagedProvider::Modal(_) => Self::Modal,
-            ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => Self::Vm,
             ManagedProvider::VastAi(_) => Self::VastAi,
         }
     }
@@ -90,10 +86,6 @@ impl ProviderAdapter {
             Self::Modal => ProviderBindings {
                 url: MODAL_PROVIDER_URL_BINDING,
                 token: MODAL_PROVIDER_TOKEN_BINDING,
-            },
-            Self::Vm => ProviderBindings {
-                url: VM_PROVIDER_URL_BINDING,
-                token: VM_PROVIDER_TOKEN_BINDING,
             },
             Self::VastAi => ProviderBindings {
                 url: VAST_PROVIDER_URL_BINDING,
@@ -1029,18 +1021,12 @@ fn accept_service_endpoint(
             endpoint
                 .validate_for(service)
                 .map_err(|error| worker::Error::RustError(error.to_string()))?;
-            if endpoint.host.parse::<std::net::Ipv6Addr>().is_err()
-                || endpoint.overlay_device_id.is_some()
-                || endpoint.launch_id.is_some()
-            {
+            if endpoint.host.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(worker::Error::RustError(
                     "Modal returned an invalid private IPv6 service endpoint".to_owned(),
                 ));
             }
         }
-        ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_) => endpoint
-            .validate_for_launch(service, &row.worker.launch_id)
-            .map_err(|error| worker::Error::RustError(error.to_string()))?,
         // pool services need a private network and Vast.ai profiles are
         // egress-only, so validation never reaches this arm; it fails closed
         // rather than trusting an endpoint the pool cannot reach privately
@@ -1374,11 +1360,10 @@ mod tests {
     };
 
     use cloudeck_core::{
-        AwsEc2ProviderProfile, CapabilityDigest, ContainerImage, CpuMillis,
-        DigitalOceanDropletProviderProfile, InspectWorkerResponse, LaunchId, ManagedPoolId,
-        ManagedPoolRequest, ManagedProvider, ManagedReusePolicy, ManagedRuntime, ManagedWorker,
-        ManagedWorkerLifecycle, MaximumActiveLeases, MemoryMib, NetworkPolicy, PoolCapacity,
-        ProfileDigest, ProviderResourceId, ProviderWorkerState, QueueClaimMode,
+        CapabilityDigest, ContainerImage, CpuMillis, InspectWorkerResponse, LaunchId,
+        ManagedPoolId, ManagedPoolRequest, ManagedProvider, ManagedReusePolicy, ManagedRuntime,
+        ManagedWorker, ManagedWorkerLifecycle, MaximumActiveLeases, MemoryMib, NetworkPolicy,
+        PoolCapacity, ProfileDigest, ProviderResourceId, ProviderWorkerState, QueueClaimMode,
         QueueOverviewStatus, QueueState, QueueSummary, RegionName, Sha256Digest,
         VastAiProviderProfile, WorkQueueId, WorkerId, WorkerInterruption, WorkerProfile,
         WorkerProfileId, WorkerTimeoutSeconds,
@@ -1388,9 +1373,8 @@ mod tests {
         IdleTimeoutDecision, MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING,
         ManagedPoolInitializationRequest, PoolRow, PoolWorkerRow, ProviderAdapter,
         ProviderBindingError, ProviderBindings, ProviderCredentials, VAST_PROVIDER_TOKEN_BINDING,
-        VAST_PROVIDER_URL_BINDING, VM_PROVIDER_TOKEN_BINDING, VM_PROVIDER_URL_BINDING,
-        idle_timeout_decision, interruption_failure, provider_http_failure, readiness_expired,
-        replacement_demand, select_worker,
+        VAST_PROVIDER_URL_BINDING, idle_timeout_decision, interruption_failure,
+        provider_http_failure, readiness_expired, replacement_demand, select_worker,
     };
 
     fn profile(provider: ManagedProvider) -> WorkerProfile {
@@ -1420,30 +1404,6 @@ mod tests {
             runtime: ManagedRuntime::Sandbox,
             region: RegionName::new("us-east").unwrap(),
         }))
-    }
-
-    fn aws_profile() -> WorkerProfile {
-        profile(ManagedProvider::aws_ec2(AwsEc2ProviderProfile {
-            region: RegionName::new("us-east-1").unwrap(),
-            subnet: ProviderResourceId::new("subnet-1").unwrap(),
-            security_groups: BTreeSet::from([ProviderResourceId::new("sg-1").unwrap()]),
-            instance_type: "t3.small".to_owned(),
-            ami: "ami-1".to_owned(),
-            instance_profile: ProviderResourceId::new("profile-1").unwrap(),
-            spot: None,
-        }))
-    }
-
-    fn digitalocean_profile() -> WorkerProfile {
-        profile(ManagedProvider::digital_ocean(
-            DigitalOceanDropletProviderProfile {
-                region: RegionName::new("nyc1").unwrap(),
-                vpc: ProviderResourceId::new("vpc-1").unwrap(),
-                firewall: ProviderResourceId::new("firewall-1").unwrap(),
-                size: "s-1vcpu-1gb".to_owned(),
-                image: "ubuntu-24-04".to_owned(),
-            },
-        ))
     }
 
     fn vast_profile() -> WorkerProfile {
@@ -1598,29 +1558,6 @@ mod tests {
     }
 
     #[test]
-    fn vm_adapter_uses_one_binding_pair_for_vm_providers() {
-        assert_eq!(
-            ProviderAdapter::Vm.bindings(),
-            ProviderBindings {
-                url: VM_PROVIDER_URL_BINDING,
-                token: VM_PROVIDER_TOKEN_BINDING,
-            }
-        );
-    }
-
-    #[test]
-    fn aws_and_digitalocean_profiles_route_to_the_shared_vm_adapter() {
-        assert_eq!(
-            ProviderAdapter::for_profile(&aws_profile()),
-            ProviderAdapter::Vm
-        );
-        assert_eq!(
-            ProviderAdapter::for_profile(&digitalocean_profile()),
-            ProviderAdapter::Vm
-        );
-    }
-
-    #[test]
     fn vast_profiles_route_to_their_own_adapter_and_bindings() {
         assert_eq!(
             ProviderAdapter::for_profile(&vast_profile()),
@@ -1634,14 +1571,14 @@ mod tests {
 
     #[test]
     fn provider_credentials_require_the_selected_bindings() {
-        let bindings = ProviderAdapter::Vm.bindings();
+        let bindings = ProviderAdapter::VastAi.bindings();
 
         assert!(matches!(
             ProviderCredentials::from_values(bindings, None, Some("token".to_owned())),
             Err(ProviderBindingError::Missing(binding)) if binding == bindings.url
         ));
         assert!(matches!(
-            ProviderCredentials::from_values(bindings, Some("https://vm.example".to_owned()), None,),
+            ProviderCredentials::from_values(bindings, Some("https://vast.example".to_owned()), None,),
             Err(ProviderBindingError::Missing(binding)) if binding == bindings.token
         ));
     }
@@ -1667,7 +1604,7 @@ mod tests {
 
     #[test]
     fn stored_pool_rows_without_the_interruption_counter_decode() {
-        let profile = aws_profile();
+        let profile = vast_profile();
         let row = PoolRow {
             initialization: ManagedPoolInitializationRequest {
                 pool: ManagedPoolRequest {

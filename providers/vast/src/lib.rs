@@ -501,7 +501,7 @@ mod tests {
         let adapter = adapter(&api);
         // the pool binding stays valid; only the launch network policy changes
         let mut request = ensure_request(profile(false), "token-1");
-        request.profile.network = NetworkPolicy::EgressPrivateOverlay;
+        request.profile.network = NetworkPolicy::EgressPrivateIpv6;
 
         assert!(matches!(
             adapter.ensure_worker(&request),
