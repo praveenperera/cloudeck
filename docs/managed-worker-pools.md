@@ -13,6 +13,9 @@ support, or need provider settings that are not in a worker profile. Create the 
 Use a **managed pool** when CloudDeck must create, inspect, drain, terminate, and prove the absence
 of the exact workers. Create the queue and pool together through `POST /v1/managed-queues`.
 
+Managed pools launch workers on Modal and Vast.ai only. Managed CPU VMs on AWS or DigitalOcean are
+not supported here; use [cloudlease](https://github.com/avencera/cloudlease) for leased CPU machines.
+
 After either creation route succeeds, set an operator label through `PUT /v1/queues/{queue_id}`.
 Use a deterministic label that identifies the product, operation, and worker role, such as
 `Valibench · phase-control-smoke · server`. Queue creation registers the UUID automatically, but
@@ -50,7 +53,6 @@ An administrator creates immutable worker profiles. A profile fixes:
 - image repository and exact SHA-256 manifest digest;
 - command and arguments;
 - region, CPU, memory, timeout, and network policy;
-- optional EC2 `spot` settings;
 - allowed provider secret names;
 - capacity limit;
 - required worker capability digest.
@@ -64,12 +66,6 @@ rejected.
 The Modal adapter uses a deterministic Sandbox name from the launch UUID. If create returns an
 uncertain result, the adapter looks up only that name. It does not submit another Sandbox while the
 first submission is uncertain.
-
-The VM adapter uses the launch UUID as the EC2 client token and as part of the exact DigitalOcean
-name and tags. A Spot launch reuses that same token for every candidate, including on-demand
-fallback. Recovery is one describe by that shared token; an uncertain result does not submit a
-second instance. It records each accepted provider resource and each exact per-run Tailscale
-device. Termination deletes only that resource and device. Absence proof checks both identities.
 
 The Vast.ai adapter uses the exact instance label `cloudeck-<launch_uuid>`. It fences the launch in
 its local store before the create call. If create returns an uncertain result, the adapter does one
@@ -85,8 +81,6 @@ CloudDeck needs the bootstrap and public URL bindings plus the bindings for each
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_BOOTSTRAP_SIGNING_KEY
 npx wrangler secret put CLOUDECK_MODAL_PROVIDER_URL
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_MODAL_PROVIDER_TOKEN
-npx wrangler secret put CLOUDECK_VM_PROVIDER_URL
-openssl rand -hex 32 | npx wrangler secret put CLOUDECK_VM_PROVIDER_TOKEN
 npx wrangler secret put CLOUDECK_VAST_PROVIDER_URL
 openssl rand -hex 32 | npx wrangler secret put CLOUDECK_VAST_PROVIDER_TOKEN
 npx wrangler secret put CLOUDECK_PUBLIC_URL
@@ -107,17 +101,6 @@ modal deploy -m 'cloudeck_modal_provider.deploy::APP'
 
 The adapter uses Modal V2 Sandboxes so that exact named recovery and private IPv6 use the same
 provider identity. The profile selects `sandbox` or `vm_sandbox`.
-
-The VM adapter is in `providers/vm`. Its README lists the AWS, DigitalOcean, Tailscale, image, and
-secret requirements. The adapter host must be a stable tailnet member because it performs one
-bounded readiness probe through the private overlay. Per-run devices use the
-`tag:cloudeck-managed` tag. The adapter requests ephemeral, non-reusable keys, logs out after the
-worker exits, deletes the exact recorded device during termination, and proves that its exact
-hostname and tag are absent before CloudDeck accepts teardown.
-
-Deploy the CloudDeck Worker before the VM adapter daemon. `InspectWorkerResponse` denies unknown
-fields, so an older Worker rejects an inspect body that includes `interruption`. Register a Spot
-profile only after both are current: an older daemon rejects `spot` on `ensure_worker`.
 
 The Vast.ai adapter is in `providers/vast`. Its README lists the Vast account, image, and secret
 requirements. `CLOUDECK_VAST_PROVIDER_URL` is the HTTPS URL of that daemon. The same
@@ -179,32 +162,6 @@ Example `worker-profile.json`:
 `registry_auth_secret` is optional. For Modal, the named secret must contain
 `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`. CloudDeck gives this secret only to the image pull.
 It does not inject the registry credentials into the worker. Public images use `null`.
-
-An `aws_ec2` provider may include an optional `spot` object. Omit it for on-demand. Adding or
-changing it changes `profile_digest`.
-
-```json
-{
-  "provider": {
-    "provider": "aws_ec2",
-    "region": "us-east-1",
-    "subnet": "subnet-0123456789abcdef0",
-    "security_groups": ["sg-0123456789abcdef0"],
-    "instance_type": "c7g.xlarge",
-    "ami": "ami-0123456789abcdef0",
-    "instance_profile": "cloudeck-workers",
-    "spot": {
-      "additional_instance_types": ["m7g.xlarge"],
-      "fallback": "on_demand"
-    }
-  }
-}
-```
-
-`additional_instance_types` is an ordered list of at most seven other instance types. None may
-repeat the primary type or each other. `fallback` is `spot_only` or `on_demand`. The adapter
-tries the primary type as one-time Spot, then each extra type as Spot, then the primary type
-on-demand when `fallback` is `on_demand`.
 
 ### Vast.ai profiles
 
@@ -279,9 +236,9 @@ launch. Publish with a separate trusted-builder identity, sign the digest, and
 deploy by digest. Public images are optional and set this field to `null`. Do
 not use GHCR with a GitHub PAT or OAuth token.
 
-Each binding in `allowed_secrets` is resolved from `CLOUDECK_SECRET_<binding>` and given to the
-container as an environment variable with the binding name, as for the VM adapter. This mechanism
-is not permitted for a Vast profile. Keep `allowed_secrets` empty.
+The adapter could resolve each binding in `allowed_secrets` from `CLOUDECK_SECRET_<binding>` and
+give it to the container as an environment variable with the binding name, but a Vast profile does
+not permit this mechanism. Keep `allowed_secrets` empty.
 
 The container runs the image ENTRYPOINT with `command` as its arguments. It receives
 `CLOUDECK_BOOTSTRAP_URL`, `CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID`, and
@@ -382,9 +339,7 @@ then start a client pool. The pool request owns the transport and readiness dead
 
 TCP services use `"protocol": "tcp"` and a readiness object with `"kind": "tcp"` and
 `"deadline_seconds"`. A Modal service profile uses `egress_private_ipv6`; CloudDeck accepts only a
-canonical private IPv6 endpoint from that adapter. An AWS or DigitalOcean VM service profile uses
-`egress_private_overlay`; CloudDeck accepts only an IP endpoint that also contains the exact
-Tailscale device ID and launch ID. A `vast_ai` profile uses `egress` only and cannot host a service;
+canonical private IPv6 endpoint from that adapter. A `vast_ai` profile uses `egress` only and cannot host a service;
 a pool that uses such a profile must set `service` to `null`. CloudDeck publishes an endpoint only
 after the provider probe and the requested semantic check pass. The endpoint is immutable for that
 worker launch.
@@ -415,8 +370,7 @@ already had exact absence evidence. `last_failure` retains the most recent class
 readiness failure even while CloudDeck drains and proves absence. `interrupted_worker_count` is
 the number of workers whose inspect evidence included `interruption: capacity_reclaimed`.
 
-When inspect reports `state: absent` with `interruption: capacity_reclaimed` (EC2
-`Server.SpotInstanceTermination`), CloudDeck stores `last_failure` with code `worker_interrupted`
+When inspect reports `state: absent` with `interruption: capacity_reclaimed`, CloudDeck stores `last_failure` with code `worker_interrupted`
 and increments `interrupted_worker_count` once for that worker. The slot drains, proves absence,
 and can be refilled with a new launch identity while work is pending. The interruption field is
 omitted when the provider did not attribute a reclaim.
@@ -430,11 +384,8 @@ Do not bypass it with a manual replacement resource. Cancel the pool if the queu
 the pool as complete only after `exact_absence_proved` is true.
 
 CloudDeck retries network uncertainty, HTTP 408, HTTP 425, HTTP 429, and provider 5xx responses.
-The VM adapter returns HTTP 503 with `capacity_unavailable` when every Spot candidate, and the
-optional on-demand fallback, fails on EC2 capacity. CloudDeck retries that status as a provider
-5xx response. After that definite exhaustion the adapter resets the launch fence so the next
-`ensure_worker` can submit again. The Vast.ai adapter returns the same status and code when it can
-rent none of the offers that match the profile. CloudDeck treats authority rejection, identity
+The Vast.ai adapter returns HTTP 503 with `capacity_unavailable` when it can rent none of the
+offers that match the profile. CloudDeck retries that status as a provider 5xx response. CloudDeck treats authority rejection, identity
 conflict, and invalid provider responses as terminal provider failures. A service that does not
 become ready before its requested readiness deadline is also terminal. A terminal pool failure
 drains every accepted provider resource before absence can be proved.

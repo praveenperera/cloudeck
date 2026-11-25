@@ -139,12 +139,6 @@ pub struct SecretBindingName(String);
 
 bounded_string!(SecretBindingName, "secret binding", MAX_NAME_BYTES);
 
-/// Stable identity for a device in the private overlay network
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OverlayDeviceId(String);
-
-bounded_string!(OverlayDeviceId, "overlay device id", MAX_PROVIDER_ID_BYTES);
-
 /// An RFC 9562 UUID version 7 managed-pool identifier
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ManagedPoolId(String);
@@ -532,8 +526,6 @@ pub enum NetworkPolicy {
     Egress,
     /// Public egress plus provider-private IPv6 connectivity is available
     EgressPrivateIpv6,
-    /// Public egress plus an authenticated private overlay is available
-    EgressPrivateOverlay,
 }
 
 /// Transport exposed by one managed worker service
@@ -661,12 +653,6 @@ pub struct ManagedServiceEndpoint {
     pub port: ServicePort,
     /// Provider observation time
     pub ready_at_unix_seconds: i64,
-    /// Exact private overlay device that owns the endpoint, when one is used
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlay_device_id: Option<OverlayDeviceId>,
-    /// Launch identity that is bound to the endpoint, when one is used
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_id: Option<LaunchId>,
 }
 
 impl ManagedServiceEndpoint {
@@ -682,47 +668,7 @@ impl ManagedServiceEndpoint {
         {
             return Err(WorkerProfileValidationError::InvalidService);
         }
-        if self.overlay_device_id.is_some() != self.launch_id.is_some() {
-            return Err(WorkerProfileValidationError::InvalidService);
-        }
         Ok(())
-    }
-
-    /// Validates endpoint syntax and binds it to one exact provider launch
-    pub fn validate_for_launch(
-        &self,
-        service: &ManagedService,
-        launch_id: &LaunchId,
-    ) -> Result<(), WorkerProfileValidationError> {
-        self.validate_for(service)?;
-        if self.launch_id.as_ref() != Some(launch_id) || self.overlay_device_id.is_none() {
-            return Err(WorkerProfileValidationError::InvalidService);
-        }
-        Ok(())
-    }
-
-    /// Constructs an endpoint with an exact overlay-device and launch binding
-    pub fn with_overlay_binding(
-        protocol: ManagedServiceProtocol,
-        host: impl Into<String>,
-        port: ServicePort,
-        ready_at_unix_seconds: i64,
-        overlay_device_id: OverlayDeviceId,
-        launch_id: LaunchId,
-    ) -> Result<Self, WorkerProfileValidationError> {
-        let endpoint = Self {
-            protocol,
-            host: host.into(),
-            port,
-            ready_at_unix_seconds,
-            overlay_device_id: Some(overlay_device_id),
-            launch_id: Some(launch_id),
-        };
-        if endpoint.host.parse::<std::net::IpAddr>().is_err() || endpoint.ready_at_unix_seconds <= 0
-        {
-            return Err(WorkerProfileValidationError::InvalidService);
-        }
-        Ok(endpoint)
     }
 }
 
@@ -746,104 +692,6 @@ pub struct ModalWorkerProfile {
     pub runtime: ManagedRuntime,
     /// Exact region placement
     pub region: RegionName,
-}
-
-/// Immutable AWS EC2 launch settings
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AwsEc2ProviderProfile {
-    /// Exact AWS region for the instance
-    pub region: RegionName,
-    /// Exact subnet in which the instance is launched
-    pub subnet: ProviderResourceId,
-    /// Exact security groups attached to the instance
-    pub security_groups: BTreeSet<ProviderResourceId>,
-    /// Exact EC2 instance type
-    pub instance_type: String,
-    /// Exact AMI identifier
-    pub ami: String,
-    /// Exact IAM instance profile attached to the instance
-    pub instance_profile: ProviderResourceId,
-    /// Optional one-time Spot launch settings
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot: Option<AwsSpotConfig>,
-}
-
-/// One-time EC2 Spot launch settings
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AwsSpotConfig {
-    /// Ordered extra instance-type candidates tried after `instance_type` on a
-    /// definite capacity failure
-    #[serde(default)]
-    pub additional_instance_types: Vec<String>,
-    /// Behavior after every Spot candidate fails on capacity
-    pub fallback: SpotFallback,
-}
-
-/// Behavior after every Spot candidate fails on capacity
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpotFallback {
-    /// Do not fall back to on-demand after Spot capacity is exhausted
-    SpotOnly,
-    /// Launch the primary instance type on-demand after Spot capacity is exhausted
-    OnDemand,
-}
-
-impl AwsEc2ProviderProfile {
-    /// Validates the provider-owned launch settings
-    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
-        if self.security_groups.is_empty() || self.security_groups.len() > MAX_SECURITY_GROUPS {
-            return Err(WorkerProfileValidationError::InvalidProviderProfile(
-                "AWS security groups",
-            ));
-        }
-        validate_provider_text(&self.instance_type, "AWS instance type")?;
-        validate_provider_text(&self.ami, "AWS AMI")?;
-        if let Some(spot) = &self.spot {
-            if spot.additional_instance_types.len() > MAX_ADDITIONAL_INSTANCE_TYPES {
-                return Err(WorkerProfileValidationError::InvalidProviderProfile(
-                    "AWS additional instance types",
-                ));
-            }
-            let mut seen = BTreeSet::from([self.instance_type.as_str()]);
-            for instance_type in &spot.additional_instance_types {
-                validate_provider_text(instance_type, "AWS instance type")?;
-                if !seen.insert(instance_type) {
-                    return Err(WorkerProfileValidationError::InvalidProviderProfile(
-                        "AWS instance types",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Immutable DigitalOcean Droplet launch settings
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DigitalOceanDropletProviderProfile {
-    /// Exact DigitalOcean region for the Droplet
-    pub region: RegionName,
-    /// Exact VPC in which the Droplet is launched
-    pub vpc: ProviderResourceId,
-    /// Exact firewall attached to the Droplet
-    pub firewall: ProviderResourceId,
-    /// Exact DigitalOcean Droplet size slug
-    pub size: String,
-    /// Exact DigitalOcean image slug or image identifier
-    pub image: String,
-}
-
-impl DigitalOceanDropletProviderProfile {
-    /// Validates the provider-owned launch settings
-    pub fn validate(&self) -> Result<(), WorkerProfileValidationError> {
-        validate_provider_text(&self.size, "DigitalOcean size")?;
-        validate_provider_text(&self.image, "DigitalOcean image")?;
-        Ok(())
-    }
 }
 
 /// Immutable Vast.ai on-demand offer selection and container settings
@@ -969,11 +817,6 @@ impl VastAiProviderProfile {
     }
 }
 
-/// Maximum number of security groups retained in one immutable EC2 profile
-const MAX_SECURITY_GROUPS: usize = 32;
-/// Maximum extra Spot instance-type candidates after the primary type
-const MAX_ADDITIONAL_INSTANCE_TYPES: usize = 7;
-
 fn validate_provider_text(
     value: &str,
     field: &'static str,
@@ -993,12 +836,6 @@ fn validate_provider_text(
 pub enum ManagedProvider {
     /// Modal Sandbox or VM Sandbox
     Modal(ModalWorkerProfile),
-    /// AWS EC2 instance
-    #[serde(rename = "aws_ec2")]
-    AwsEc2(AwsEc2ProviderProfile),
-    /// DigitalOcean Droplet
-    #[serde(rename = "digital_ocean")]
-    DigitalOceanDroplet(DigitalOceanDropletProviderProfile),
     /// Vast.ai on-demand GPU instance
     #[serde(rename = "vast_ai")]
     VastAi(VastAiProviderProfile),
@@ -1011,22 +848,8 @@ impl ManagedProvider {
             Self::Modal(profile) => {
                 validate_provider_text(&profile.app_name, "provider application name")
             }
-            Self::AwsEc2(profile) => profile.validate(),
-            Self::DigitalOceanDroplet(profile) => profile.validate(),
             Self::VastAi(profile) => profile.validate(),
         }
-    }
-
-    /// Constructs an AWS EC2 provider selection
-    #[must_use]
-    pub fn aws_ec2(profile: AwsEc2ProviderProfile) -> Self {
-        Self::AwsEc2(profile)
-    }
-
-    /// Constructs a DigitalOcean provider selection
-    #[must_use]
-    pub fn digital_ocean(profile: DigitalOceanDropletProviderProfile) -> Self {
-        Self::DigitalOceanDroplet(profile)
     }
 
     /// Constructs a Vast.ai provider selection
@@ -1071,19 +894,12 @@ impl WorkerProfile {
     /// Validates profile fields and returns its exact digest
     pub fn validate(&self) -> Result<ProfileDigest, WorkerProfileValidationError> {
         self.provider.validate()?;
-        match (&self.provider, self.network) {
-            (ManagedProvider::Modal(_), NetworkPolicy::EgressPrivateOverlay)
-            | (
-                ManagedProvider::AwsEc2(_) | ManagedProvider::DigitalOceanDroplet(_),
-                NetworkPolicy::Egress | NetworkPolicy::EgressPrivateIpv6,
-            )
-            | (
-                ManagedProvider::VastAi(_),
-                NetworkPolicy::Isolated
-                | NetworkPolicy::EgressPrivateIpv6
-                | NetworkPolicy::EgressPrivateOverlay,
-            ) => return Err(WorkerProfileValidationError::InvalidNetworkPolicy),
-            _ => {}
+        // Modal accepts every policy, while a Vast.ai instance offers public
+        // egress and nothing else
+        if matches!(self.provider, ManagedProvider::VastAi(_))
+            && self.network != NetworkPolicy::Egress
+        {
+            return Err(WorkerProfileValidationError::InvalidNetworkPolicy);
         }
         if self.command.is_empty()
             || self.command.len() > MAX_COMMAND_ARGUMENTS
@@ -1158,10 +974,7 @@ impl ManagedPoolRequest {
             service
                 .validate()
                 .map_err(|_| CapacityError::InvalidService)?;
-            if !matches!(
-                profile.network,
-                NetworkPolicy::EgressPrivateIpv6 | NetworkPolicy::EgressPrivateOverlay
-            ) {
+            if profile.network != NetworkPolicy::EgressPrivateIpv6 {
                 return Err(CapacityError::InvalidService);
             }
             if profile.timeout_seconds.get() > MAX_MANAGED_SERVICE_LIFETIME_SECONDS {
@@ -1407,14 +1220,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId, BootstrapSigningKey,
-        BootstrapToken, CapacityError, ContainerImage, CpuMillis,
-        DigitalOceanDropletProviderProfile, LaunchId, MAX_MANAGED_SERVICE_LIFETIME_SECONDS,
-        ManagedPoolId, ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy,
-        ManagedRuntime, ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib,
-        ModalWorkerProfile, NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest,
-        ProviderResourceId, RegionName, ServicePort, SpotFallback, VastAiProviderProfile,
-        WorkerProfile, WorkerProfileId, WorkerProfileValidationError, WorkerTimeoutSeconds,
+        BootstrapClaims, BootstrapId, BootstrapSigningKey, BootstrapToken, CapacityError,
+        ContainerImage, CpuMillis, LaunchId, MAX_MANAGED_SERVICE_LIFETIME_SECONDS, ManagedPoolId,
+        ManagedPoolRequest, ManagedProvider, ManagedReadiness, ManagedReusePolicy, ManagedRuntime,
+        ManagedService, ManagedServiceEndpoint, ManagedServiceProtocol, MemoryMib,
+        ModalWorkerProfile, NetworkPolicy, PoolCapacity, ProfileDigest, RegionName, ServicePort,
+        VastAiProviderProfile, WorkerProfile, WorkerProfileId, WorkerProfileValidationError,
+        WorkerTimeoutSeconds,
     };
     use super::{CudaVersion, NonZeroU8, NonZeroU16, NonZeroU32};
     use crate::{CapabilityDigest, Sha256Digest, WorkQueueId, WorkerId};
@@ -1609,87 +1421,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
     }
 
-    #[test]
-    fn ec2_and_digitalocean_profiles_use_typed_provider_wire_shapes() {
-        let mut ec2 = profile(4);
-        ec2.provider = ManagedProvider::AwsEc2(AwsEc2ProviderProfile {
-            region: RegionName::new("us-east-1").unwrap(),
-            subnet: ProviderResourceId::new("subnet-123").unwrap(),
-            security_groups: ["sg-123", "sg-456"]
-                .into_iter()
-                .map(|value| ProviderResourceId::new(value).unwrap())
-                .collect(),
-            instance_type: "t3.medium".to_owned(),
-            ami: "ami-123".to_owned(),
-            instance_profile: ProviderResourceId::new("cloudeck-workers").unwrap(),
-            spot: None,
-        });
-        ec2.network = NetworkPolicy::EgressPrivateOverlay;
-        assert!(ec2.validate().is_ok());
-        let mut wrong_network = ec2.clone();
-        wrong_network.network = NetworkPolicy::EgressPrivateIpv6;
-        assert!(matches!(
-            wrong_network.validate(),
-            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
-        ));
-        wrong_network.network = NetworkPolicy::Egress;
-        assert!(matches!(
-            wrong_network.validate(),
-            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
-        ));
-        assert_eq!(
-            serde_json::to_value(ec2.network).unwrap(),
-            json!("egress_private_overlay")
-        );
-        assert_eq!(
-            serde_json::to_value(&ec2.provider).unwrap(),
-            json!({
-                "provider": "aws_ec2",
-                "region": "us-east-1",
-                "subnet": "subnet-123",
-                "security_groups": ["sg-123", "sg-456"],
-                "instance_type": "t3.medium",
-                "ami": "ami-123",
-                "instance_profile": "cloudeck-workers"
-            })
-        );
-
-        let mut duplicate_free = ec2.clone();
-        let ManagedProvider::AwsEc2(ec2_profile) = &mut duplicate_free.provider else {
-            unreachable!("profile helper was changed unexpectedly");
-        };
-        ec2_profile.security_groups.clear();
-        assert!(matches!(
-            duplicate_free.validate(),
-            Err(WorkerProfileValidationError::InvalidProviderProfile(
-                "AWS security groups"
-            ))
-        ));
-
-        let mut digitalocean = profile(4);
-        digitalocean.provider =
-            ManagedProvider::DigitalOceanDroplet(DigitalOceanDropletProviderProfile {
-                region: RegionName::new("nyc3").unwrap(),
-                vpc: ProviderResourceId::new("vpc-123").unwrap(),
-                firewall: ProviderResourceId::new("firewall-123").unwrap(),
-                size: "c-4".to_owned(),
-                image: "ubuntu-24-04-x64".to_owned(),
-            });
-        digitalocean.network = NetworkPolicy::EgressPrivateOverlay;
-        assert!(digitalocean.validate().is_ok());
-        assert_eq!(
-            serde_json::to_value(&digitalocean.provider).unwrap(),
-            json!({
-                "provider": "digital_ocean",
-                "region": "nyc3",
-                "vpc": "vpc-123",
-                "firewall": "firewall-123",
-                "size": "c-4",
-                "image": "ubuntu-24-04-x64"
-            })
-        );
-    }
-
     fn vast_profile() -> WorkerProfile {
         let mut vast = profile(4);
         // the shared helper already selects public egress, which is the only
@@ -1731,10 +1462,10 @@ mod tests {
         let decoded: WorkerProfile = serde_json::from_str(&wire).unwrap();
         assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
 
-        let mut overlay = vast_profile();
-        overlay.network = NetworkPolicy::EgressPrivateOverlay;
+        let mut private = vast_profile();
+        private.network = NetworkPolicy::EgressPrivateIpv6;
         assert!(matches!(
-            overlay.validate(),
+            private.validate(),
             Err(WorkerProfileValidationError::InvalidNetworkPolicy)
         ));
     }
@@ -1781,116 +1512,8 @@ mod tests {
         ));
     }
 
-    fn ec2_profile() -> WorkerProfile {
-        let mut ec2 = profile(4);
-        ec2.provider = ManagedProvider::AwsEc2(AwsEc2ProviderProfile {
-            region: RegionName::new("us-east-1").unwrap(),
-            subnet: ProviderResourceId::new("subnet-123").unwrap(),
-            security_groups: ["sg-123"]
-                .into_iter()
-                .map(|value| ProviderResourceId::new(value).unwrap())
-                .collect(),
-            instance_type: "t3.medium".to_owned(),
-            ami: "ami-123".to_owned(),
-            instance_profile: ProviderResourceId::new("cloudeck-workers").unwrap(),
-            spot: None,
-        });
-        ec2.network = NetworkPolicy::EgressPrivateOverlay;
-        ec2
-    }
-
     #[test]
-    fn spot_less_ec2_profiles_omit_the_spot_key_and_keep_their_digest() {
-        let ec2 = ec2_profile();
-        let wire = serde_json::to_value(&ec2).unwrap();
-        assert!(wire["provider"].get("spot").is_none());
-        let decoded: WorkerProfile = serde_json::from_value(wire).unwrap();
-        assert_eq!(decoded.provider, ec2.provider);
-        assert_eq!(
-            ProfileDigest::for_profile(&ec2).unwrap(),
-            ProfileDigest::for_profile(&decoded).unwrap()
-        );
-
-        let mut with_spot = ec2.clone();
-        let ManagedProvider::AwsEc2(profile) = &mut with_spot.provider else {
-            unreachable!("helper always creates an EC2 profile");
-        };
-        profile.spot = Some(AwsSpotConfig {
-            additional_instance_types: vec!["c7g.xlarge".to_owned()],
-            fallback: SpotFallback::OnDemand,
-        });
-        assert_ne!(
-            ProfileDigest::for_profile(&ec2).unwrap(),
-            ProfileDigest::for_profile(&with_spot).unwrap()
-        );
-    }
-
-    fn set_spot(profile: &mut WorkerProfile, spot: AwsSpotConfig) {
-        let ManagedProvider::AwsEc2(ec2) = &mut profile.provider else {
-            unreachable!("helper always creates an EC2 profile");
-        };
-        ec2.spot = Some(spot);
-    }
-
-    #[test]
-    fn spot_candidate_lists_reject_duplicates_and_overlong_entries() {
-        let mut ec2 = ec2_profile();
-        set_spot(
-            &mut ec2,
-            AwsSpotConfig {
-                additional_instance_types: vec!["t3.medium".to_owned()],
-                fallback: SpotFallback::SpotOnly,
-            },
-        );
-        assert!(matches!(
-            ec2.validate(),
-            Err(WorkerProfileValidationError::InvalidProviderProfile(
-                "AWS instance types"
-            ))
-        ));
-
-        set_spot(
-            &mut ec2,
-            AwsSpotConfig {
-                additional_instance_types: vec!["m7i.large".to_owned(), "m7i.large".to_owned()],
-                fallback: SpotFallback::SpotOnly,
-            },
-        );
-        assert!(matches!(
-            ec2.validate(),
-            Err(WorkerProfileValidationError::InvalidProviderProfile(
-                "AWS instance types"
-            ))
-        ));
-
-        set_spot(
-            &mut ec2,
-            AwsSpotConfig {
-                additional_instance_types: (0..8)
-                    .map(|index| format!("m7i.{index}xlarge"))
-                    .collect(),
-                fallback: SpotFallback::OnDemand,
-            },
-        );
-        assert!(matches!(
-            ec2.validate(),
-            Err(WorkerProfileValidationError::InvalidProviderProfile(
-                "AWS additional instance types"
-            ))
-        ));
-
-        set_spot(
-            &mut ec2,
-            AwsSpotConfig {
-                additional_instance_types: vec!["m7i.large".to_owned()],
-                fallback: SpotFallback::OnDemand,
-            },
-        );
-        assert!(ec2.validate().is_ok());
-    }
-
-    #[test]
-    fn service_endpoints_keep_legacy_wire_and_bind_overlay_launches() {
+    fn service_endpoints_keep_their_wire_shape_and_reject_overlay_bindings() {
         let service = ManagedService {
             protocol: ManagedServiceProtocol::Http,
             port: ServicePort::new(8080).unwrap(),
@@ -1910,45 +1533,10 @@ mod tests {
         assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_wire);
         assert!(legacy.validate_for(&service).is_ok());
 
-        let launch_id = "01912345-6789-7abc-8def-0123456789ab"
-            .parse::<LaunchId>()
-            .unwrap();
-        let endpoint = ManagedServiceEndpoint::with_overlay_binding(
-            ManagedServiceProtocol::Tcp,
-            "192.0.2.44",
-            ServicePort::new(9000).unwrap(),
-            1786406400,
-            OverlayDeviceId::new("device-123").unwrap(),
-            launch_id.clone(),
-        )
-        .unwrap();
-        let tcp_service = ManagedService {
-            protocol: ManagedServiceProtocol::Tcp,
-            port: ServicePort::new(9000).unwrap(),
-            readiness: ManagedReadiness::Tcp {
-                deadline_seconds: 60,
-            },
-        };
-        assert!(
-            endpoint
-                .validate_for_launch(&tcp_service, &launch_id)
-                .is_ok()
-        );
-        assert!(
-            endpoint
-                .validate_for_launch(&tcp_service, &LaunchId::new())
-                .is_err()
-        );
-        assert_eq!(
-            serde_json::to_value(endpoint).unwrap(),
-            json!({
-                "protocol": "tcp",
-                "host": "192.0.2.44",
-                "port": 9000,
-                "ready_at_unix_seconds": 1786406400,
-                "overlay_device_id": "device-123",
-                "launch_id": launch_id
-            })
-        );
+        // no adapter binds an endpoint to an overlay device, so an endpoint
+        // that claims one is rejected rather than trusted
+        let mut overlay_wire = legacy_wire;
+        overlay_wire["overlay_device_id"] = json!("device-123");
+        assert!(serde_json::from_value::<ManagedServiceEndpoint>(overlay_wire).is_err());
     }
 }

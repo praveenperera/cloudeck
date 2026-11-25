@@ -62,16 +62,14 @@ pub use domain::{
     WorkerSummary, WorkerTelemetrySample, WorkloadRevision, capability_digest,
 };
 pub use managed::{
-    AbsenceProof, AwsEc2ProviderProfile, AwsSpotConfig, BootstrapClaims, BootstrapId,
-    BootstrapSigningKey, BootstrapToken, BootstrapTokenError, CapacityError, ContainerImage,
-    CpuMillis, CudaVersion, DigitalOceanDropletProviderProfile, LaunchId,
+    AbsenceProof, BootstrapClaims, BootstrapId, BootstrapSigningKey, BootstrapToken,
+    BootstrapTokenError, CapacityError, ContainerImage, CpuMillis, CudaVersion, LaunchId,
     MAX_MANAGED_SERVICE_LIFETIME_SECONDS, ManagedPoolId, ManagedPoolRequest, ManagedProvider,
     ManagedReadiness, ManagedReusePolicy, ManagedRuntime, ManagedService, ManagedServiceEndpoint,
     ManagedServiceProtocol, ManagedWorker, ManagedWorkerFailure, ManagedWorkerLifecycle, MemoryMib,
-    ModalWorkerProfile, NetworkPolicy, OverlayDeviceId, PoolCapacity, ProfileDigest,
-    ProviderResourceId, RegionName, SecretBindingName, ServicePort, SpotFallback,
-    VastAiProviderProfile, WorkerProfile, WorkerProfileId, WorkerProfileValidationError,
-    WorkerTimeoutSeconds,
+    ModalWorkerProfile, NetworkPolicy, PoolCapacity, ProfileDigest, ProviderResourceId, RegionName,
+    SecretBindingName, ServicePort, VastAiProviderProfile, WorkerProfile, WorkerProfileId,
+    WorkerProfileValidationError, WorkerTimeoutSeconds,
 };
 pub use protocol::{
     ActiveLeaseIdentity, ArtifactAccessGrant, ArtifactAccessResolution, ArtifactAccessRetryReason,

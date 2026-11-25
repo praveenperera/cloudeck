@@ -11,7 +11,5 @@ CLOUDECK_BOOTSTRAP_SIGNING_KEY=replace-with-one-32-byte-or-longer-visible-ascii-
 CLOUDECK_PUBLIC_URL=https://cloudeck.example.workers.dev
 CLOUDECK_MODAL_PROVIDER_URL=https://example--cloudeck-modal-provider-api.modal.run
 CLOUDECK_MODAL_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
-CLOUDECK_VM_PROVIDER_URL=https://example-cloudeck-vm-provider.example.com
-CLOUDECK_VM_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
 CLOUDECK_VAST_PROVIDER_URL=https://example-cloudeck-vast-provider.example.com
 CLOUDECK_VAST_PROVIDER_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value

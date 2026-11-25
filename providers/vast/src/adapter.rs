@@ -500,7 +500,7 @@ fn vast_profile(profile: &WorkerProfile) -> Result<&VastAiProviderProfile, Adapt
     let ManagedProvider::VastAi(vast) = &profile.provider else {
         return Err(AdapterError::InvalidConfiguration);
     };
-    // a Vast.ai instance has public egress and no private overlay
+    // a Vast.ai instance has public egress and no private network
     if profile.network != NetworkPolicy::Egress {
         return Err(AdapterError::InvalidConfiguration);
     }

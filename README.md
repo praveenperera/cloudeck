@@ -109,8 +109,8 @@ npx wrangler secret put CLOUDECK_ADMIN_TOKEN
 npx wrangler secret put CLOUDECK_OPERATOR_TOKEN
 ```
 
-Managed pools also need the bootstrap signing key and public CloudDeck URL. Configure the Modal,
-VM, or Vast.ai adapter URL and token for each provider that you enable. See
+Managed pools also need the bootstrap signing key and public CloudDeck URL. Configure the Modal
+or Vast.ai adapter URL and token for each provider that you enable. See
 [Managed worker pools](docs/managed-worker-pools.md#configure-managed-pools).
 
 If either secret is missing, malformed, or equal to the other, the deployment
@@ -185,7 +185,6 @@ just fmt         # cargo fmt --all -- --check
 just clippy      # cargo clippy --workspace --all-targets --all-features -- -D warnings
 just test        # cargo test --workspace --all-targets --all-features
 just modal-test  # Modal adapter unit tests
-just vm-test     # AWS, DigitalOcean, and Tailscale adapter tests
 just wasm        # worker-build only
 just dev         # npx wrangler@4.120.1 dev
 just dashboard-install # install dashboard packages
