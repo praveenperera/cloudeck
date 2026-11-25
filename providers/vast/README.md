@@ -4,6 +4,15 @@ This crate builds the standalone adapter service for Vast.ai on-demand GPU insta
 offers, creates one instance per launch identity, and enforces the profile lifetime itself, because
 Vast.ai accepts no maximum duration at creation.
 
+> [!WARNING]
+> Treat every Vast.ai host and the instance-creation path as untrusted. Never
+> send a GitHub credential, SSH or GPG key, cloud credential, package publisher
+> credential, registry push credential, or reusable CloudDeck credential to a
+> Vast instance. Put private worker images in a dedicated registry that
+> contains only Vast images. Give Vast one short-lived, pull-only credential
+> and deploy by signed digest. Public images are optional. Do not use GHCR with
+> a GitHub token.
+
 The adapter exposes the four authenticated `cloudeck-core` provider routes:
 
 | Route | Operation |
@@ -87,20 +96,32 @@ billed contract. The image reference is always `{repository}@sha256:{digest}`.
 
 ## Secret and registry contract
 
-Each `allowed_secrets` binding is resolved from `CLOUDECK_SECRET_<binding>` in the adapter process
-and becomes one container environment entry named exactly by the binding. Binding names must
-contain only ASCII letters, digits, and underscores, and must not start with a digit. A binding may
-not take one of the four names the adapter owns: `CLOUDECK_BOOTSTRAP_URL`,
-`CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID`, and `CLOUDECK_WORKER_ID`. Those four carry
-`bootstrap_url`, `bootstrap_token`, `bootstrap_claims.queue_id`, and `bootstrap_claims.worker_id`.
+The adapter can resolve each `allowed_secrets` binding from
+`CLOUDECK_SECRET_<binding>` and inject it into the container. Do not use this
+feature with Vast.ai. Every Vast profile must set `allowed_secrets` to an empty
+list. The four adapter-owned values `CLOUDECK_BOOTSTRAP_URL`,
+`CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID`, and
+`CLOUDECK_WORKER_ID` carry only the launch-specific bootstrap protocol. The
+bootstrap token is one-time and queue-scoped. It is the only nonregistry secret
+that the managed protocol sends to the worker.
 
 `registry_auth_secret` uses the same environment naming and must contain `username:password`. Both
 parts must be non-empty ASCII graphic text without `'`, `"`, `` ` ``, `\`, or `$`, because the Vast.ai
 host splits `image_login` into argv. The adapter turns it into the Vast.ai create-time
 `image_login` value `-u USER -p PASSWORD REGISTRY_HOST`, where the host is the first path segment
 of the repository when that segment contains a dot or a colon or is `localhost`, and `docker.io`
-otherwise. For `ghcr.io/acme/worker` the value is `-u USER -p PASSWORD ghcr.io`. The registry
-credential authenticates the image pull only. It never reaches the worker environment.
+otherwise. For `registry.example.com/acme/worker` the value is
+`-u USER -p PASSWORD registry.example.com`. The registry credential
+authenticates the image pull only. It never reaches the worker environment.
+
+The provider can still capture the create-time registry credential. Use a
+registry account, group, or project that contains only Vast worker images. Use
+`registry_auth_secret` only for a dedicated pull-only identity that can read
+one image repository or worker class and cannot push, replace, delete,
+administer, or access source code. Give it a short expiry and assume it is
+exposed after launch. The provider can copy any image that the identity can
+pull. A public image must set this field to `null`. Do not pass a GitHub PAT or
+OAuth token through this field.
 
 Every secret is resolved before the launch is reserved, so a missing binding rejects the request
 before any Vast.ai call. Secret values never enter SQLite, logs, error messages, or `Debug` output:

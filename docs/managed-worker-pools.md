@@ -209,6 +209,23 @@ on-demand when `fallback` is `on_demand`.
 ### Vast.ai profiles
 
 A `vast_ai` provider selects a rented GPU host by filter, not by a fixed machine identity.
+Treat the selected host and the Vast instance-creation path as untrusted. A
+verified or datacenter offer is preferred, but it does not protect secrets from
+the provider or machine operator.
+
+Vast profiles must keep `allowed_secrets` empty. Never provide a Vast worker
+with a GitHub credential, source-control key, cloud credential, package
+publisher credential, registry push credential, reusable CloudDeck credential,
+or secret workload input. The managed protocol's launch-specific, one-time
+bootstrap token is the only nonregistry secret permitted by this profile.
+
+Do not add Cloudflare R2 access keys to a Vast profile. For an exact object
+transfer whose content is safe for the provider to inspect, use an
+object-specific presigned URL that expires within 24 hours. Other managed
+worker profiles that need multiple R2 operations must use a bucket- and
+run-prefix-scoped temporary credential with no more than 24 hours remaining.
+The profile must bind its access key, secret key, session token, and absolute
+Unix expiry. A reusable parent R2 credential is not a worker secret.
 
 ```json
 {
@@ -225,7 +242,7 @@ A `vast_ai` provider selects a rented GPU host by filter, not by a fixed machine
     "verified_only": true
   },
   "image": {
-    "repository": "ghcr.io/praveenperera/recoverme-cloudeck-worker",
+    "repository": "registry.example.com/recoverme-cloudeck-worker",
     "digest": "4444444444444444444444444444444444444444444444444444444444444444"
   },
   "command": ["run"],
@@ -233,7 +250,7 @@ A `vast_ai` provider selects a rented GPU host by filter, not by a fixed machine
   "memory_mib": 16384,
   "timeout_seconds": 21600,
   "network": "egress",
-  "registry_auth_secret": "ghcr_pull",
+  "registry_auth_secret": "registry_pull",
   "allowed_secrets": [],
   "capacity_limit": 4,
   "capability_digest": "5555555555555555555555555555555555555555555555555555555555555555"
@@ -250,15 +267,21 @@ The adapter searches on-demand offers, sorted by hourly price, that match the pr
 to `CLOUDECK_VAST_OFFER_CANDIDATES` offers. If it can rent none of them, it answers HTTP 503 with
 `capacity_unavailable`, and CloudDeck retries.
 
-For `registry_auth_secret`, the named binding is resolved in the adapter process from
-`CLOUDECK_SECRET_<binding>`. Its value is `username:password`. For GHCR, use the GitHub user name
-and a fine-grained personal access token that has only `read:packages`. The adapter gives the value
-to Vast as the create-time image login for `ghcr.io`, so that the host can pull the private,
-digest-pinned image. The adapter does not inject the registry credential into the worker. Public
-images use `null`.
+For `registry_auth_secret`, the named binding is resolved in the adapter
+process from `CLOUDECK_SECRET_<binding>`. Its value is `username:password`.
+Put private Vast images in a dedicated registry account, group, or project
+that contains only Vast worker images. Use a short-lived pull-only identity for
+one image repository or worker class. The identity must not push, replace,
+delete, administer, or access source code. The adapter gives the value to Vast
+only as the create-time image login. The provider can still capture it and can
+copy any image that it can pull, so treat the identity as exposed after
+launch. Publish with a separate trusted-builder identity, sign the digest, and
+deploy by digest. Public images are optional and set this field to `null`. Do
+not use GHCR with a GitHub PAT or OAuth token.
 
 Each binding in `allowed_secrets` is resolved from `CLOUDECK_SECRET_<binding>` and given to the
-container as an environment variable with the binding name, as for the VM adapter.
+container as an environment variable with the binding name, as for the VM adapter. This mechanism
+is not permitted for a Vast profile. Keep `allowed_secrets` empty.
 
 The container runs the image ENTRYPOINT with `command` as its arguments. It receives
 `CLOUDECK_BOOTSTRAP_URL`, `CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID`, and

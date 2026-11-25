@@ -8,6 +8,17 @@ CloudDeck can use caller-operated external workers or optional
 [managed worker pools](docs/managed-worker-pools.md). Managed pools add explicit provider capacity,
 one-time worker bootstrap, durable launch recovery, teardown, and exact absence proof.
 
+Read the [security policy](SECURITY.md) before using a rented GPU provider.
+Treat Vast.ai hosts as untrusted. Never send a GitHub credential or another
+reusable service credential to a Vast worker. Put private worker images in a
+dedicated registry that contains only Vast images. Give Vast only a
+short-lived, pull-only credential, and deploy by signed digest. Public images
+are optional.
+
+Cloudflare R2 access also uses only a run-scoped temporary credential with no
+more than 24 hours remaining, or an object-specific presigned URL. Never put a
+reusable R2 parent credential in CloudDeck or a worker profile.
+
 Each queue lives in its own SQLite-backed Durable Object. The object owns every
 durable decision for that queue: authentication, unit state, leases, mutation
 replay, the event audit, and lease expiry.
