@@ -6,7 +6,11 @@ all-features = true
 [advisories]
 # every RustSec advisory and every yanked crate fails the check; exemptions go here
 # as { id = "RUSTSEC-...", reason = "..." } and must state why the code path is unreachable
-ignore = []
+ignore = [
+    # an unmaintained notice, not a vulnerability; chrono comes only from the
+    # worker crate, whose latest release (0.9.0) still depends on it
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a worker-crate dependency with no maintained alternative upstream" },
+]
 yanked = "deny"
 
 [licenses]
@@ -25,7 +29,8 @@ allow = [
 ]
 
 [licenses.private]
-# workspace crates are publish = false and carry no license field
+# workspace crates are publish = false Apache-2.0 crates, so only dependencies
+# need the allowlist check
 ignore = true
 
 [bans]
