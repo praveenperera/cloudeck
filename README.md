@@ -199,10 +199,10 @@ is git-ignored. Create it with these values:
 ```
 CLOUDECK_ADMIN_TOKEN=<32 to 256 visible ASCII bytes>
 CLOUDECK_OPERATOR_TOKEN=<a different value>
-CLOUDECK_API_BASE_URL=https://cloudeck-control-plane.avencera.workers.dev
+CLOUDECK_API_BASE_URL=https://cloudeck-control-plane.<your-subdomain>.workers.dev
 CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=<64-character Access application audience>
-CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
+CLOUDECK_ACCESS_EMAIL=operator@example.com
 VAST_API_KEY=<optional read-only Vast.ai instance key>
 ```
 
@@ -244,13 +244,13 @@ just dashboard-deploy
 This first version has no Access configuration and returns `503` for every
 non-loopback dashboard page and API request.
 
-Create a self-hosted Access application for `https://cd.avencera.com`. Use one
-policy with these values:
+Create a self-hosted Access application for the dashboard hostname that you
+set in `dashboard/wrangler.jsonc`. Use one policy with these values:
 
 | Setting | Value |
 | --- | --- |
 | Action | Allow |
-| Include email | `ppraveen25@gmail.com` |
+| Include email | `operator@example.com` |
 | Require login method | GitHub |
 | Session duration | 24 hours |
 | Instant authentication | enabled |
@@ -262,7 +262,7 @@ outside the repository:
 ```dotenv
 CLOUDECK_ACCESS_TEAM_DOMAIN=https://<team-name>.cloudflareaccess.com
 CLOUDECK_ACCESS_AUD=<64-character Access application audience>
-CLOUDECK_ACCESS_EMAIL=ppraveen25@gmail.com
+CLOUDECK_ACCESS_EMAIL=operator@example.com
 CLOUDECK_OPERATOR_TOKEN=<operator token>
 VAST_API_KEY=<optional read-only Vast.ai instance key>
 ```
@@ -279,13 +279,14 @@ is a second check and automatically follows Access signing-key rotation. Do not
 add an Access bypass for `/api`; those routes can inspect and control queues.
 
 The deployed dashboard uses the `CLOUDECK_API` service binding to call the
-`cloudeck` Worker inside Cloudflare. It still sends the operator bearer token on
-every request, so the API applies its normal machine authorization. The public
-`CLOUDECK_API_BASE_URL` is only the local-development fallback.
+`cloudeck-control-plane` Worker inside Cloudflare. It still sends the operator
+bearer token on every request, so the API applies its normal machine
+authorization. The public `CLOUDECK_API_BASE_URL` is only the local-development
+fallback.
 
-The separate `cloudeck` Worker remains a machine API. It rejects every operation
-unless the caller presents the required admin, operator, queue-scoped worker, or
-signed bootstrap credential. Do not put an interactive Access login in front of
+The separate `cloudeck-control-plane` Worker remains a machine API. It rejects
+every operation unless the caller presents the required admin, operator,
+queue-scoped worker, or signed bootstrap credential. Do not put an interactive Access login in front of
 the complete machine API because that would block workers, managed bootstrap,
 and the operator CLI.
 

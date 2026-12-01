@@ -13,7 +13,7 @@ import { authorizeDashboardRequest } from './access';
 
 const audience = 'a'.repeat(64);
 const issuer = 'https://cloudeck.cloudflareaccess.com';
-const email = 'ppraveen25@gmail.com';
+const email = 'operator@example.com';
 const keyId = 'access-test-key';
 
 let privateKey: CryptoKey;
@@ -76,7 +76,7 @@ async function token(
 describe('dashboard Access authorization', () => {
   test('accepts the configured GitHub identity', async () => {
     const response = await authorizeDashboardRequest(
-      event(await token({ email: 'PPRAVEEN25@gmail.com' })),
+      event(await token({ email: 'OPERATOR@example.com' })),
       () => trustedKeys
     );
 
