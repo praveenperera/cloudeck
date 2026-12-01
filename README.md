@@ -1574,3 +1574,7 @@ accept it and codes that a later service adds.
 
 Error messages are sanitized. Storage and internal failures reach the Worker log
 only; the caller receives the code alone.
+
+## License
+
+CloudDeck is licensed under the [Apache License, Version 2.0](LICENSE).

@@ -3,6 +3,7 @@ name = "cloudeck-worker-runtime"
 version = "0.1.0"
 readme = "README.md"
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
